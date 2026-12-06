@@ -11,6 +11,7 @@ pub mod schema;
 pub mod shapley;
 pub mod snap;
 pub mod spill;
+pub mod temporal;
 pub mod vector_drift;
 
 pub use budget::{

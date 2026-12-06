@@ -113,6 +113,10 @@ pub struct DiffOptions {
     pub norm_tol: Option<f64>,
     pub write_triage_pack: Option<PathBuf>,
     pub triage_limit: usize,
+    /// Stream every dirty primary key (`added`/`removed`/`modified`) to `.parquet` or `.ndjson`.
+    pub write_dirty_keys: Option<PathBuf>,
+    /// Maximum distinct colliding key tuples reported per side (`--on-dup warn|match`).
+    pub duplicate_sample_limit: usize,
     #[doc(hidden)]
     pub test_force_path: ScanPathOverride,
     #[doc(hidden)]
@@ -159,6 +163,8 @@ impl DiffOptions {
             norm_tol: None,
             write_triage_pack: None,
             triage_limit: 0,
+            write_dirty_keys: None,
+            duplicate_sample_limit: DEFAULT_DUPLICATE_SAMPLE_LIMIT,
             test_force_path: ScanPathOverride::Auto,
             test_right_force_path: None,
             test_max_window_rows: None,
@@ -216,6 +222,17 @@ impl SpillRecord<24> for L2SnapRecord {
     fn from_le_bytes(bytes: &[u8; 24]) -> Self {
         Self(SnapRecord::from_le_bytes(bytes))
     }
+}
+
+/// Default number of distinct colliding key tuples reported per side.
+pub const DEFAULT_DUPLICATE_SAMPLE_LIMIT: usize = 10;
+
+/// Bounded top-N duplicate-key candidate (`count` desc, `pk_hash` asc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DupCandidate {
+    pk_hash: u128,
+    count: u64,
+    loc: Option<RowLoc>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -414,6 +431,9 @@ struct DiffAccumulator {
     duplicate_pk_count: u64,
     left_duplicate_pk_count: u64,
     right_duplicate_pk_count: u64,
+    left_dup_top: Vec<DupCandidate>,
+    right_dup_top: Vec<DupCandidate>,
+    dup_sample_limit: usize,
     max_key_multiplicity: u64,
     on_dup: OnDupPolicy,
     sample_limit: usize,
@@ -464,6 +484,9 @@ impl DiffAccumulator {
             duplicate_pk_count: 0,
             left_duplicate_pk_count: 0,
             right_duplicate_pk_count: 0,
+            left_dup_top: Vec::new(),
+            right_dup_top: Vec::new(),
+            dup_sample_limit: opts.duplicate_sample_limit,
             max_key_multiplicity: 0,
             on_dup: opts.on_dup,
             sample_limit: opts.sample_limit,
@@ -932,6 +955,10 @@ pub async fn tier2_diff(
             duplicate_pk_count: 0,
             left_duplicate_pk_count: 0,
             right_duplicate_pk_count: 0,
+            left_duplicate_pk_samples: Vec::new(),
+            right_duplicate_pk_samples: Vec::new(),
+            left_duplicate_stats: None,
+            right_duplicate_stats: None,
             canonicalized_float_count: 0,
             baseline_hash_only: false,
             schema_diff: report_schema_diff,
@@ -951,6 +978,8 @@ pub async fn tier2_diff(
             vector_diff: Vec::new(),
             triage_pack_path: None,
             triage_pack_rows: 0,
+            dirty_keys_path: None,
+            dirty_key_count: None,
             findings,
             outcome,
         });
@@ -1472,6 +1501,10 @@ pub async fn tier2_diff(
         duplicate_pk_count: acc.duplicate_pk_count,
         left_duplicate_pk_count: acc.left_duplicate_pk_count,
         right_duplicate_pk_count: acc.right_duplicate_pk_count,
+        left_duplicate_pk_samples: Vec::new(),
+        right_duplicate_pk_samples: Vec::new(),
+        left_duplicate_stats: None,
+        right_duplicate_stats: None,
         canonicalized_float_count,
         baseline_hash_only: false,
         schema_diff: report_schema_diff,
@@ -1491,6 +1524,8 @@ pub async fn tier2_diff(
         vector_diff: phase2.vector_diff,
         triage_pack_path,
         triage_pack_rows,
+        dirty_keys_path: None,
+        dirty_key_count: None,
         findings,
         outcome,
     })
@@ -1633,6 +1668,10 @@ async fn diff_against_snap(
                 duplicate_pk_count: 0,
                 left_duplicate_pk_count: 0,
                 right_duplicate_pk_count: 0,
+                left_duplicate_pk_samples: Vec::new(),
+                right_duplicate_pk_samples: Vec::new(),
+                left_duplicate_stats: None,
+                right_duplicate_stats: None,
                 canonicalized_float_count: 0,
                 baseline_hash_only: true,
                 schema_diff,
@@ -1652,6 +1691,8 @@ async fn diff_against_snap(
                 vector_diff: Vec::new(),
                 triage_pack_path: None,
                 triage_pack_rows: 0,
+                dirty_keys_path: None,
+                dirty_key_count: None,
                 findings,
                 outcome: ExitOutcome::Finding,
             });
@@ -2074,6 +2115,10 @@ async fn diff_against_snap(
         duplicate_pk_count: acc.duplicate_pk_count,
         left_duplicate_pk_count: acc.left_duplicate_pk_count,
         right_duplicate_pk_count: acc.right_duplicate_pk_count,
+        left_duplicate_pk_samples: Vec::new(),
+        right_duplicate_pk_samples: Vec::new(),
+        left_duplicate_stats: None,
+        right_duplicate_stats: None,
         canonicalized_float_count,
         baseline_hash_only: true,
         schema_diff,
@@ -2093,6 +2138,8 @@ async fn diff_against_snap(
         vector_diff: Vec::new(),
         triage_pack_path: None,
         triage_pack_rows: 0,
+        dirty_keys_path: None,
+        dirty_key_count: None,
         findings,
         outcome,
     })
@@ -12750,6 +12797,10 @@ fn evaluate_expectations(
                 });
             }
             results.push(RuleResult {
+                duplicate_stats: None,
+                duplicate_key_samples: Vec::new(),
+                violation_samples: Vec::new(),
+                redacted: false,
                 rule_id: rule_id.to_owned(),
                 column: column.map(str::to_owned),
                 passed,

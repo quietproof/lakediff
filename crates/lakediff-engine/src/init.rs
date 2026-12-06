@@ -107,6 +107,8 @@ pub async fn init(target_uri: &str, opts: &InitOptions) -> Result<InitReport> {
         let meta = source.snapshot_meta().await?;
 
         let check_opts = CheckOptions {
+            as_of: None,
+            precomputed_duplicates: None,
             contract_path: None,
             contract_object: None,
             baseline: None,
@@ -596,7 +598,11 @@ fn build_starter_contract(
         }
     }
 
-    Contract { table, columns }
+    Contract {
+        table,
+        columns,
+        ..Contract::default()
+    }
 }
 
 fn format_toml_string(s: &str) -> String {

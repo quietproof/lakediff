@@ -481,6 +481,12 @@ pub struct Contract {
     pub table: TableContract,
     #[serde(default)]
     pub columns: BTreeMap<String, ColumnContract>,
+    /// Row-conditional column predicates (`[[conditional_rules]]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditional_rules: Vec<ConditionalRule>,
+    /// Exact cross-column comparisons (`[[column_comparisons]]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_comparisons: Vec<ColumnComparison>,
 }
 
 /// Table-level contract constraints.
@@ -494,6 +500,173 @@ pub struct TableContract {
     pub schema_mode: Option<String>,
     #[serde(default)]
     pub composite_unique: Vec<Vec<String>>,
+    /// Declared primary key. Without `max_duplicate_key_pct` it is enforced as strictly unique.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub primary_key: Vec<String>,
+    /// Ratchet ceiling in `[0.0, 100.0]` on `duplicate_pk_rows / total_rows * 100` (excess rows,
+    /// same definition as `DiffReport.right_duplicate_pk_count`). Applies to `primary_key`, or to
+    /// every `composite_unique` group when `primary_key` is unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duplicate_key_pct: Option<f64>,
+    /// Maximum distinct colliding key tuples reported (default 10, `0` disables samples).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_key_sample_limit: Option<usize>,
+    /// Required lexicographic non-decreasing row order (across files and row groups).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sorted_by: Vec<String>,
+    /// Null placement for `sorted_by` (default `last`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nulls_order: Option<NullsOrder>,
+}
+
+/// Default number of distinct colliding key tuples reported by duplicate-key rules.
+pub const DEFAULT_DUPLICATE_KEY_SAMPLE_LIMIT: usize = 10;
+
+/// Null placement for `[table].sorted_by`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NullsOrder {
+    First,
+    #[default]
+    Last,
+}
+
+/// A single string or a list of strings (`forbid_regex = "x"` or `forbid_regex = ["x", "y"]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum StringOrList {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StringOrList {
+    /// All patterns in declaration order.
+    #[must_use]
+    pub fn to_vec(&self) -> Vec<String> {
+        match self {
+            Self::One(s) => vec![s.clone()],
+            Self::Many(v) => v.clone(),
+        }
+    }
+}
+
+/// TOML scalar literal used by `when_eq` / `when_in`, compared against the cell's canonical
+/// display string (strings verbatim; integers/decimals/booleans via their exact rendering).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum ScalarLiteral {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+}
+
+impl ScalarLiteral {
+    /// Canonical comparison string for this literal.
+    #[must_use]
+    pub fn canonical_string(&self) -> String {
+        match self {
+            Self::Bool(b) => b.to_string(),
+            Self::Int(i) => i.to_string(),
+            Self::Float(f) => f.to_string(),
+            Self::Str(s) => s.clone(),
+        }
+    }
+}
+
+/// `[[conditional_rules]]`: when `when_column` satisfies the condition, `target_column` must
+/// satisfy every configured predicate.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConditionalRule {
+    pub name: String,
+    pub when_column: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_eq: Option<ScalarLiteral>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_in: Option<Vec<ScalarLiteral>>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub when_not_null: bool,
+    pub target_column: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub must_be_null: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub not_null: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub forbid_blank: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forbid_regex: Option<StringOrList>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_values: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<NumericBound>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<NumericBound>,
+}
+
+/// Comparison operator for `[[column_comparisons]]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompareOp {
+    Lt,
+    Lte,
+    Eq,
+    Neq,
+    Gte,
+    Gt,
+}
+
+impl CompareOp {
+    /// Operator symbol for messages.
+    #[must_use]
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Lt => "<",
+            Self::Lte => "<=",
+            Self::Eq => "==",
+            Self::Neq => "!=",
+            Self::Gte => ">=",
+            Self::Gt => ">",
+        }
+    }
+
+    /// Whether `ord` (`left.cmp(right)`) satisfies the operator.
+    #[must_use]
+    pub fn holds(self, ord: Ordering) -> bool {
+        match self {
+            Self::Lt => ord == Ordering::Less,
+            Self::Lte => ord != Ordering::Greater,
+            Self::Eq => ord == Ordering::Equal,
+            Self::Neq => ord != Ordering::Equal,
+            Self::Gte => ord != Ordering::Less,
+            Self::Gt => ord == Ordering::Greater,
+        }
+    }
+}
+
+/// `[[column_comparisons]]`: exact row-wise `left <op> right`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnComparison {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub left: String,
+    pub op: CompareOp,
+    pub right: String,
+    /// When `true` (default) rows where either side is null pass; when `false` they fail.
+    #[serde(default = "default_true")]
+    pub allow_either_null: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Column-level contract constraints and drift thresholds.
@@ -518,6 +691,24 @@ pub struct ColumnContract {
     pub max_psi: Option<f64>,
     pub max_w1_sigma: Option<f64>,
     pub max_ndv_change_pct: Option<f64>,
+    /// Negative regex airlock: fail if any non-null string value matches any pattern.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forbid_regex: Option<StringOrList>,
+    /// Never emit matching/offending cell text for this column's rules (counts + locations only).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub redact_samples: bool,
+    /// Freshness: `MAX(col) >= as_of - max_age_days` (requires `--as-of`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_days: Option<f64>,
+    /// No value may be later than `--as-of` (requires `--as-of`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub forbid_future: bool,
+    /// Inclusive lower bound (`YYYY-MM-DD` = midnight UTC, or RFC 3339 instant).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_date: Option<String>,
+    /// Inclusive upper bound (`YYYY-MM-DD` = midnight UTC, or RFC 3339 instant).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_date: Option<String>,
 }
 
 impl ColumnContract {
@@ -740,6 +931,24 @@ impl Contract {
         }
 
         Ok(())
+    }
+
+    /// Returns true if any relative freshness rule (`max_age_days`, `forbid_future`) needs `--as-of`.
+    #[must_use]
+    pub fn needs_as_of(&self) -> bool {
+        self.columns
+            .values()
+            .any(|c| c.max_age_days.is_some() || c.forbid_future)
+    }
+
+    /// Columns whose rule output must never include cell text (`redact_samples = true`).
+    #[must_use]
+    pub fn redacted_columns(&self) -> Vec<String> {
+        self.columns
+            .iter()
+            .filter(|(_, c)| c.redact_samples)
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     /// Returns true if evaluating this contract requires a full baseline profile

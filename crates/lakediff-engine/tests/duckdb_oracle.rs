@@ -1243,6 +1243,8 @@ async fn regression_c1_c2_c3_ducklake_reuse_cross_float_and_initial_default_prun
         let chk = lakediff_engine::check(
             left_src.as_ref(),
             &lakediff_engine::CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: Some(c_path),
                 contract_object: None,
                 baseline: None,
@@ -1298,6 +1300,8 @@ async fn regression_r4_b1_ducklake_inlined_and_add_column_tier0_safety() {
         let chk = check(
             src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: Some(contract_path),
                 contract_object: None,
                 baseline: None,
@@ -1494,6 +1498,8 @@ async fn regression_r5_b1_ducklake_all_deleted_profile_and_strict_schema_mode() 
     let save_rep = check(
         s3_src.as_ref(),
         &CheckOptions {
+            as_of: None,
+            precomputed_duplicates: None,
             contract_path: None,
             contract_object: None,
             baseline: None,
@@ -1521,6 +1527,8 @@ async fn regression_r5_b1_ducklake_all_deleted_profile_and_strict_schema_mode() 
     let rep = check(
         s2_src.as_ref(),
         &CheckOptions {
+            as_of: None,
+            precomputed_duplicates: None,
             contract_path: Some(strict_contract.clone()),
             contract_object: None,
             baseline: Some(BaselineInput::Source(open_source(&s3_uri).await.unwrap())),
@@ -1547,6 +1555,8 @@ async fn regression_r5_b1_ducklake_all_deleted_profile_and_strict_schema_mode() 
     let rev_rep = check(
         s3_src.as_ref(),
         &CheckOptions {
+            as_of: None,
+            precomputed_duplicates: None,
             contract_path: Some(strict_contract.clone()),
             contract_object: None,
             baseline: Some(BaselineInput::Source(open_source(&s2_uri).await.unwrap())),
@@ -1570,6 +1580,8 @@ async fn regression_r5_b1_ducklake_all_deleted_profile_and_strict_schema_mode() 
     let diff_rep = check(
         s4_src.as_ref(),
         &CheckOptions {
+            as_of: None,
+            precomputed_duplicates: None,
             contract_path: Some(strict_contract),
             contract_object: None,
             baseline: Some(BaselineInput::Source(open_source(&s3_uri).await.unwrap())),

@@ -164,6 +164,8 @@ async fn p0_2_non_utf8_binary_and_uuid_unique_check_passes_without_false_prechec
     let chk = check(
         src.as_ref(),
         &CheckOptions {
+            as_of: None,
+            precomputed_duplicates: None,
             contract_path: Some(c_path),
             contract_object: None,
             baseline: None,
@@ -612,6 +614,8 @@ async fn dirty_wide_blobs_null_ambiguity_and_segment_attribution() {
     let chk = check(
         l_src.as_ref(),
         &CheckOptions {
+            as_of: None,
+            precomputed_duplicates: None,
             contract_path: None,
             contract_object: None,
             baseline: None,

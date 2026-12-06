@@ -375,6 +375,9 @@ pub async fn run_suite(
     }
 
     Ok(SuiteReport {
+        tables_skipped: 0,
+        as_of: None,
+        failures: Vec::new(),
         left_root: left_root.to_owned(),
         right_root: right_root.to_owned(),
         config_path: opts.config_path.display().to_string(),
@@ -467,6 +470,8 @@ async fn run_single_table(
         };
         let resolved_contract = resolve_contract_path(&opts.config_path, contract_ref);
         let check_opts = CheckOptions {
+            as_of: None,
+            precomputed_duplicates: None,
             contract_path: Some(resolved_contract),
             contract_object,
             baseline: None,
@@ -502,6 +507,8 @@ async fn run_single_table(
                         error: None,
                         diff_report: None,
                         check_report: Some(Box::new(rep)),
+                        dirty_keys_path: None,
+                        dirty_key_count: None,
                     },
                     findings: suite_findings,
                 }
@@ -534,6 +541,8 @@ async fn run_single_table(
             };
             let resolved_contract = resolve_contract_path(&opts.config_path, contract_ref);
             let check_opts = CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: Some(resolved_contract),
                 contract_object,
                 baseline: None,
@@ -575,6 +584,8 @@ async fn run_single_table(
                             error: None,
                             diff_report: None,
                             check_report: Some(Box::new(rep)),
+                            dirty_keys_path: None,
+                            dirty_key_count: None,
                         },
                         findings: suite_findings,
                     }
@@ -798,6 +809,8 @@ async fn run_single_table(
         };
 
         let check_opts = CheckOptions {
+            as_of: None,
+            precomputed_duplicates: None,
             contract_path: Some(resolved_contract),
             contract_object,
             baseline,
@@ -840,6 +853,8 @@ async fn run_single_table(
                         error: Some(msg),
                         diff_report,
                         check_report: None,
+                        dirty_keys_path: None,
+                        dirty_key_count: None,
                     },
                     findings: suite_findings,
                 };
@@ -871,6 +886,8 @@ async fn run_single_table(
             error: None,
             diff_report,
             check_report,
+            dirty_keys_path: None,
+            dirty_key_count: None,
         },
         findings: suite_findings,
     }
@@ -923,6 +940,8 @@ fn missing_table_outcome(
             error: None,
             diff_report: None,
             check_report: None,
+            dirty_keys_path: None,
+            dirty_key_count: None,
         },
         findings,
     }
@@ -960,6 +979,8 @@ fn error_table_outcome(
             error: Some(error),
             diff_report,
             check_report: None,
+            dirty_keys_path: None,
+            dirty_key_count: None,
         },
         findings: vec![finding],
     }

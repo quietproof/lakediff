@@ -143,6 +143,8 @@ async fn torture_p0_2_non_utf8_binary_and_uuid_unique_no_false_fail() {
     let rep = check(
         &src,
         &CheckOptions {
+            as_of: None,
+            precomputed_duplicates: None,
             contract_path: Some(contract_path),
             contract_object: None,
             baseline: None,

@@ -322,6 +322,9 @@ mod tests {
     #[test]
     fn report_payload_suite_accessors_match_report() {
         let suite = SuiteReport {
+            tables_skipped: 0,
+            as_of: None,
+            failures: Vec::new(),
             left_root: "s3://bucket/v1".to_owned(),
             right_root: "s3://bucket/v2".to_owned(),
             config_path: "suite.toml".to_owned(),

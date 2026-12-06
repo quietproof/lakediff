@@ -198,6 +198,8 @@ async fn run(cli: Cli) -> Result<u8> {
                 None => None,
             };
             let opts = CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: contract,
                 contract_object: object,
                 baseline: baseline_input,
@@ -745,6 +747,10 @@ mod tests {
             duplicate_pk_count: 0,
             left_duplicate_pk_count: 0,
             right_duplicate_pk_count: 0,
+            left_duplicate_pk_samples: Vec::new(),
+            right_duplicate_pk_samples: Vec::new(),
+            left_duplicate_stats: None,
+            right_duplicate_stats: None,
             canonicalized_float_count: 0,
             baseline_hash_only: false,
             schema_diff: SchemaDiff {
@@ -769,6 +775,8 @@ mod tests {
             vector_diff: Vec::new(),
             triage_pack_path: None,
             triage_pack_rows: 0,
+            dirty_keys_path: None,
+            dirty_key_count: None,
             findings: vec![],
             outcome: ExitOutcome::Clean,
         };

@@ -57,6 +57,10 @@ mod tests {
             duplicate_pk_count: 0,
             left_duplicate_pk_count: 0,
             right_duplicate_pk_count: 0,
+            left_duplicate_pk_samples: Vec::new(),
+            right_duplicate_pk_samples: Vec::new(),
+            left_duplicate_stats: None,
+            right_duplicate_stats: None,
             canonicalized_float_count: 4,
             baseline_hash_only: false,
             schema_diff: SchemaDiff::default(),
@@ -76,6 +80,8 @@ mod tests {
             vector_diff: Vec::new(),
             triage_pack_path: None,
             triage_pack_rows: 0,
+            dirty_keys_path: None,
+            dirty_key_count: None,
             findings: vec![],
             outcome: ExitOutcome::Finding,
         };
@@ -164,6 +170,9 @@ mod tests {
         use lakediff_engine::report::{SuiteReport, SuiteTableReport, SuiteTableStatus};
 
         let suite = SuiteReport {
+            tables_skipped: 0,
+            as_of: None,
+            failures: Vec::new(),
             left_root: "v1".to_owned(),
             right_root: "v2".to_owned(),
             config_path: "suite.toml".to_owned(),
@@ -193,6 +202,8 @@ mod tests {
                     error: None,
                     diff_report: None,
                     check_report: None,
+                    dirty_keys_path: None,
+                    dirty_key_count: None,
                 },
                 SuiteTableReport {
                     name: "orders".to_owned(),
@@ -211,6 +222,8 @@ mod tests {
                     error: None,
                     diff_report: None,
                     check_report: None,
+                    dirty_keys_path: None,
+                    dirty_key_count: None,
                 },
             ],
             findings: vec![],

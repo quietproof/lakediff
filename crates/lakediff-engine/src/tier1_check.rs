@@ -27,6 +27,7 @@ use lakediff_core::drift::{
 };
 use lakediff_core::hasher::ColumnarHasher;
 use lakediff_core::spill::{BUCKET_BUFFER_BYTES, NUM_BUCKETS, U128SpillWriter};
+use lakediff_core::temporal::AsOf;
 use lakediff_core::vector_drift::{
     STITCHING_MAX_TAB_COLS, StitchingProfile, StitchingProfiler, StitchingReport, StitchingStatus,
     VectorColumnProfile, VectorColumnProfiler, VectorEncoding, VectorRowError, VectorSpec,
@@ -37,7 +38,7 @@ use lakediff_source::{LakeSource, ScanOptions, StatsStatus, TableSnapshotMeta};
 use regex::Regex;
 
 use crate::report::{
-    CheckReport, ColumnDriftReport, ExitOutcome, Finding, RuleResult, Severity,
+    CheckReport, ColumnDriftReport, DuplicateKeySample, ExitOutcome, Finding, RuleResult, Severity,
     StitchingDriftReport, VectorDriftReport,
 };
 
@@ -71,6 +72,24 @@ pub struct CheckOptions {
     pub save_profile: Option<PathBuf>,
     pub budget: Arc<MemoryBudget>,
     pub vector_columns: Vec<VectorSpec>,
+    /// Deterministic evaluation instant for relative freshness rules (`--as-of`).
+    pub as_of: Option<AsOf>,
+    /// Duplicate-key counts already computed by a keyed diff over the same dataset and key.
+    pub precomputed_duplicates: Option<PrecomputedDuplicates>,
+}
+
+/// Exact duplicate-key accounting reused from a suite keyed diff over the same `right` dataset.
+///
+/// Only constructed when the diff scanned every right row (no content/page pruning) with
+/// `--on-dup warn|match` on exactly `key_columns` (order-insensitive), so counts are complete.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrecomputedDuplicates {
+    pub key_columns: Vec<String>,
+    pub total_rows: u64,
+    pub duplicate_pk_rows: u64,
+    pub participating_rows: u64,
+    pub distinct_duplicate_keys: u64,
+    pub samples: Vec<DuplicateKeySample>,
 }
 
 fn create_spill_writer(budget: &Arc<MemoryBudget>) -> Result<U128SpillWriter> {
@@ -1181,6 +1200,10 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
     for missing_col in missing_contract_cols {
         let msg = format!("contract column `{missing_col}` not found in dataset");
         rules.push(RuleResult {
+            duplicate_stats: None,
+            duplicate_key_samples: Vec::new(),
+            violation_samples: Vec::new(),
+            redacted: false,
             rule_id: "contract.missing_column".to_owned(),
             column: Some(missing_col.clone()),
             passed: false,
@@ -1980,6 +2003,10 @@ fn push_rule_and_finding(
     message: String,
 ) {
     rules.push(RuleResult {
+        duplicate_stats: None,
+        duplicate_key_samples: Vec::new(),
+        violation_samples: Vec::new(),
+        redacted: false,
         rule_id: rule_id.to_owned(),
         column: column.clone(),
         passed,
@@ -3035,6 +3062,8 @@ regex = "^(paid|pending)$"
         let report = check(
             src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: Some(contract_path),
                 contract_object: None,
                 baseline: None,
@@ -3108,6 +3137,8 @@ regex = "^(paid|pending)$"
         let in_mem = check(
             dup_src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: Some(contract_path.clone()),
                 contract_object: None,
                 baseline: None,
@@ -3124,6 +3155,8 @@ regex = "^(paid|pending)$"
         let spilled = check(
             dup_src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: Some(contract_path.clone()),
                 contract_object: None,
                 baseline: None,
@@ -3153,6 +3186,8 @@ regex = "^(paid|pending)$"
         let uniq_spilled = check(
             uniq_src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: Some(contract_path),
                 contract_object: None,
                 baseline: None,
@@ -3225,6 +3260,8 @@ regex = "^(paid|pending)$"
         let save_res = check(
             base_src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: None,
                 contract_object: None,
                 baseline: None,
@@ -3242,6 +3279,8 @@ regex = "^(paid|pending)$"
         let drift_res = check(
             curr_src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: Some(contract_path),
                 contract_object: None,
                 baseline: Some(BaselineInput::ProfileFile(profile_path)),
@@ -3303,6 +3342,8 @@ unique = true
         let report = check(
             src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: Some(contract_path),
                 contract_object: None,
                 baseline: None,
@@ -3358,6 +3399,8 @@ unique = true
         let report = check(
             src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: Some(contract_path),
                 contract_object: None,
                 baseline: None,
@@ -3471,6 +3514,8 @@ regex = "^Binary$"
         let report = check(
             src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: Some(contract_path),
                 contract_object: None,
                 baseline: None,
@@ -3648,6 +3693,8 @@ regex = "^Binary$"
         let save_rep = check(
             zero_src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: None,
                 contract_object: None,
                 baseline: None,
@@ -3678,6 +3725,8 @@ regex = "^Binary$"
             let rep = check(
                 nonzero_src.as_ref(),
                 &CheckOptions {
+                    as_of: None,
+                    precomputed_duplicates: None,
                     contract_path: Some(strict_contract.clone()),
                     contract_object: None,
                     baseline: Some(baseline),
@@ -3706,6 +3755,8 @@ regex = "^Binary$"
         let rev_rep = check(
             zero_src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: Some(strict_contract.clone()),
                 contract_object: None,
                 baseline: Some(BaselineInput::Source(
@@ -3735,6 +3786,8 @@ regex = "^Binary$"
         let diff_rep = check(
             diff_src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: Some(strict_contract.clone()),
                 contract_object: None,
                 baseline: Some(BaselineInput::Source(
@@ -3760,6 +3813,8 @@ regex = "^Binary$"
         let diff_rev_rep = check(
             zero_src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: Some(strict_contract),
                 contract_object: None,
                 baseline: Some(BaselineInput::Source(
@@ -3914,6 +3969,8 @@ exclusive_max = 10.0
         let report = check(
             src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: Some(contract_toml),
                 contract_object: None,
                 baseline: None,
@@ -3974,6 +4031,8 @@ schema:
         let odcs_report = check(
             src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: Some(odcs_yaml),
                 contract_object: Some("scores".to_owned()),
                 baseline: None,
@@ -4066,6 +4125,8 @@ schema:
         let drift_rep = check(
             curr_src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: None,
                 contract_object: None,
                 baseline: Some(BaselineInput::Source(base_src)),
@@ -4144,6 +4205,8 @@ schema:
         let rep = check(
             curr_src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: None,
                 contract_object: None,
                 baseline: Some(BaselineInput::Source(base_src)),
@@ -4211,6 +4274,8 @@ schema:
         let rep = check(
             curr_src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: None,
                 contract_object: None,
                 baseline: Some(BaselineInput::Source(base_src)),
@@ -4280,6 +4345,8 @@ schema:
         let rep = check(
             curr_src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: None,
                 contract_object: None,
                 baseline: Some(BaselineInput::Source(base_src)),
@@ -4346,6 +4413,8 @@ forbid_values = ["-999", "UNKNOWN"]
         let report = check(
             src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: Some(contract_path),
                 contract_object: None,
                 baseline: None,
@@ -4420,6 +4489,8 @@ forbid_values = ["-999", "UNKNOWN"]
         let report_pass = check(
             src_pass.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: Some(pass_contract),
                 contract_object: None,
                 baseline: None,
@@ -4448,6 +4519,8 @@ forbid_values = ["-999", "UNKNOWN"]
         let report_fail = check(
             src_fail.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: Some(fail_contract),
                 contract_object: None,
                 baseline: None,
@@ -4475,6 +4548,8 @@ forbid_values = ["-999", "UNKNOWN"]
         let report_missing = check(
             src_fail.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: Some(missing_contract),
                 contract_object: None,
                 baseline: None,
@@ -4552,6 +4627,8 @@ min = 0.0
         let report = check(
             src.as_ref(),
             &CheckOptions {
+                as_of: None,
+                precomputed_duplicates: None,
                 contract_path: Some(contract_path),
                 contract_object: None,
                 baseline: None,

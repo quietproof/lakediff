@@ -69,6 +69,125 @@ pub(crate) fn format_arrow_cell(
     format_arrow_cell_depth(array, row, max_items, max_chars, 0, false)
 }
 
+/// Exact JSON rendering of one Arrow cell for machine-readable exports and key samples.
+///
+/// * integers → exact JSON integers (no `f64` rounding above 2^53)
+/// * finite floats → JSON numbers; `NaN`/`±inf` → strings
+/// * decimals, dates, timestamps, times, durations, intervals, binary, nested → exact strings
+/// * dictionary / run-end encoded cells are unwrapped to their logical value
+pub(crate) fn arrow_cell_to_json(array: &dyn Array, row: usize) -> serde_json::Value {
+    use serde_json::Value;
+    if row >= array.len() || array.is_null(row) {
+        return Value::Null;
+    }
+    match array.data_type() {
+        DataType::Null => Value::Null,
+        DataType::Boolean => array
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .map_or(Value::Null, |a| Value::Bool(a.value(row))),
+        DataType::Int8 => json_i64::<Int8Type>(array, row),
+        DataType::Int16 => json_i64::<Int16Type>(array, row),
+        DataType::Int32 => json_i64::<Int32Type>(array, row),
+        DataType::Int64 => json_i64::<Int64Type>(array, row),
+        DataType::UInt8 => json_u64::<UInt8Type>(array, row),
+        DataType::UInt16 => json_u64::<UInt16Type>(array, row),
+        DataType::UInt32 => json_u64::<UInt32Type>(array, row),
+        DataType::UInt64 => json_u64::<UInt64Type>(array, row),
+        DataType::Float16 => array
+            .as_any()
+            .downcast_ref::<Float16Array>()
+            .map_or(Value::Null, |a| json_f64(f64::from(a.value(row).to_f32()))),
+        DataType::Float32 => array
+            .as_any()
+            .downcast_ref::<PrimitiveArray<Float32Type>>()
+            .map_or(Value::Null, |a| json_f64(f64::from(a.value(row)))),
+        DataType::Float64 => array
+            .as_any()
+            .downcast_ref::<PrimitiveArray<Float64Type>>()
+            .map_or(Value::Null, |a| json_f64(a.value(row))),
+        DataType::Utf8 => array
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .map_or(Value::Null, |a| Value::String(a.value(row).to_owned())),
+        DataType::LargeUtf8 => array
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .map_or(Value::Null, |a| Value::String(a.value(row).to_owned())),
+        DataType::Utf8View => array
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .map_or(Value::Null, |a| Value::String(a.value(row).to_owned())),
+        DataType::Dictionary(key_dt, _) => match key_dt.as_ref() {
+            DataType::Int8 => json_dict::<Int8Type>(array, row),
+            DataType::Int16 => json_dict::<Int16Type>(array, row),
+            DataType::Int32 => json_dict::<Int32Type>(array, row),
+            DataType::Int64 => json_dict::<Int64Type>(array, row),
+            DataType::UInt8 => json_dict::<UInt8Type>(array, row),
+            DataType::UInt16 => json_dict::<UInt16Type>(array, row),
+            DataType::UInt32 => json_dict::<UInt32Type>(array, row),
+            DataType::UInt64 => json_dict::<UInt64Type>(array, row),
+            _ => Value::String(format_arrow_cell(array, row, usize::MAX, usize::MAX)),
+        },
+        DataType::RunEndEncoded(run_dt, _) => match run_dt.data_type() {
+            DataType::Int16 => json_ree::<arrow_array::types::Int16Type>(array, row),
+            DataType::Int32 => json_ree::<Int32Type>(array, row),
+            DataType::Int64 => json_ree::<Int64Type>(array, row),
+            _ => Value::String(format_arrow_cell(array, row, usize::MAX, usize::MAX)),
+        },
+        _ => Value::String(format_arrow_cell(array, row, usize::MAX, usize::MAX)),
+    }
+}
+
+fn json_f64(v: f64) -> serde_json::Value {
+    serde_json::Number::from_f64(v).map_or_else(
+        || serde_json::Value::String(v.to_string()),
+        serde_json::Value::Number,
+    )
+}
+
+fn json_i64<T: ArrowPrimitiveType>(array: &dyn Array, row: usize) -> serde_json::Value
+where
+    T::Native: Into<i64>,
+{
+    array
+        .as_any()
+        .downcast_ref::<PrimitiveArray<T>>()
+        .map_or(serde_json::Value::Null, |a| {
+            serde_json::Value::from(a.value(row).into())
+        })
+}
+
+fn json_u64<T: ArrowPrimitiveType>(array: &dyn Array, row: usize) -> serde_json::Value
+where
+    T::Native: Into<u64>,
+{
+    array
+        .as_any()
+        .downcast_ref::<PrimitiveArray<T>>()
+        .map_or(serde_json::Value::Null, |a| {
+            serde_json::Value::from(a.value(row).into())
+        })
+}
+
+fn json_dict<K: ArrowDictionaryKeyType>(array: &dyn Array, row: usize) -> serde_json::Value {
+    let Some(dict) = array.as_any().downcast_ref::<DictionaryArray<K>>() else {
+        return serde_json::Value::Null;
+    };
+    let Some(idx) = dict.keys().value(row).to_usize() else {
+        return serde_json::Value::Null;
+    };
+    arrow_cell_to_json(dict.values().as_ref(), idx)
+}
+
+fn json_ree<R: RunEndIndexType>(array: &dyn Array, row: usize) -> serde_json::Value {
+    let Some(run) = array.as_any().downcast_ref::<RunArray<R>>() else {
+        return serde_json::Value::Null;
+    };
+    let physical = run.get_physical_index(row);
+    arrow_cell_to_json(run.values().as_ref(), physical)
+}
+
 pub(crate) fn format_sample_cell(array: &dyn Array, row: usize, max_chars: usize) -> String {
     format_arrow_cell_depth(array, row, 64, max_chars, 0, true)
 }

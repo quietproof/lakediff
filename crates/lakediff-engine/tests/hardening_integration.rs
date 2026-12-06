@@ -201,6 +201,8 @@ regex = "^(ok|warn)$"
     let pass_rep = check(
         base_src.as_ref(),
         &CheckOptions {
+            as_of: None,
+            precomputed_duplicates: None,
             contract_path: Some(contract_pass),
             contract_object: None,
             baseline: None,
@@ -246,6 +248,8 @@ not_null = true
     let fail_rep = check(
         curr_src.as_ref(),
         &CheckOptions {
+            as_of: None,
+            precomputed_duplicates: None,
             contract_path: Some(contract_fail),
             contract_object: None,
             baseline: Some(BaselineInput::Source(

@@ -1,6 +1,8 @@
 mod arrow_fmt;
 pub mod diff_export;
+pub mod dirty_keys;
 pub mod init;
+pub mod multiset_hash;
 pub mod report;
 pub mod snapshot;
 pub mod suite;

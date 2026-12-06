@@ -136,6 +136,140 @@ pub struct RuleResult {
     pub passed: bool,
     pub failed_count: u64,
     pub message: String,
+    /// Duplicate-key statistics for `contract.primary_key` / `contract.composite_unique` /
+    /// `contract.unique` rules (`duplicate_pk_rows` = excess rows, same as
+    /// `DiffReport.right_duplicate_pk_count`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_stats: Option<DuplicateKeyStats>,
+    /// Up to `duplicate_key_sample_limit` distinct colliding key tuples, highest multiplicity first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub duplicate_key_samples: Vec<DuplicateKeySample>,
+    /// Positional violation samples (row locations; cell text only when not redacted).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub violation_samples: Vec<RuleViolationSample>,
+    /// `true` when `redact_samples = true` suppressed all cell text for this rule.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redacted: bool,
+}
+
+impl RuleResult {
+    /// Construct a rule result without duplicate statistics or violation samples.
+    #[must_use]
+    pub fn new(
+        rule_id: impl Into<String>,
+        column: Option<String>,
+        passed: bool,
+        failed_count: u64,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            rule_id: rule_id.into(),
+            column,
+            passed,
+            failed_count,
+            message: message.into(),
+            duplicate_stats: None,
+            duplicate_key_samples: Vec::new(),
+            violation_samples: Vec::new(),
+            redacted: false,
+        }
+    }
+}
+
+/// Exact duplicate-key accounting for a key/column group.
+///
+/// * `duplicate_pk_rows` — **excess** rows: `Σ (count − 1)` over keys with `count ≥ 2`
+///   (identical to `DiffReport.right_duplicate_pk_count`).
+/// * `participating_rows` — `Σ count` over keys with `count ≥ 2` (every row sharing a key).
+/// * `distinct_duplicate_keys` — number of distinct keys with `count ≥ 2`.
+/// * `observed_pct` — `duplicate_pk_rows / total_rows * 100` (`0.0` when `total_rows == 0`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DuplicateKeyStats {
+    pub key_columns: Vec<String>,
+    pub total_rows: u64,
+    pub duplicate_pk_rows: u64,
+    pub participating_rows: u64,
+    pub distinct_duplicate_keys: u64,
+    pub observed_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duplicate_key_pct: Option<f64>,
+    /// `true` when the counts were reused from the suite's keyed diff duplicate pass.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reused_from_diff: bool,
+}
+
+/// One colliding key tuple with its multiplicity (`{"key": {...}, "count": 4}`).
+///
+/// `key` preserves primary-key column order; integers are emitted as exact JSON integers
+/// (no `f64` rounding above 2^53) and decimals as exact strings. When the key values cannot be
+/// materialized (e.g. the left side of an `--against` snapshot diff) `key` is empty and
+/// `pk_hash` carries the 128-bit canonical key hash.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DuplicateKeySample {
+    pub key: OrderedJsonMap,
+    pub count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pk_hash: Option<String>,
+}
+
+/// Insertion-ordered JSON object (serialized as a JSON object, preserving column order).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OrderedJsonMap(pub Vec<(String, serde_json::Value)>);
+
+impl Serialize for OrderedJsonMap {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (k, v) in &self.0 {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for OrderedJsonMap {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OrderedJsonMap;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some((k, v)) = access.next_entry::<String, serde_json::Value>()? {
+                    out.push((k, v));
+                }
+                Ok(OrderedJsonMap(out))
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+/// Location of one contract violation. `value` is **never** populated when the rule's column
+/// sets `redact_samples = true`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleViolationSample {
+    /// Source file path (or display name) containing the row, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// 0-based row offset inside `file`.
+    pub row: u64,
+    /// Index of the matching pattern inside `forbid_regex` (when applicable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern_index: Option<usize>,
+    /// Offending cell text (omitted when redacted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -394,6 +528,18 @@ pub struct DiffReport {
     pub left_duplicate_pk_count: u64,
     #[serde(default)]
     pub right_duplicate_pk_count: u64,
+    /// Top-N colliding left key tuples (highest multiplicity first; `--on-dup warn|match`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_duplicate_pk_samples: Vec<DuplicateKeySample>,
+    /// Top-N colliding right key tuples (highest multiplicity first; `--on-dup warn|match`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub right_duplicate_pk_samples: Vec<DuplicateKeySample>,
+    /// Exact left duplicate accounting (populated when `--on-dup warn|match` counted duplicates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_duplicate_stats: Option<DuplicateKeyStats>,
+    /// Exact right duplicate accounting (populated when `--on-dup warn|match` counted duplicates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_duplicate_stats: Option<DuplicateKeyStats>,
     pub canonicalized_float_count: u64,
     pub baseline_hash_only: bool,
     pub schema_diff: SchemaDiff,
@@ -426,6 +572,12 @@ pub struct DiffReport {
     pub triage_pack_path: Option<String>,
     #[serde(default)]
     pub triage_pack_rows: u64,
+    /// Path of the streamed `--write-dirty-keys` export, when requested and written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty_keys_path: Option<String>,
+    /// Number of dirty-key rows written (`added + removed + modified`, after tolerance).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty_key_count: Option<u64>,
     pub findings: Vec<Finding>,
     pub outcome: ExitOutcome,
 }
@@ -458,6 +610,9 @@ pub enum SuiteTableStatus {
     MissingLeft,
     MissingRight,
     Error,
+    /// `skip_if_same_inputs = true` and both sides resolved to the identical file set
+    /// (or matching caller-supplied `left_sha256`/`right_sha256`); Parquet was not scanned.
+    SkippedIdentical,
 }
 
 /// Per-table result entry inside a [`SuiteReport`].
@@ -487,6 +642,22 @@ pub struct SuiteTableReport {
     pub diff_report: Option<Box<DiffReport>>,
     #[serde(default)]
     pub check_report: Option<Box<CheckReport>>,
+    /// Dirty-key export path (`--write-dirty-keys-dir`), `null` when not written.
+    #[serde(default)]
+    pub dirty_keys_path: Option<String>,
+    /// Dirty-key rows written, `null` when no export was written for this table.
+    #[serde(default)]
+    pub dirty_key_count: Option<u64>,
+}
+
+/// One concise failure entry in [`SuiteReport::failures`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuiteFailure {
+    pub table: String,
+    /// `error`, `missing`, `contract`, `drift`, `diff`, or `expect`.
+    pub kind: String,
+    pub rule_id: String,
+    pub message: String,
 }
 
 /// Aggregated multi-table suite report across a `lakediff suite` run.
@@ -511,6 +682,47 @@ pub struct SuiteReport {
     pub memory_limit_resolved_bytes: usize,
     #[serde(default)]
     pub memory_limit_source: String,
+    /// Tables that were skipped with `status = "skipped_identical"`.
+    #[serde(default)]
+    pub tables_skipped: usize,
+    /// Deterministic `--as-of` instant used for freshness rules (RFC 3339 UTC), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
+    /// Concise failure summary in `suite.toml` declaration order (Error-severity findings of
+    /// non-clean tables).
+    #[serde(default)]
+    pub failures: Vec<SuiteFailure>,
+}
+
+/// Canonical order-independent, duplicate-preserving multiset dataset digest (`lakediff hash`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HashReport {
+    pub uri: String,
+    /// Digest construction version (`lkdf-multiset-v1`).
+    pub format_version: String,
+    /// 256-bit BLAKE3 digest (hex) over the schema digest, row count, and multiset accumulator.
+    pub digest_blake3: String,
+    /// BLAKE3 (hex) of the canonical, name-sorted column/type list.
+    pub schema_digest: String,
+    pub row_count: u64,
+    /// Hashed columns in canonical (byte-wise name-sorted) order.
+    pub columns: Vec<HashColumn>,
+    pub files_hashed: usize,
+    #[serde(default)]
+    pub canonicalized_float_count: u64,
+    #[serde(default)]
+    pub memory_limit_resolved_bytes: usize,
+    #[serde(default)]
+    pub memory_limit_source: String,
+    pub findings: Vec<Finding>,
+    pub outcome: ExitOutcome,
+}
+
+/// One hashed column and its canonical logical type string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HashColumn {
+    pub name: String,
+    pub canonical_type: String,
 }
 
 #[cfg(test)]
