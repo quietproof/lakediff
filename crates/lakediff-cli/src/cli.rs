@@ -13,6 +13,8 @@ use lakediff_engine::report::OnDupPolicy;
     about = "Pure-Rust lakehouse diff, contract, and drift engine"
 )]
 pub(crate) struct Cli {
+    #[arg(long, global = true, env = "LAKEDIFF_TMPDIR", value_name = "DIR")]
+    pub(crate) spill_dir: Option<PathBuf>,
     #[command(subcommand)]
     pub(crate) command: Command,
 }
@@ -949,5 +951,31 @@ mod tests {
             }
             _ => panic!("expected Check"),
         }
+    }
+
+    #[test]
+    fn parses_global_spill_dir_flag() {
+        let cli = Cli::try_parse_from([
+            "lakediff",
+            "--spill-dir",
+            "/tmp/lakediff-spill",
+            "inspect",
+            "a.parquet",
+        ])
+        .unwrap();
+        assert_eq!(cli.spill_dir, Some(PathBuf::from("/tmp/lakediff-spill")));
+
+        let after_sub = Cli::try_parse_from([
+            "lakediff",
+            "diff",
+            "a.parquet",
+            "b.parquet",
+            "--key",
+            "id",
+            "--spill-dir",
+            "/tmp/sub-spill",
+        ])
+        .unwrap();
+        assert_eq!(after_sub.spill_dir, Some(PathBuf::from("/tmp/sub-spill")));
     }
 }

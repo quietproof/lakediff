@@ -17,4 +17,8 @@ pub use budget::{
     MAX_AUTO_LIMIT_BYTES, MemoryBudget, MemoryLimitSource, ResolvedMemoryLimit, StateBudgetGuard,
 };
 pub use error::{LakeDiffError, Result};
-pub use spill::RowOffsetOrigin;
+pub use spill::{
+    DEFAULT_LOC_QUEUE_IN_MEM_CAP, ExternalSortedRunWriter, KWayLoserTreeMerger, RowOffsetOrigin,
+    SpillableLocQueue, SpillableLocQueueIter, is_path_on_tmpfs, parse_mountinfo_is_tmpfs,
+    resolve_spill_base_dir, set_global_spill_dir,
+};

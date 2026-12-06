@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -34,8 +34,9 @@ use lakediff_core::shapley::{
 };
 use lakediff_core::snap::{SnapBucketIter, SnapReader, SnapRecord};
 use lakediff_core::spill::{
-    InFlightRecord, NUM_BUCKETS, RecordSpillReader, RecordSpillWriter, RowLoc, SequentialFrameLog,
-    SequentialFrameReader, SpillRecord, max_in_mem_rows,
+    ExternalSortedRunWriter, InFlightRecord, KWayLoserTreeMerger, NUM_BUCKETS, RecordSpillReader,
+    RecordSpillWriter, RowLoc, SequentialFrameLog, SequentialFrameReader, SpillRecord,
+    SpillableLocQueue, max_in_mem_rows,
 };
 use lakediff_core::vector_drift::{
     VectorEncoding, VectorPairMetrics, VectorRowError, VectorSpec, decode_vector_row,
@@ -790,7 +791,11 @@ pub async fn tier2_diff(
     let sum_delta_cols: Vec<String> = opts
         .expect
         .as_ref()
-        .map(|e| e.max_sum_delta_pct.keys().cloned().collect())
+        .map(|e| {
+            let mut cols: BTreeSet<String> = e.max_sum_delta_pct.keys().cloned().collect();
+            cols.extend(e.max_abs_sum_delta.keys().cloned());
+            cols.into_iter().collect()
+        })
         .unwrap_or_default();
     let run_shapley_observer = opts.shapley || !sum_delta_cols.is_empty();
     let vector_or_triage_observer = opts.min_cosine.is_some()
@@ -1793,7 +1798,8 @@ async fn diff_against_snap(
         let in_mem_l2_cap = (opts.budget.state_limit() / 2).max(InFlightRecord::BYTE_LEN * 2);
         for b in 0..NUM_BUCKETS {
             let snap_count = snap_reader.bucket_meta(b)?.row_count;
-            let right_bytes = file_len(&right_reader.bucket_path(b));
+            let right_bytes =
+                usize::try_from(try_file_len(&right_reader.bucket_path(b))?).unwrap_or(usize::MAX);
             if snap_count == 0 && right_bytes == 0 {
                 continue;
             }
@@ -1952,6 +1958,7 @@ async fn diff_against_snap(
             || !exp.max_val_to_null_pct.is_empty()
             || !exp.max_null_to_val_pct.is_empty()
             || !exp.max_sum_delta_pct.is_empty()
+            || !exp.max_abs_sum_delta.is_empty()
         {
             return Err(LakeDiffError::Unsupported(
                 "column-level --expect rules are not supported with --against <.snap>".to_owned(),
@@ -2312,7 +2319,8 @@ async fn run_in_memory_probe_skip(
         for b in 0..NUM_BUCKETS {
             let b_end =
                 b_cursor + build_vec[b_cursor..].partition_point(|r| (r.l1_bucket() as usize) <= b);
-            let probe_bytes = file_len(&probe_reader.bucket_path(b));
+            let probe_bytes =
+                usize::try_from(try_file_len(&probe_reader.bucket_path(b))?).unwrap_or(usize::MAX);
             if b_cursor == b_end && probe_bytes == 0 {
                 b_cursor = b_end;
                 continue;
@@ -2601,8 +2609,10 @@ fn merge_spill_readers(
         let mut right_buf: Vec<InFlightRecord> = Vec::new();
         let mut sort_scratch: Vec<InFlightRecord> = Vec::new();
         for b in 0..NUM_BUCKETS {
-            let left_bytes = file_len(&left_reader.bucket_path(b));
-            let right_bytes = file_len(&right_reader.bucket_path(b));
+            let left_bytes =
+                usize::try_from(try_file_len(&left_reader.bucket_path(b))?).unwrap_or(usize::MAX);
+            let right_bytes =
+                usize::try_from(try_file_len(&right_reader.bucket_path(b))?).unwrap_or(usize::MAX);
             if left_bytes == 0 && right_bytes == 0 {
                 continue;
             }
@@ -2651,8 +2661,10 @@ fn merge_spill_readers(
     let mut l2_buckets: Vec<usize> = Vec::new();
 
     for b in 0..NUM_BUCKETS {
-        let left_bytes = file_len(&left_reader.bucket_path(b));
-        let right_bytes = file_len(&right_reader.bucket_path(b));
+        let left_bytes =
+            usize::try_from(try_file_len(&left_reader.bucket_path(b))?).unwrap_or(usize::MAX);
+        let right_bytes =
+            usize::try_from(try_file_len(&right_reader.bucket_path(b))?).unwrap_or(usize::MAX);
         if left_bytes == 0 && right_bytes == 0 {
             continue;
         }
@@ -2721,10 +2733,7 @@ fn read_split16_slice(path: &Path, out: &mut Vec<InFlightRecord>) -> Result<()> 
     out.clear();
     let bytes = std::fs::read(path)?;
     out.reserve(bytes.len() / InFlightRecord::BYTE_LEN);
-    for chunk in bytes.chunks_exact(InFlightRecord::BYTE_LEN) {
-        let raw: &[u8; 32] = chunk
-            .try_into()
-            .map_err(|_| LakeDiffError::SpillCorrupt("invalid split16 record length".to_owned()))?;
+    for raw in bytes.as_chunks::<{ InFlightRecord::BYTE_LEN }>().0 {
         out.push(InFlightRecord::from_le_bytes(raw));
     }
     Ok(())
@@ -2784,7 +2793,28 @@ fn merge_bucket_l2_disk(
     }
     let right_l2_reader = right_l2_writer.finish()?;
 
+    let in_mem_l2_cap = (opts.budget.state_limit() / 2).max(InFlightRecord::BYTE_LEN * 2);
+
     for b2 in 0..NUM_BUCKETS {
+        let left_b2_bytes =
+            usize::try_from(try_file_len(&left_l2_reader.bucket_path(b2))?).unwrap_or(usize::MAX);
+        let right_b2_bytes =
+            usize::try_from(try_file_len(&right_l2_reader.bucket_path(b2))?).unwrap_or(usize::MAX);
+        if left_b2_bytes == 0 && right_b2_bytes == 0 {
+            continue;
+        }
+        if left_b2_bytes.saturating_add(right_b2_bytes) > in_mem_l2_cap {
+            merge_bucket_external_kway(
+                &left_l2_reader,
+                &right_l2_reader,
+                b2,
+                opts,
+                left_buf,
+                sort_scratch,
+                acc,
+            )?;
+            continue;
+        }
         left_buf.clear();
         right_buf.clear();
         left_l2_reader.read_bucket_into::<InFlightRecord>(b2, left_buf)?;
@@ -2796,6 +2826,168 @@ fn merge_bucket_l2_disk(
         sort_records_with_scratch(right_buf, sort_scratch);
         merge_join_sorted_slices(left_buf, right_buf, acc)?;
     }
+    Ok(())
+}
+
+#[inline]
+fn cmp_inflight_record(a: &InFlightRecord, b: &InFlightRecord) -> Ordering {
+    (a.pk_hash, a.val_hash, a.loc.file_idx, a.loc.row_offset).cmp(&(
+        b.pk_hash,
+        b.val_hash,
+        b.loc.file_idx,
+        b.loc.row_offset,
+    ))
+}
+
+fn build_sorted_runs_for_bucket(
+    reader: &RecordSpillReader<32>,
+    b2: usize,
+    run_cap_records: usize,
+    chunk: &mut Vec<InFlightRecord>,
+    sort_scratch: &mut Vec<InFlightRecord>,
+    budget: &Arc<MemoryBudget>,
+) -> Result<KWayLoserTreeMerger<32>> {
+    let mut writer = ExternalSortedRunWriter::<32>::new_temp(Some(Arc::clone(budget)))?;
+    chunk.clear();
+    reader.for_each_bucket_record::<InFlightRecord, _>(b2, |rec| {
+        chunk.push(rec);
+        if chunk.len() >= run_cap_records {
+            sort_records_with_scratch(chunk, sort_scratch);
+            writer.write_run(chunk)?;
+            chunk.clear();
+        }
+        Ok(())
+    })?;
+    if !chunk.is_empty() {
+        sort_records_with_scratch(chunk, sort_scratch);
+        writer.write_run(chunk)?;
+        chunk.clear();
+    }
+    sort_scratch.clear();
+    writer.finish_with_cmp::<InFlightRecord, _>(cmp_inflight_record)
+}
+
+fn merge_bucket_external_kway(
+    left_l2_reader: &RecordSpillReader<32>,
+    right_l2_reader: &RecordSpillReader<32>,
+    b2: usize,
+    opts: &DiffOptions,
+    chunk_buf: &mut Vec<InFlightRecord>,
+    sort_scratch: &mut Vec<InFlightRecord>,
+    acc: &mut DiffAccumulator,
+) -> Result<()> {
+    let run_cap_bytes = (opts.budget.state_limit() / 8).clamp(64 * 1024, 16 * 1024 * 1024);
+    let run_cap_records = (run_cap_bytes / InFlightRecord::BYTE_LEN).max(1);
+
+    let mut left_merger = build_sorted_runs_for_bucket(
+        left_l2_reader,
+        b2,
+        run_cap_records,
+        chunk_buf,
+        sort_scratch,
+        &opts.budget,
+    )?;
+    let mut right_merger = build_sorted_runs_for_bucket(
+        right_l2_reader,
+        b2,
+        run_cap_records,
+        chunk_buf,
+        sort_scratch,
+        &opts.budget,
+    )?;
+
+    let mut next_l = left_merger.pop_next_by(cmp_inflight_record)?;
+    let mut next_r = right_merger.pop_next_by(cmp_inflight_record)?;
+
+    while next_l.is_some() || next_r.is_some() {
+        let pk = match (next_l, next_r) {
+            (Some(l), Some(r)) => l.pk_hash.min(r.pk_hash),
+            (Some(l), None) => l.pk_hash,
+            (None, Some(r)) => r.pk_hash,
+            (None, None) => break,
+        };
+        let has_l = next_l.is_some_and(|l| l.pk_hash == pk);
+        let has_r = next_r.is_some_and(|r| r.pk_hash == pk);
+
+        if has_l && has_r {
+            let mut left_count = 0usize;
+            let mut right_count = 0usize;
+            let mut unmatched_l = SpillableLocQueue::new();
+            let mut unmatched_r = SpillableLocQueue::new();
+
+            loop {
+                let l_in_grp = next_l.filter(|rec| rec.pk_hash == pk);
+                let r_in_grp = next_r.filter(|rec| rec.pk_hash == pk);
+                match (l_in_grp, r_in_grp) {
+                    (Some(lr), Some(rr)) => match lr.val_hash.cmp(&rr.val_hash) {
+                        Ordering::Equal => {
+                            left_count += 1;
+                            right_count += 1;
+                            next_l = left_merger.pop_next_by(cmp_inflight_record)?;
+                            next_r = right_merger.pop_next_by(cmp_inflight_record)?;
+                        }
+                        Ordering::Less => {
+                            left_count += 1;
+                            unmatched_l.push(lr.loc)?;
+                            next_l = left_merger.pop_next_by(cmp_inflight_record)?;
+                        }
+                        Ordering::Greater => {
+                            right_count += 1;
+                            unmatched_r.push(rr.loc)?;
+                            next_r = right_merger.pop_next_by(cmp_inflight_record)?;
+                        }
+                    },
+                    (Some(lr), None) => {
+                        left_count += 1;
+                        unmatched_l.push(lr.loc)?;
+                        next_l = left_merger.pop_next_by(cmp_inflight_record)?;
+                    }
+                    (None, Some(rr)) => {
+                        right_count += 1;
+                        unmatched_r.push(rr.loc)?;
+                        next_r = right_merger.pop_next_by(cmp_inflight_record)?;
+                    }
+                    (None, None) => break,
+                }
+            }
+
+            acc.record_dup(pk, left_count, right_count)?;
+            drain_unmatched_loc_queues(acc, pk, unmatched_l, unmatched_r)?;
+        } else if has_l {
+            let mut left_count = 0usize;
+            let mut l_queue = SpillableLocQueue::new();
+            while let Some(lr) = next_l {
+                if lr.pk_hash != pk {
+                    break;
+                }
+                left_count += 1;
+                l_queue.push(lr.loc)?;
+                next_l = left_merger.pop_next_by(cmp_inflight_record)?;
+            }
+            acc.record_dup(pk, left_count, 0)?;
+            let mut l_iter = l_queue.into_reader()?;
+            while let Some(loc) = l_iter.next_loc()? {
+                acc.offer_removed_loc(pk, loc)?;
+            }
+        } else {
+            let mut right_count = 0usize;
+            let mut r_queue = SpillableLocQueue::new();
+            while let Some(rr) = next_r {
+                if rr.pk_hash != pk {
+                    break;
+                }
+                right_count += 1;
+                r_queue.push(rr.loc)?;
+                next_r = right_merger.pop_next_by(cmp_inflight_record)?;
+            }
+            acc.record_dup(pk, 0, right_count)?;
+            let mut r_iter = r_queue.into_reader()?;
+            while let Some(loc) = r_iter.next_loc()? {
+                acc.offer_added(pk, loc)?;
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -2912,8 +3104,15 @@ fn run_parallel_bucket_pool(
                     let Some(&b) = buckets.get(idx) else {
                         break;
                     };
-                    let combined = file_len(&left_reader.bucket_path(b))
-                        .saturating_add(file_len(&right_reader.bucket_path(b)));
+                    let combined = match try_file_len(&left_reader.bucket_path(b)).and_then(|l| {
+                        Ok(l.saturating_add(try_file_len(&right_reader.bucket_path(b))?))
+                    }) {
+                        Ok(v) => usize::try_from(v).unwrap_or(usize::MAX),
+                        Err(err) => {
+                            abort.store(true, AtomicOrdering::Relaxed);
+                            return Err(err);
+                        }
+                    };
                     left_buf.clear();
                     right_buf.clear();
                     let res = if combined > split16_cap {
@@ -3260,8 +3459,8 @@ fn process_pk_group(
 
     let mut i = 0usize;
     let mut j = 0usize;
-    let mut unmatched_l: Vec<InFlightRecord> = Vec::new();
-    let mut unmatched_r: Vec<InFlightRecord> = Vec::new();
+    let mut unmatched_l = SpillableLocQueue::new();
+    let mut unmatched_r = SpillableLocQueue::new();
 
     while i < left_grp.len() && j < right_grp.len() {
         match left_grp[i].val_hash.cmp(&right_grp[j].val_hash) {
@@ -3270,27 +3469,53 @@ fn process_pk_group(
                 j += 1;
             }
             Ordering::Less => {
-                unmatched_l.push(left_grp[i]);
+                unmatched_l.push(left_grp[i].loc)?;
                 i += 1;
             }
             Ordering::Greater => {
-                unmatched_r.push(right_grp[j]);
+                unmatched_r.push(right_grp[j].loc)?;
                 j += 1;
             }
         }
     }
-    unmatched_l.extend_from_slice(&left_grp[i..]);
-    unmatched_r.extend_from_slice(&right_grp[j..]);
+    for rec in &left_grp[i..] {
+        unmatched_l.push(rec.loc)?;
+    }
+    for rec in &right_grp[j..] {
+        unmatched_r.push(rec.loc)?;
+    }
+    drain_unmatched_loc_queues(acc, pk_hash, unmatched_l, unmatched_r)
+}
 
-    let paired = unmatched_l.len().min(unmatched_r.len());
-    for k in 0..paired {
-        acc.offer_modified(pk_hash, Some(unmatched_l[k].loc), unmatched_r[k].loc)?;
-    }
-    for l in &unmatched_l[paired..] {
-        acc.offer_removed_loc(pk_hash, l.loc)?;
-    }
-    for r in &unmatched_r[paired..] {
-        acc.offer_added(pk_hash, r.loc)?;
+fn drain_unmatched_loc_queues(
+    acc: &mut DiffAccumulator,
+    pk_hash: u128,
+    unmatched_l: SpillableLocQueue,
+    unmatched_r: SpillableLocQueue,
+) -> Result<()> {
+    let mut l_iter = unmatched_l.into_reader()?;
+    let mut r_iter = unmatched_r.into_reader()?;
+    loop {
+        match (l_iter.next_loc()?, r_iter.next_loc()?) {
+            (Some(l_loc), Some(r_loc)) => {
+                acc.offer_modified(pk_hash, Some(l_loc), r_loc)?;
+            }
+            (Some(l_loc), None) => {
+                acc.offer_removed_loc(pk_hash, l_loc)?;
+                while let Some(rem_l) = l_iter.next_loc()? {
+                    acc.offer_removed_loc(pk_hash, rem_l)?;
+                }
+                break;
+            }
+            (None, Some(r_loc)) => {
+                acc.offer_added(pk_hash, r_loc)?;
+                while let Some(rem_r) = r_iter.next_loc()? {
+                    acc.offer_added(pk_hash, rem_r)?;
+                }
+                break;
+            }
+            (None, None) => break,
+        }
     }
     Ok(())
 }
@@ -5650,10 +5875,12 @@ fn is_bit_set(bits: &[AtomicU64], idx: usize) -> bool {
     (bits[word].load(AtomicOrdering::Relaxed) & (1u64 << bit)) != 0
 }
 
-fn file_len(path: &Path) -> usize {
-    std::fs::metadata(path)
-        .map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX))
-        .unwrap_or(0)
+fn try_file_len(path: &Path) -> Result<u64> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(meta.len()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn release_snapshot_col_stats(meta: &mut TableSnapshotMeta) {
@@ -6605,7 +6832,7 @@ fn check_spilled_pk_dups(
     let mut buf: Vec<PkUnitRecord> = Vec::new();
 
     for b in 0..NUM_BUCKETS {
-        let bytes = file_len(&reader.bucket_path(b));
+        let bytes = usize::try_from(try_file_len(&reader.bucket_path(b))?).unwrap_or(usize::MAX);
         if bytes == 0 {
             continue;
         }
@@ -12431,6 +12658,23 @@ fn evaluate_expectations(
             });
         };
 
+    if exp.append_only {
+        let violations = acc.removed.saturating_add(acc.modified);
+        let passed = violations == 0;
+        push_rule(
+            "expect.append_only",
+            None,
+            passed,
+            violations,
+            format!(
+                "append_only={} (removed={}, modified={})",
+                if passed { "ok" } else { "violated" },
+                acc.removed,
+                acc.modified
+            ),
+        );
+    }
+
     let ratio = if left_rows == 0 {
         if right_rows == 0 { 1.0 } else { f64::INFINITY }
     } else {
@@ -12651,6 +12895,46 @@ fn evaluate_expectations(
                     1,
                     format!(
                         "column `{col}` not available as a numeric column for max_sum_delta_pct"
+                    ),
+                );
+            }
+        }
+    }
+
+    for (col, &max_abs) in &exp.max_abs_sum_delta {
+        match global_metric_sums.get(col.as_str()) {
+            Some(&(l_sum, r_sum)) if !l_sum.is_finite() || !r_sum.is_finite() => {
+                push_rule(
+                    "expect.max_abs_sum_delta",
+                    Some(col),
+                    false,
+                    1,
+                    format!(
+                        "column `{col}` contains non-finite (NaN/Inf) values; cannot evaluate max_abs_sum_delta"
+                    ),
+                );
+            }
+            Some(&(l_sum, r_sum)) => {
+                let abs_delta = (r_sum - l_sum).abs();
+                let passed = abs_delta.is_finite() && abs_delta <= max_abs;
+                push_rule(
+                    "expect.max_abs_sum_delta",
+                    Some(col),
+                    passed,
+                    if passed { 0 } else { 1 },
+                    format!(
+                        "column `{col}` abs_sum_delta={abs_delta:.6} (left_sum={l_sum:.6}, right_sum={r_sum:.6}) vs max={max_abs:.6}"
+                    ),
+                );
+            }
+            None => {
+                push_rule(
+                    "expect.max_abs_sum_delta",
+                    Some(col),
+                    false,
+                    1,
+                    format!(
+                        "column `{col}` not available as a numeric column for max_abs_sum_delta"
                     ),
                 );
             }
@@ -13313,5 +13597,284 @@ mod shapley_and_vector_hardening_tests {
             sort_records_in_place(&mut expected);
             assert_eq!(actual, expected);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod zipfian_and_expect_v2_tests {
+    use super::*;
+    use arrow_array::{Float64Array, Int64Array};
+    use arrow_schema::{DataType, Field, Schema};
+    use lakediff_source::open_source;
+    use parquet::arrow::ArrowWriter;
+
+    fn write_pq(path: &Path, batch: &RecordBatch) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn zipfian_l2_external_kway_matches_in_memory_and_releases_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let l_path = dir.path().join("left.parquet");
+        let r_path = dir.path().join("right.parquet");
+
+        let n = 200_000usize;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("val", DataType::Int64, false),
+        ]));
+
+        let mut ids: Vec<Option<i64>> = Vec::with_capacity(n);
+        let mut l_vals: Vec<i64> = Vec::with_capacity(n);
+        let mut r_vals: Vec<i64> = Vec::with_capacity(n);
+        for i in 0..n {
+            ids.push(if i % 2 == 0 { Some(0) } else { None });
+            l_vals.push(i as i64);
+            // Half identical (even i), half modified (odd i).
+            r_vals.push(if i % 2 == 0 {
+                i as i64
+            } else {
+                (i as i64) + 1_000_000
+            });
+        }
+
+        write_pq(
+            &l_path,
+            &RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ids.clone())),
+                    Arc::new(Int64Array::from(l_vals)),
+                ],
+            )
+            .unwrap(),
+        );
+        write_pq(
+            &r_path,
+            &RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(Int64Array::from(r_vals)),
+                ],
+            )
+            .unwrap(),
+        );
+
+        let left = open_source(&l_path.display().to_string()).await.unwrap();
+        let right = open_source(&r_path.display().to_string()).await.unwrap();
+
+        let opts_mem = DiffOptions {
+            key_columns: vec!["id".to_owned()],
+            on_dup: OnDupPolicy::Match,
+            budget: Arc::new(MemoryBudget::new(128 * 1024 * 1024)),
+            ..Default::default()
+        };
+        let rep_mem = tier2_diff(Some(left.as_ref()), right.as_ref(), &opts_mem)
+            .await
+            .unwrap();
+
+        let opts_1m = DiffOptions {
+            key_columns: vec!["id".to_owned()],
+            on_dup: OnDupPolicy::Match,
+            budget: Arc::new(MemoryBudget::new(1024 * 1024)),
+            ..Default::default()
+        };
+        let rep_1m = tier2_diff(Some(left.as_ref()), right.as_ref(), &opts_1m)
+            .await
+            .unwrap();
+
+        assert!(rep_1m.spill_triggered, "expected spill under 1 MiB budget");
+        assert!(
+            rep_1m.l2_spill_triggered,
+            "expected L2 spill under Zipfian skew"
+        );
+        assert_eq!(opts_1m.budget.state_used(), 0);
+        assert_eq!(opts_mem.budget.state_used(), 0);
+
+        assert_eq!(rep_1m.left_rows, rep_mem.left_rows);
+        assert_eq!(rep_1m.right_rows, rep_mem.right_rows);
+        assert_eq!(rep_1m.added, rep_mem.added);
+        assert_eq!(rep_1m.removed, rep_mem.removed);
+        assert_eq!(rep_1m.modified, rep_mem.modified);
+        assert_eq!(rep_1m.duplicate_pk_count, rep_mem.duplicate_pk_count);
+        assert_eq!(rep_1m.outcome, rep_mem.outcome);
+        assert_eq!(rep_1m.modified, (n / 2) as u64);
+        assert_eq!(rep_1m.added, 0);
+        assert_eq!(rep_1m.removed, 0);
+    }
+
+    #[tokio::test]
+    async fn expect_append_only_and_max_abs_sum_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("net", DataType::Float64, false),
+        ]));
+
+        let base = dir.path().join("base.parquet");
+        let insert_only = dir.path().join("insert_only.parquet");
+        let deleted = dir.path().join("deleted.parquet");
+        let modified_ok_sum = dir.path().join("modified_ok_sum.parquet");
+        let modified_bad_sum = dir.path().join("modified_bad_sum.parquet");
+
+        write_pq(
+            &base,
+            &RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(vec![1, 2])),
+                    Arc::new(Float64Array::from(vec![1000.0, -1000.0])),
+                ],
+            )
+            .unwrap(),
+        );
+        write_pq(
+            &insert_only,
+            &RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(vec![1, 2, 3])),
+                    Arc::new(Float64Array::from(vec![1000.0, -1000.0, 1.5])),
+                ],
+            )
+            .unwrap(),
+        );
+        write_pq(
+            &deleted,
+            &RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(vec![1])),
+                    Arc::new(Float64Array::from(vec![1000.0])),
+                ],
+            )
+            .unwrap(),
+        );
+        write_pq(
+            &modified_ok_sum,
+            &RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(vec![1, 2])),
+                    Arc::new(Float64Array::from(vec![1000.0, -998.5])),
+                ],
+            )
+            .unwrap(),
+        );
+        write_pq(
+            &modified_bad_sum,
+            &RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(Int64Array::from(vec![1, 2])),
+                    Arc::new(Float64Array::from(vec![1000.0, -995.0])),
+                ],
+            )
+            .unwrap(),
+        );
+
+        let src_base = open_source(&base.display().to_string()).await.unwrap();
+        let src_ins = open_source(&insert_only.display().to_string())
+            .await
+            .unwrap();
+        let src_del = open_source(&deleted.display().to_string()).await.unwrap();
+        let src_mod_ok = open_source(&modified_ok_sum.display().to_string())
+            .await
+            .unwrap();
+        let src_mod_bad = open_source(&modified_bad_sum.display().to_string())
+            .await
+            .unwrap();
+
+        let exp = DiffExpectation::from_toml_str(
+            r#"
+append_only = true
+[max_abs_sum_delta]
+net = 2.0
+"#,
+        )
+        .unwrap();
+
+        // Insert-only with delta = 1.5 <= 2.0 -> Clean.
+        let opts_clean = DiffOptions {
+            key_columns: vec!["id".to_owned()],
+            max_diff: Some(MaxDiffThreshold::Percent(100.0)),
+            expect: Some(exp.clone()),
+            ..Default::default()
+        };
+        let rep_ins = tier2_diff(Some(src_base.as_ref()), src_ins.as_ref(), &opts_clean)
+            .await
+            .unwrap();
+        assert_eq!(rep_ins.outcome, ExitOutcome::Clean);
+        assert!(
+            rep_ins
+                .expect_results
+                .iter()
+                .find(|r| r.rule_id == "expect.append_only")
+                .unwrap()
+                .passed
+        );
+        assert!(
+            rep_ins
+                .expect_results
+                .iter()
+                .find(|r| r.rule_id == "expect.max_abs_sum_delta")
+                .unwrap()
+                .passed
+        );
+
+        // Delete -> append_only fails.
+        let rep_del = tier2_diff(Some(src_base.as_ref()), src_del.as_ref(), &opts_clean)
+            .await
+            .unwrap();
+        assert_eq!(rep_del.outcome, ExitOutcome::Finding);
+        assert!(
+            !rep_del
+                .expect_results
+                .iter()
+                .find(|r| r.rule_id == "expect.append_only")
+                .unwrap()
+                .passed
+        );
+
+        // Modify with |+1.5 - 0.0| = 1.5 <= 2.0 -> append_only fails, max_abs_sum_delta passes.
+        let rep_mod_ok = tier2_diff(Some(src_base.as_ref()), src_mod_ok.as_ref(), &opts_clean)
+            .await
+            .unwrap();
+        assert_eq!(rep_mod_ok.outcome, ExitOutcome::Finding);
+        assert!(
+            !rep_mod_ok
+                .expect_results
+                .iter()
+                .find(|r| r.rule_id == "expect.append_only")
+                .unwrap()
+                .passed
+        );
+        assert!(
+            rep_mod_ok
+                .expect_results
+                .iter()
+                .find(|r| r.rule_id == "expect.max_abs_sum_delta")
+                .unwrap()
+                .passed
+        );
+
+        // Modify with |+5.0 - 0.0| = 5.0 > 2.0 -> both fail.
+        let rep_mod_bad = tier2_diff(Some(src_base.as_ref()), src_mod_bad.as_ref(), &opts_clean)
+            .await
+            .unwrap();
+        assert_eq!(rep_mod_bad.outcome, ExitOutcome::Finding);
+        assert!(
+            !rep_mod_bad
+                .expect_results
+                .iter()
+                .find(|r| r.rule_id == "expect.max_abs_sum_delta")
+                .unwrap()
+                .passed
+        );
     }
 }

@@ -40,6 +40,9 @@ pub enum LakeDiffError {
     #[error("unsupported operation: {0}")]
     Unsupported(String),
 
+    #[error("snapshot mutated during scan: {0}")]
+    SnapshotMutated(String),
+
     #[error("{0}")]
     External(String),
 }

@@ -1,8 +1,9 @@
+use std::cmp::Ordering as CmpOrdering;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::budget::MemoryBudget;
 use crate::error::{LakeDiffError, Result};
@@ -20,7 +21,185 @@ pub const INLINED_FILE_IDX_BIT: u32 = 1 << 31;
 /// Maximum allowed raw frame payload (64 MiB sanity cap against corrupt headers).
 pub(crate) const MAX_FRAME_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum number of open sorted runs in a single [`KWayLoserTreeMerger`] pass.
+pub const MAX_KWAY_FAN_IN: usize = 32;
+/// Target payload size per sorted-run frame (`4 KiB`) so each `RunStream` holds `~8 KiB`.
+const KWAY_RUN_FRAME_BYTES: usize = 4096;
+/// Per-stream `MemoryBudget` reservation (`4 KiB` `BufReader` + `4 KiB` frame buffer).
+const KWAY_STREAM_BUDGET_BYTES: usize = 8 * 1024;
+/// Frame payload flush threshold for [`SpillableLocQueue`] (`512` `RowLoc`s = `4 KiB`).
+const LOC_QUEUE_FRAME_BYTES: usize = 512 * 8;
+
+/// Default in-memory capacity of [`SpillableLocQueue`] (`65_536` `RowLoc`s = `512 KiB`).
+pub const DEFAULT_LOC_QUEUE_IN_MEM_CAP: usize = 65_536;
+
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+static SPILL_DIR_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// Override the base directory used for temporary spill directories.
+pub fn set_global_spill_dir(dir: Option<PathBuf>) {
+    let mut guard = SPILL_DIR_OVERRIDE
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = dir;
+}
+
+/// Resolve the base directory for temporary spill directories:
+/// explicit override -> non-empty `LAKEDIFF_TMPDIR` -> `std::env::temp_dir()`.
+#[must_use]
+pub fn resolve_spill_base_dir() -> PathBuf {
+    let override_guard = SPILL_DIR_OVERRIDE
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let env_tmpdir = std::env::var_os("LAKEDIFF_TMPDIR");
+    resolve_spill_base_dir_with(override_guard.as_deref(), env_tmpdir.as_deref())
+}
+
+pub(crate) fn resolve_spill_base_dir_with(
+    override_dir: Option<&Path>,
+    env_tmpdir: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    if let Some(dir) = override_dir
+        && !dir.as_os_str().is_empty()
+    {
+        return dir.to_path_buf();
+    }
+    if let Some(env) = env_tmpdir
+        && !env.is_empty()
+    {
+        return PathBuf::from(env);
+    }
+    std::env::temp_dir()
+}
+
+fn unescape_mountinfo_path(raw: &str) -> PathBuf {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            match &bytes[i + 1..i + 4] {
+                b"040" => {
+                    out.push(b' ');
+                    i += 4;
+                    continue;
+                }
+                b"011" => {
+                    out.push(b'\t');
+                    i += 4;
+                    continue;
+                }
+                b"012" => {
+                    out.push(b'\n');
+                    i += 4;
+                    continue;
+                }
+                b"134" => {
+                    out.push(b'\\');
+                    i += 4;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Parse `/proc/self/mountinfo` contents and return `true` if the longest matching
+/// mount point prefix of `canonical_path` has filesystem type `"tmpfs"` or `"ramfs"`.
+#[must_use]
+pub fn parse_mountinfo_is_tmpfs(mountinfo: &str, canonical_path: &Path) -> bool {
+    let mut best_len: usize = 0;
+    let mut best_is_tmpfs = false;
+    let mut matched = false;
+
+    for line in mountinfo.lines() {
+        let Some((pre_sep, post_sep)) = line.split_once(" - ") else {
+            continue;
+        };
+        let Some(mount_point_raw) = pre_sep.split_ascii_whitespace().nth(4) else {
+            continue;
+        };
+        let Some(fstype) = post_sep.split_ascii_whitespace().next() else {
+            continue;
+        };
+        let mount_path = unescape_mountinfo_path(mount_point_raw);
+        if canonical_path == mount_path || canonical_path.starts_with(&mount_path) {
+            let len = mount_path.as_os_str().len();
+            if !matched || len >= best_len {
+                matched = true;
+                best_len = len;
+                best_is_tmpfs = matches!(fstype, "tmpfs" | "ramfs");
+            }
+        }
+    }
+
+    best_is_tmpfs
+}
+
+/// Return `true` on Linux if `path` (or its nearest existing ancestor) resides on `tmpfs` or `ramfs`.
+#[must_use]
+pub fn is_path_on_tmpfs(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(canonical) = path
+            .ancestors()
+            .find_map(|ancestor| std::fs::canonicalize(ancestor).ok())
+        else {
+            return false;
+        };
+        let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
+            return false;
+        };
+        parse_mountinfo_is_tmpfs(&mountinfo, &canonical)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Fail-closed check verifying `path` does not reside on `tmpfs` or `ramfs` on Linux
+/// unless `LAKEDIFF_ALLOW_TMPFS_SPILL=1` is set.
+fn check_not_on_tmpfs(path: &Path) -> Result<()> {
+    let allow_tmpfs = std::env::var_os("LAKEDIFF_ALLOW_TMPFS_SPILL").is_some_and(|v| v == "1");
+    if allow_tmpfs {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let canonical = std::fs::canonicalize(path).map_err(|err| {
+            LakeDiffError::Io(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to canonicalize spill directory `{}` for tmpfs check: {err}",
+                    path.display()
+                ),
+            ))
+        })?;
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|err| {
+            LakeDiffError::Io(std::io::Error::new(
+                err.kind(),
+                format!("failed to read /proc/self/mountinfo for tmpfs check: {err}"),
+            ))
+        })?;
+        if parse_mountinfo_is_tmpfs(&mountinfo, &canonical) {
+            return Err(LakeDiffError::BudgetExceeded(format!(
+                "spill directory `{}` is on tmpfs/ramfs (counts against container memory.max); pass `--spill-dir <DISK_DIR>` or set `LAKEDIFF_TMPDIR`",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
 
 /// Maps each row in a scanned batch to its 0-based physical file row ordinal
 /// (or synthetic inlined-table ordinal).
@@ -252,11 +431,21 @@ pub struct SpillDir {
 
 impl SpillDir {
     pub fn create_temp() -> Result<Self> {
-        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = resolve_spill_base_dir();
+        std::fs::create_dir_all(&base)?;
         let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("lakediff-spill-{pid}-{seq}"));
-        std::fs::create_dir_all(&path)?;
-        Ok(Self { path, owned: true })
+        let path = loop {
+            let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = base.join(format!("lakediff-spill-{pid}-{seq}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            }
+        };
+        let dir = Self { path, owned: true };
+        check_not_on_tmpfs(&dir.path)?;
+        Ok(dir)
     }
 
     #[must_use]
@@ -345,10 +534,13 @@ impl<const N: usize> BucketBuffer<N> {
     }
 
     fn push_chunks(&mut self, bytes: &[u8]) -> Result<()> {
-        for chunk in bytes.chunks_exact(N) {
-            let rec: [u8; N] = chunk.try_into().map_err(|_| {
-                LakeDiffError::SpillCorrupt("invalid spill record chunk length".to_owned())
-            })?;
+        let (chunks, rem) = bytes.as_chunks::<N>();
+        if !rem.is_empty() {
+            return Err(LakeDiffError::SpillCorrupt(
+                "invalid spill record chunk length".to_owned(),
+            ));
+        }
+        for &rec in chunks {
             self.push_record(rec)?;
         }
         Ok(())
@@ -529,7 +721,7 @@ impl<const N: usize> RecordSpillWriter<N> {
                 "bucket index {bucket} out of range 0..{NUM_BUCKETS}"
             )));
         }
-        if raw_bytes.len() % N != 0 {
+        if !raw_bytes.len().is_multiple_of(N) {
             return Err(LakeDiffError::SpillCorrupt(format!(
                 "raw spill slice length {} is not a multiple of record width {N}",
                 raw_bytes.len()
@@ -755,11 +947,14 @@ impl<const N: usize> RecordSpillReader<N> {
         let file = File::open(&path)?;
         let mut reader = BufReader::new(file);
         decode_spill_frames_stream::<N, _>(&mut reader, bucket, |frame| {
-            for chunk in frame.chunks_exact(N) {
-                let bytes: [u8; N] = chunk
-                    .try_into()
-                    .map_err(|_| LakeDiffError::SpillCorrupt("invalid record chunk".to_owned()))?;
-                visitor(T::from_le_bytes(&bytes))?;
+            let (chunks, rem) = frame.as_chunks::<N>();
+            if !rem.is_empty() {
+                return Err(LakeDiffError::SpillCorrupt(
+                    "invalid record chunk".to_owned(),
+                ));
+            }
+            for bytes in chunks {
+                visitor(T::from_le_bytes(bytes))?;
             }
             Ok(())
         })
@@ -778,11 +973,14 @@ where
 {
     decode_spill_frames_stream::<N, _>(reader, bucket, |frame| {
         out.reserve(frame.len() / N);
-        for chunk in frame.chunks_exact(N) {
-            let bytes: [u8; N] = chunk
-                .try_into()
-                .map_err(|_| LakeDiffError::SpillCorrupt("invalid record chunk".to_owned()))?;
-            out.push(decode(&bytes)?);
+        let (chunks, rem) = frame.as_chunks::<N>();
+        if !rem.is_empty() {
+            return Err(LakeDiffError::SpillCorrupt(
+                "invalid record chunk".to_owned(),
+            ));
+        }
+        for bytes in chunks {
+            out.push(decode(bytes)?);
         }
         Ok(())
     })
@@ -822,7 +1020,7 @@ where
                 "spill frame payload length {payload_len} exceeds max in bucket {bucket}"
             )));
         }
-        if payload_len % N != 0 {
+        if !payload_len.is_multiple_of(N) {
             return Err(LakeDiffError::SpillCorrupt(format!(
                 "spill frame payload length {payload_len} is not a multiple of {N} in bucket {bucket}"
             )));
@@ -1034,7 +1232,7 @@ impl SequentialFrameReader {
                         "sequential spill payload length {payload_len} exceeds max"
                     )));
                 }
-                if payload_len % N != 0 {
+                if !payload_len.is_multiple_of(N) {
                     return Err(LakeDiffError::SpillCorrupt(format!(
                         "sequential spill payload length {payload_len} is not a multiple of {N}"
                     )));
@@ -1087,6 +1285,616 @@ pub(crate) fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> Resul
         }
     }
     Ok(true)
+}
+
+/// Bounded-RAM external sorted-run writer producing CRC32-framed `run_XXXXX.bin` files
+/// for [`KWayLoserTreeMerger`].
+#[derive(Debug)]
+pub struct ExternalSortedRunWriter<const N: usize> {
+    dir: SpillDir,
+    run_count: usize,
+    budget: Option<Arc<MemoryBudget>>,
+}
+
+impl<const N: usize> ExternalSortedRunWriter<N> {
+    /// Create a temporary run writer in [`SpillDir::create_temp`].
+    pub fn new_temp(budget: Option<Arc<MemoryBudget>>) -> Result<Self> {
+        const {
+            assert!(N > 0, "SpillRecord width N must be greater than zero");
+        }
+        let dir = SpillDir::create_temp()?;
+        Ok(Self {
+            dir,
+            run_count: 0,
+            budget,
+        })
+    }
+
+    /// Number of runs written so far.
+    #[must_use]
+    pub const fn run_count(&self) -> usize {
+        self.run_count
+    }
+
+    /// Spill directory path holding `run_XXXXX.bin` files.
+    #[must_use]
+    pub fn dir_path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// Write one sorted slice of fixed-width `N`-byte records to `run_{idx:05}.bin`
+    /// using a `16 KiB` `BufWriter` and CRC32-framed `4 KiB` `LKSP` blocks.
+    pub fn write_run<R: SpillRecord<N>>(&mut self, sorted_records: &[R]) -> Result<()> {
+        let run_path = self.dir.path.join(format!("run_{:05}.bin", self.run_count));
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&run_path)?;
+        let mut writer = BufWriter::with_capacity(16 * 1024, file);
+
+        let chunk_records = (KWAY_RUN_FRAME_BYTES / N).max(1);
+        let mut frame_buf = Vec::with_capacity(chunk_records.min(sorted_records.len()) * N);
+        for chunk in sorted_records.chunks(chunk_records) {
+            frame_buf.clear();
+            for rec in chunk {
+                frame_buf.extend_from_slice(&rec.to_le_bytes());
+            }
+            write_raw_spill_frame(&mut writer, &frame_buf)?;
+        }
+        writer.flush()?;
+        self.run_count += 1;
+        Ok(())
+    }
+
+    fn effective_max_fan_in(budget: Option<&MemoryBudget>) -> usize {
+        match budget {
+            Some(b) => ((b.state_limit() / 4) / KWAY_STREAM_BUDGET_BYTES).clamp(2, MAX_KWAY_FAN_IN),
+            None => MAX_KWAY_FAN_IN,
+        }
+    }
+
+    fn open_runs_merger(
+        dir: SpillDir,
+        run_paths: &[PathBuf],
+        budget: Option<&Arc<MemoryBudget>>,
+    ) -> Result<KWayLoserTreeMerger<N>> {
+        let reserve_bytes = run_paths.len().saturating_mul(KWAY_STREAM_BUDGET_BYTES);
+        let budget_guard = if let Some(b) = budget
+            && reserve_bytes > 0
+        {
+            if !b.try_reserve_state(reserve_bytes) {
+                return Err(LakeDiffError::BudgetExceeded(format!(
+                    "insufficient StatePool budget for {}-way k-way merge ({reserve_bytes} bytes)",
+                    run_paths.len()
+                )));
+            }
+            Some(BudgetGuard {
+                budget: Arc::clone(b),
+                bytes: reserve_bytes,
+            })
+        } else {
+            None
+        };
+
+        let mut runs = Vec::with_capacity(run_paths.len());
+        for (idx, run_path) in run_paths.iter().enumerate() {
+            let file = File::open(run_path)?;
+            let mut stream = RunStream {
+                run_idx: idx,
+                reader: BufReader::with_capacity(4 * 1024, file),
+                frame_buf: Vec::new(),
+                frame_offset: 0,
+                head: None,
+            };
+            stream.advance()?;
+            if stream.head.is_some() {
+                runs.push(stream);
+            }
+        }
+        let k = runs.len();
+        Ok(KWayLoserTreeMerger {
+            _dir: dir,
+            _budget_guard: budget_guard,
+            runs,
+            tree: vec![usize::MAX; k],
+            winner: 0,
+            initialized: false,
+        })
+    }
+
+    /// Open up to `max_fan_in` written runs and return a [`KWayLoserTreeMerger`].
+    /// Returns [`LakeDiffError::BudgetExceeded`] if more than `max_fan_in` runs were written
+    /// (use [`Self::finish_with_cmp`] for multi-pass merging).
+    pub fn finish(self) -> Result<KWayLoserTreeMerger<N>> {
+        let max_fan_in = Self::effective_max_fan_in(self.budget.as_deref());
+        if self.run_count > max_fan_in {
+            return Err(LakeDiffError::BudgetExceeded(format!(
+                "ExternalSortedRunWriter::finish cannot open {} runs (> max fan-in {max_fan_in}); use finish_with_cmp",
+                self.run_count
+            )));
+        }
+        let run_paths: Vec<PathBuf> = (0..self.run_count)
+            .map(|idx| self.dir.path().join(format!("run_{idx:05}.bin")))
+            .collect();
+        Self::open_runs_merger(self.dir, &run_paths, self.budget.as_ref())
+    }
+
+    /// Merge all written runs using bounded fan-in multi-pass merging if needed,
+    /// returning the final [`KWayLoserTreeMerger`].
+    pub fn finish_with_cmp<R: SpillRecord<N>, F: FnMut(&R, &R) -> CmpOrdering>(
+        self,
+        mut cmp: F,
+    ) -> Result<KWayLoserTreeMerger<N>> {
+        let max_fan_in = Self::effective_max_fan_in(self.budget.as_deref());
+        let mut current_dir = self.dir;
+        let mut current_paths: Vec<PathBuf> = (0..self.run_count)
+            .map(|idx| current_dir.path().join(format!("run_{idx:05}.bin")))
+            .collect();
+
+        let chunk_records = (KWAY_RUN_FRAME_BYTES / N).max(1);
+        let mut frame_buf = Vec::with_capacity(chunk_records * N);
+
+        while current_paths.len() > max_fan_in {
+            let next_dir = SpillDir::create_temp()?;
+            let mut next_paths = Vec::with_capacity(current_paths.len().div_ceil(max_fan_in));
+
+            for (batch_idx, chunk_paths) in current_paths.chunks(max_fan_in).enumerate() {
+                let mut batch_merger = Self::open_runs_merger(
+                    SpillDir::borrowed(current_dir.path())?,
+                    chunk_paths,
+                    self.budget.as_ref(),
+                )?;
+                let out_path = next_dir.path().join(format!("run_{batch_idx:05}.bin"));
+                let file = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&out_path)?;
+                let mut writer = BufWriter::with_capacity(16 * 1024, file);
+                frame_buf.clear();
+
+                while let Some(rec) = batch_merger.pop_next_by::<R, _>(&mut cmp)? {
+                    frame_buf.extend_from_slice(&rec.to_le_bytes());
+                    if frame_buf.len() >= chunk_records * N {
+                        write_raw_spill_frame(&mut writer, &frame_buf)?;
+                        frame_buf.clear();
+                    }
+                }
+                if !frame_buf.is_empty() {
+                    write_raw_spill_frame(&mut writer, &frame_buf)?;
+                    frame_buf.clear();
+                }
+                writer.flush()?;
+                drop(batch_merger);
+                next_paths.push(out_path);
+            }
+
+            current_dir = next_dir;
+            current_paths = next_paths;
+        }
+
+        Self::open_runs_merger(current_dir, &current_paths, self.budget.as_ref())
+    }
+}
+
+#[derive(Debug)]
+struct RunStream<const N: usize> {
+    run_idx: usize,
+    reader: BufReader<File>,
+    frame_buf: Vec<u8>,
+    frame_offset: usize,
+    head: Option<[u8; N]>,
+}
+
+impl<const N: usize> RunStream<N> {
+    fn advance(&mut self) -> Result<()> {
+        let mut header = [0u8; 12];
+        while self.frame_offset >= self.frame_buf.len() {
+            if !read_exact_or_eof(&mut self.reader, &mut header)? {
+                self.head = None;
+                return Ok(());
+            }
+            let magic = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+            if magic != SPILL_FRAME_MAGIC {
+                return Err(LakeDiffError::SpillCorrupt(format!(
+                    "invalid sorted-run frame magic 0x{magic:08X} in run {}",
+                    self.run_idx
+                )));
+            }
+            let expected_crc = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+            let payload_len =
+                u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
+            if payload_len > MAX_FRAME_PAYLOAD_BYTES {
+                return Err(LakeDiffError::SpillCorrupt(format!(
+                    "sorted-run payload length {payload_len} exceeds max in run {}",
+                    self.run_idx
+                )));
+            }
+            if !payload_len.is_multiple_of(N) {
+                return Err(LakeDiffError::SpillCorrupt(format!(
+                    "sorted-run payload length {payload_len} is not a multiple of {N} in run {}",
+                    self.run_idx
+                )));
+            }
+            self.frame_buf.resize(payload_len, 0);
+            self.reader.read_exact(&mut self.frame_buf).map_err(|err| {
+                LakeDiffError::SpillCorrupt(format!(
+                    "truncated sorted-run payload in run {}: {err}",
+                    self.run_idx
+                ))
+            })?;
+            let actual_crc = crc32fast::hash(&self.frame_buf);
+            if actual_crc != expected_crc {
+                return Err(LakeDiffError::SpillCorrupt(format!(
+                    "CRC32 mismatch in sorted run {}: expected 0x{expected_crc:08X}, got 0x{actual_crc:08X}",
+                    self.run_idx
+                )));
+            }
+            self.frame_offset = 0;
+        }
+
+        let bytes: [u8; N] = self.frame_buf[self.frame_offset..self.frame_offset + N]
+            .try_into()
+            .map_err(|_| {
+                LakeDiffError::SpillCorrupt("invalid sorted-run record slice".to_owned())
+            })?;
+        self.frame_offset += N;
+        self.head = Some(bytes);
+        Ok(())
+    }
+}
+
+/// Bounded-RAM K-way tournament loser-tree merger over CRC32-framed sorted runs.
+#[derive(Debug)]
+pub struct KWayLoserTreeMerger<const N: usize> {
+    _dir: SpillDir,
+    _budget_guard: Option<BudgetGuard>,
+    runs: Vec<RunStream<N>>,
+    tree: Vec<usize>,
+    winner: usize,
+    initialized: bool,
+}
+
+impl<const N: usize> KWayLoserTreeMerger<N> {
+    /// Return the number of active non-empty runs in this merger.
+    #[must_use]
+    pub fn num_runs(&self) -> usize {
+        self.runs.len()
+    }
+
+    /// Return the spill directory path (valid while the merger is alive).
+    #[must_use]
+    pub fn dir_path(&self) -> &Path {
+        self._dir.path()
+    }
+
+    /// Pop the next record in ascending [`Ord`] order.
+    pub fn next_record<R: SpillRecord<N> + Ord>(&mut self) -> Result<Option<R>> {
+        self.pop_next_by(Ord::cmp)
+    }
+
+    /// Pop the next record ordered by `cmp` in `O(log K)` comparisons.
+    pub fn pop_next_by<R: SpillRecord<N>, F: FnMut(&R, &R) -> CmpOrdering>(
+        &mut self,
+        mut cmp: F,
+    ) -> Result<Option<R>> {
+        let k = self.runs.len();
+        if k == 0 {
+            return Ok(None);
+        }
+        if !self.initialized {
+            self.build_tree::<R, F>(&mut cmp);
+            self.initialized = true;
+        }
+
+        let w = self.winner;
+        let Some(head_bytes) = self.runs[w].head else {
+            return Ok(None);
+        };
+        let rec = R::from_le_bytes(&head_bytes);
+        self.runs[w].advance()?;
+        self.replay_from::<R, F>(w, &mut cmp);
+        Ok(Some(rec))
+    }
+
+    fn compare_runs<R: SpillRecord<N>, F: FnMut(&R, &R) -> CmpOrdering>(
+        runs: &[RunStream<N>],
+        a: usize,
+        b: usize,
+        cmp: &mut F,
+    ) -> CmpOrdering {
+        match (runs[a].head.as_ref(), runs[b].head.as_ref()) {
+            (Some(ba), Some(bb)) => cmp(&R::from_le_bytes(ba), &R::from_le_bytes(bb)),
+            (Some(_), None) => CmpOrdering::Less,
+            (None, Some(_)) => CmpOrdering::Greater,
+            (None, None) => CmpOrdering::Equal,
+        }
+    }
+
+    fn build_tree<R: SpillRecord<N>, F: FnMut(&R, &R) -> CmpOrdering>(&mut self, cmp: &mut F) {
+        let k = self.runs.len();
+        self.tree.fill(usize::MAX);
+        for i in 0..k {
+            let mut cur = i;
+            let mut p = (k + i) / 2;
+            while p >= 1 {
+                let opponent = self.tree[p];
+                if opponent == usize::MAX {
+                    self.tree[p] = cur;
+                    break;
+                }
+                if Self::compare_runs::<R, F>(&self.runs, cur, opponent, cmp)
+                    == CmpOrdering::Greater
+                {
+                    self.tree[p] = cur;
+                    cur = opponent;
+                }
+                p /= 2;
+            }
+            if p == 0 {
+                self.winner = cur;
+            }
+        }
+    }
+
+    fn replay_from<R: SpillRecord<N>, F: FnMut(&R, &R) -> CmpOrdering>(
+        &mut self,
+        start: usize,
+        cmp: &mut F,
+    ) {
+        let k = self.runs.len();
+        let mut cur = start;
+        let mut p = (k + start) / 2;
+        while p >= 1 {
+            let opponent = self.tree[p];
+            if Self::compare_runs::<R, F>(&self.runs, cur, opponent, cmp) == CmpOrdering::Greater {
+                self.tree[p] = cur;
+                cur = opponent;
+            }
+            p /= 2;
+        }
+        self.winner = cur;
+    }
+}
+
+#[derive(Debug)]
+struct SpilledLocLog {
+    dir: SpillDir,
+    path: PathBuf,
+    writer: BufWriter<File>,
+    staging: Vec<u8>,
+}
+
+/// Bounded FIFO queue of [`RowLoc`]s that stays in RAM up to `in_mem_cap`
+/// (default `65_536` entries = `512 KiB`) and spills to disk beyond that.
+#[derive(Debug)]
+pub struct SpillableLocQueue {
+    in_mem_cap: usize,
+    mem: Vec<RowLoc>,
+    spill: Option<SpilledLocLog>,
+    len: usize,
+}
+
+impl Default for SpillableLocQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpillableLocQueue {
+    /// Create a queue with the default in-memory cap ([`DEFAULT_LOC_QUEUE_IN_MEM_CAP`]).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_in_mem_cap(DEFAULT_LOC_QUEUE_IN_MEM_CAP)
+    }
+
+    /// Create a queue with a custom in-memory cap (in number of [`RowLoc`] entries).
+    #[must_use]
+    pub fn with_in_mem_cap(in_mem_cap: usize) -> Self {
+        Self {
+            in_mem_cap,
+            mem: Vec::new(),
+            spill: None,
+            len: 0,
+        }
+    }
+
+    /// Total number of [`RowLoc`] entries pushed into the queue.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Return `true` if no entries have been pushed.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Return `true` if the queue has spilled to disk.
+    #[must_use]
+    pub const fn is_spilled(&self) -> bool {
+        self.spill.is_some()
+    }
+
+    /// Append a [`RowLoc`] in FIFO order, spilling to disk if `in_mem_cap` is exceeded.
+    pub fn push(&mut self, loc: RowLoc) -> Result<()> {
+        if let Some(spill) = self.spill.as_mut() {
+            Self::push_loc_framed(&mut spill.writer, &mut spill.staging, loc)?;
+        } else if self.mem.len() < self.in_mem_cap {
+            self.mem.push(loc);
+        } else {
+            let dir = SpillDir::create_temp()?;
+            let path = dir.path.join("loc_queue.spill");
+            let file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&path)?;
+            let mut writer = BufWriter::new(file);
+            let mut staging = Vec::with_capacity(LOC_QUEUE_FRAME_BYTES);
+            for &existing in &self.mem {
+                Self::push_loc_framed(&mut writer, &mut staging, existing)?;
+            }
+            Self::push_loc_framed(&mut writer, &mut staging, loc)?;
+            self.mem.clear();
+            self.mem.shrink_to_fit();
+            self.spill = Some(SpilledLocLog {
+                dir,
+                path,
+                writer,
+                staging,
+            });
+        }
+        self.len += 1;
+        Ok(())
+    }
+
+    fn push_loc_framed(
+        writer: &mut BufWriter<File>,
+        staging: &mut Vec<u8>,
+        loc: RowLoc,
+    ) -> Result<()> {
+        staging.extend_from_slice(&loc.file_idx.to_le_bytes());
+        staging.extend_from_slice(&loc.row_offset.to_le_bytes());
+        if staging.len() >= LOC_QUEUE_FRAME_BYTES {
+            write_raw_spill_frame(writer, staging)?;
+            staging.clear();
+        }
+        Ok(())
+    }
+
+    /// Consume this queue and return a streaming FIFO reader.
+    pub fn into_reader(self) -> Result<SpillableLocQueueIter> {
+        match self.spill {
+            None => Ok(SpillableLocQueueIter {
+                mem: self.mem.into_iter(),
+                disk: None,
+                init_err: None,
+            }),
+            Some(mut spill) => {
+                if !spill.staging.is_empty() {
+                    write_raw_spill_frame(&mut spill.writer, &spill.staging)?;
+                    spill.staging.clear();
+                }
+                spill.writer.flush()?;
+                drop(spill.writer);
+                let file = File::open(&spill.path)?;
+                Ok(SpillableLocQueueIter {
+                    mem: Vec::new().into_iter(),
+                    disk: Some(SpilledLocDiskIter {
+                        _dir: spill.dir,
+                        reader: BufReader::new(file),
+                        frame_buf: Vec::new(),
+                        frame_offset: 0,
+                    }),
+                    init_err: None,
+                })
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SpilledLocDiskIter {
+    _dir: SpillDir,
+    reader: BufReader<File>,
+    frame_buf: Vec<u8>,
+    frame_offset: usize,
+}
+
+/// Streaming FIFO iterator over a [`SpillableLocQueue`].
+#[derive(Debug)]
+pub struct SpillableLocQueueIter {
+    mem: std::vec::IntoIter<RowLoc>,
+    disk: Option<SpilledLocDiskIter>,
+    init_err: Option<LakeDiffError>,
+}
+
+impl SpillableLocQueueIter {
+    /// Return the next [`RowLoc`] in FIFO order, or `Ok(None)` at EOF.
+    pub fn next_loc(&mut self) -> Result<Option<RowLoc>> {
+        if let Some(err) = self.init_err.take() {
+            return Err(err);
+        }
+        if let Some(disk) = self.disk.as_mut() {
+            let mut header = [0u8; 12];
+            while disk.frame_offset >= disk.frame_buf.len() {
+                if !read_exact_or_eof(&mut disk.reader, &mut header)? {
+                    return Ok(None);
+                }
+                let magic = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+                if magic != SPILL_FRAME_MAGIC {
+                    return Err(LakeDiffError::SpillCorrupt(format!(
+                        "invalid loc_queue spill frame magic 0x{magic:08X}"
+                    )));
+                }
+                let expected_crc = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+                let payload_len =
+                    u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
+                if payload_len > MAX_FRAME_PAYLOAD_BYTES {
+                    return Err(LakeDiffError::SpillCorrupt(format!(
+                        "loc_queue spill frame payload length {payload_len} exceeds max"
+                    )));
+                }
+                if !payload_len.is_multiple_of(8) {
+                    return Err(LakeDiffError::SpillCorrupt(format!(
+                        "loc_queue spill frame payload length {payload_len} is not a multiple of 8"
+                    )));
+                }
+                disk.frame_buf.resize(payload_len, 0);
+                disk.reader.read_exact(&mut disk.frame_buf).map_err(|err| {
+                    LakeDiffError::SpillCorrupt(format!("truncated loc_queue spill payload: {err}"))
+                })?;
+                let actual_crc = crc32fast::hash(&disk.frame_buf);
+                if actual_crc != expected_crc {
+                    return Err(LakeDiffError::SpillCorrupt(format!(
+                        "CRC32 mismatch in loc_queue spill: expected 0x{expected_crc:08X}, got 0x{actual_crc:08X}"
+                    )));
+                }
+                disk.frame_offset = 0;
+            }
+            let buf = &disk.frame_buf[disk.frame_offset..disk.frame_offset + 8];
+            let file_idx = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            let row_offset = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+            disk.frame_offset += 8;
+            Ok(Some(RowLoc {
+                file_idx,
+                row_offset,
+            }))
+        } else {
+            Ok(self.mem.next())
+        }
+    }
+}
+
+impl Iterator for SpillableLocQueueIter {
+    type Item = Result<RowLoc>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.next_loc() {
+            Ok(Some(loc)) => Some(Ok(loc)),
+            Ok(None) => None,
+            Err(err) => Some(Err(err)),
+        }
+    }
+}
+
+impl IntoIterator for SpillableLocQueue {
+    type Item = Result<RowLoc>;
+    type IntoIter = SpillableLocQueueIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self.into_reader() {
+            Ok(iter) => iter,
+            Err(err) => SpillableLocQueueIter {
+                mem: Vec::new().into_iter(),
+                disk: None,
+                init_err: Some(err),
+            },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1498,5 +2306,293 @@ mod tests {
             got.extend_from_slice(&buf);
         }
         assert_eq!(got, records);
+    }
+
+    #[test]
+    fn parse_mountinfo_longest_prefix_and_escapes() {
+        let mountinfo = "\
+22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+29 22 0:25 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw
+35 29 8:2 / /tmp/disk rw,relatime - xfs /dev/sdb1 rw
+41 22 0:26 / /mnt/my\\040ram rw,relatime - ramfs ramfs rw
+42 22 0:27 / /mnt/my\\040ram\\011sub\\134dir rw,relatime - ext4 /dev/sdc1 rw
+";
+
+        assert!(!parse_mountinfo_is_tmpfs(mountinfo, Path::new("/")));
+        assert!(!parse_mountinfo_is_tmpfs(mountinfo, Path::new("/var/log")));
+        assert!(parse_mountinfo_is_tmpfs(mountinfo, Path::new("/tmp")));
+        assert!(parse_mountinfo_is_tmpfs(
+            mountinfo,
+            Path::new("/tmp/lakediff-spill-1")
+        ));
+        assert!(!parse_mountinfo_is_tmpfs(
+            mountinfo,
+            Path::new("/tmp2/lakediff")
+        ));
+        assert!(!parse_mountinfo_is_tmpfs(mountinfo, Path::new("/tmp/disk")));
+        assert!(!parse_mountinfo_is_tmpfs(
+            mountinfo,
+            Path::new("/tmp/disk/spill")
+        ));
+        assert!(parse_mountinfo_is_tmpfs(
+            mountinfo,
+            Path::new("/mnt/my ram/spill")
+        ));
+        assert!(!parse_mountinfo_is_tmpfs(
+            mountinfo,
+            Path::new("/mnt/my ram\tsub\\dir/spill")
+        ));
+    }
+
+    #[test]
+    fn resolve_spill_base_dir_precedence() {
+        let override_path = Path::new("/var/spill-override");
+        let env_tmpdir = std::ffi::OsStr::new("/var/lakediff-tmpdir");
+        let empty = std::ffi::OsStr::new("");
+
+        assert_eq!(
+            resolve_spill_base_dir_with(Some(override_path), Some(env_tmpdir)),
+            override_path
+        );
+        assert_eq!(
+            resolve_spill_base_dir_with(None, Some(env_tmpdir)),
+            PathBuf::from("/var/lakediff-tmpdir")
+        );
+        assert_eq!(
+            resolve_spill_base_dir_with(Some(Path::new("")), Some(env_tmpdir)),
+            PathBuf::from("/var/lakediff-tmpdir")
+        );
+        assert_eq!(
+            resolve_spill_base_dir_with(None, Some(empty)),
+            std::env::temp_dir()
+        );
+        assert_eq!(
+            resolve_spill_base_dir_with(None, None),
+            std::env::temp_dir()
+        );
+    }
+
+    #[test]
+    fn kway_loser_tree_merger_across_run_counts_and_duplicates() {
+        // 0 runs
+        let writer0 = ExternalSortedRunWriter::<16>::new_temp(None).unwrap();
+        let mut merger0 = writer0.finish().unwrap();
+        assert_eq!(merger0.next_record::<u128>().unwrap(), None);
+
+        for num_runs in [1usize, 2, 7, 16, 64] {
+            let mut writer = ExternalSortedRunWriter::<32>::new_temp(None).unwrap();
+            let mut expected = Vec::new();
+
+            for r in 0..num_runs {
+                let mut run = Vec::new();
+                // Vary run lengths, include empty run when num_runs >= 7, and include duplicates.
+                let count = if num_runs >= 7 && r == 3 {
+                    0
+                } else {
+                    15 + ((r * 7) % 23)
+                };
+                for j in 0..count {
+                    let pk_hash =
+                        (((j * num_runs + (num_runs - 1 - r)) / 2) as u128).wrapping_add(100);
+                    let rec = InFlightRecord {
+                        pk_hash,
+                        val_hash: ((r * 31 + j) % 11) as u64,
+                        loc: RowLoc {
+                            file_idx: r as u32,
+                            row_offset: j as u32,
+                        },
+                    };
+                    run.push(rec);
+                    expected.push(rec);
+                }
+                run.sort_unstable_by_key(|rec| {
+                    (
+                        rec.pk_hash,
+                        rec.val_hash,
+                        rec.loc.file_idx,
+                        rec.loc.row_offset,
+                    )
+                });
+                writer.write_run(&run).unwrap();
+            }
+
+            assert_eq!(writer.run_count(), num_runs);
+            let mut merger = writer
+                .finish_with_cmp::<InFlightRecord, _>(|a, b| {
+                    (a.pk_hash, a.val_hash, a.loc.file_idx, a.loc.row_offset).cmp(&(
+                        b.pk_hash,
+                        b.val_hash,
+                        b.loc.file_idx,
+                        b.loc.row_offset,
+                    ))
+                })
+                .unwrap();
+            let mut actual = Vec::new();
+            while let Some(rec) = merger
+                .pop_next_by::<InFlightRecord, _>(|a, b| {
+                    (a.pk_hash, a.val_hash, a.loc.file_idx, a.loc.row_offset).cmp(&(
+                        b.pk_hash,
+                        b.val_hash,
+                        b.loc.file_idx,
+                        b.loc.row_offset,
+                    ))
+                })
+                .unwrap()
+            {
+                actual.push(rec);
+            }
+
+            expected.sort_unstable_by_key(|rec| {
+                (
+                    rec.pk_hash,
+                    rec.val_hash,
+                    rec.loc.file_idx,
+                    rec.loc.row_offset,
+                )
+            });
+            assert_eq!(actual, expected, "mismatch for {num_runs} runs");
+        }
+    }
+
+    #[test]
+    fn kway_loser_tree_merger_detects_crc_corruption() {
+        let mut writer = ExternalSortedRunWriter::<16>::new_temp(None).unwrap();
+        writer.write_run(&[10u128, 20, 30]).unwrap();
+        writer.write_run(&[5u128, 15, 25]).unwrap();
+        let run1_path = writer.dir_path().join("run_00001.bin");
+
+        // Corrupt run 1's frame before `finish()` so initial `advance()` fails with SpillCorrupt.
+        let mut bytes = std::fs::read(&run1_path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        std::fs::write(&run1_path, &bytes).unwrap();
+
+        let err = writer.finish().unwrap_err();
+        assert!(matches!(err, LakeDiffError::SpillCorrupt(_)));
+
+        // Also verify mid-stream frame corruption during `next_record`:
+        let mut writer2 = ExternalSortedRunWriter::<16>::new_temp(None).unwrap();
+        let big_run0: Vec<u128> = (0..5000u128).map(|i| i * 2).collect();
+        let big_run1: Vec<u128> = (0..5000u128).map(|i| i * 2 + 1).collect();
+        writer2.write_run(&big_run0).unwrap();
+        writer2.write_run(&big_run1).unwrap();
+        let run0_path = writer2.dir_path().join("run_00000.bin");
+        let mut merger2 = writer2.finish().unwrap();
+
+        let mut raw = std::fs::read(&run0_path).unwrap();
+        let end = raw.len() - 1;
+        raw[end] ^= 0xFF;
+        std::fs::write(&run0_path, &raw).unwrap();
+
+        let mut saw_corrupt = false;
+        loop {
+            match merger2.next_record::<u128>() {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(err) => {
+                    assert!(matches!(err, LakeDiffError::SpillCorrupt(_)));
+                    saw_corrupt = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_corrupt);
+    }
+
+    #[test]
+    fn spillable_loc_queue_fifo_below_and_above_cap() {
+        // Below cap (stays in memory)
+        let mut q_mem = SpillableLocQueue::with_in_mem_cap(8);
+        assert!(q_mem.is_empty());
+        let mem_expected: Vec<RowLoc> = (0..8)
+            .map(|i| RowLoc {
+                file_idx: i,
+                row_offset: i * 100,
+            })
+            .collect();
+        for &loc in &mem_expected {
+            q_mem.push(loc).unwrap();
+        }
+        assert_eq!(q_mem.len(), 8);
+        assert!(!q_mem.is_spilled());
+        let mut iter_mem = q_mem.into_reader().unwrap();
+        let mut mem_actual = Vec::new();
+        while let Some(loc) = iter_mem.next_loc().unwrap() {
+            mem_actual.push(loc);
+        }
+        assert_eq!(mem_actual, mem_expected);
+
+        // Above cap (spills to disk, preserves exact FIFO order)
+        let mut q_spill = SpillableLocQueue::with_in_mem_cap(8);
+        let spill_expected: Vec<RowLoc> = (0..50)
+            .map(|i| RowLoc {
+                file_idx: i / 7,
+                row_offset: i * 13 + 5,
+            })
+            .collect();
+        for &loc in &spill_expected {
+            q_spill.push(loc).unwrap();
+        }
+        assert_eq!(q_spill.len(), 50);
+        assert!(q_spill.is_spilled());
+        let spill_actual: Vec<RowLoc> = q_spill.into_iter().collect::<Result<Vec<_>>>().unwrap();
+        assert_eq!(spill_actual, spill_expected);
+    }
+
+    #[test]
+    fn spillable_loc_queue_detects_crc_corruption() {
+        let mut q = SpillableLocQueue::with_in_mem_cap(4);
+        for i in 0..20u32 {
+            q.push(RowLoc {
+                file_idx: i,
+                row_offset: i * 10,
+            })
+            .unwrap();
+        }
+        assert!(q.is_spilled());
+        let mut iter = q.into_reader().unwrap();
+        let disk = iter.disk.as_ref().unwrap();
+        let spill_path = disk._dir.path().join("loc_queue.spill");
+        let mut bytes = std::fs::read(&spill_path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        std::fs::write(&spill_path, &bytes).unwrap();
+
+        let err = iter.next_loc().unwrap_err();
+        assert!(matches!(err, LakeDiffError::SpillCorrupt(_)));
+    }
+
+    #[test]
+    fn kway_multipass_80_runs_with_budget_release() {
+        let budget = Arc::new(MemoryBudget::new(4 * 1024 * 1024));
+        let mut writer =
+            ExternalSortedRunWriter::<16>::new_temp(Some(Arc::clone(&budget))).unwrap();
+        let mut expected = Vec::new();
+        for r in 0..80usize {
+            let mut run = Vec::new();
+            for j in 0..17usize {
+                let val = ((j * 80 + (79 - r)) as u128) + 1;
+                run.push(val);
+                expected.push(val);
+            }
+            run.sort_unstable();
+            writer.write_run(&run).unwrap();
+        }
+        assert_eq!(writer.run_count(), 80);
+
+        let mut merger = writer.finish_with_cmp::<u128, _>(Ord::cmp).unwrap();
+        assert!(merger.num_runs() <= MAX_KWAY_FAN_IN);
+        assert!(budget.state_used() > 0);
+        assert!(budget.state_used() <= MAX_KWAY_FAN_IN * KWAY_STREAM_BUDGET_BYTES);
+
+        let mut actual = Vec::new();
+        while let Some(v) = merger.next_record::<u128>().unwrap() {
+            actual.push(v);
+        }
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+
+        drop(merger);
+        assert_eq!(budget.state_used(), 0);
     }
 }

@@ -854,7 +854,22 @@ fn validate_local_path(
         return Ok(());
     }
 
-    let canonical_target = canonicalize_nearest_ancestor(path)
+    let target_path: std::borrow::Cow<'_, Path> = if std::fs::canonicalize(path).is_ok() {
+        std::borrow::Cow::Borrowed(path)
+    } else if let Some(file_name) = path.file_name().and_then(|n| n.to_str())
+        && let Some((base_name, _)) = file_name.rsplit_once('@')
+        && !base_name.is_empty()
+    {
+        let stripped = match path.parent() {
+            Some(parent) => parent.join(base_name),
+            None => PathBuf::from(base_name),
+        };
+        std::borrow::Cow::Owned(stripped)
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    };
+
+    let canonical_target = canonicalize_nearest_ancestor(&target_path)
         .map_err(|err| format!("path `{display_uri}` cannot be resolved: {err}"))?;
 
     for root in &config.allow_roots {
@@ -1258,5 +1273,138 @@ mod tests {
         });
         let resp_c = send_one(&req_contract.to_string(), &cfg);
         assert_eq!(resp_c["result"]["isError"], true);
+    }
+
+    #[test]
+    fn suite_asymmetric_left_right_paths_allowed_and_escape_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let allowed = dir.path().join("allowed");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(allowed.join("left")).unwrap();
+        std::fs::create_dir_all(allowed.join("right")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let cfg = McpServerConfig {
+            allow_roots: vec![allowed.clone()],
+            allow_remote: false,
+            memory_limit: "128MiB".to_owned(),
+        };
+
+        let ok_suite = allowed.join("suite_asym_ok.toml");
+        std::fs::write(
+            &ok_suite,
+            "[[tables]]\nname = \"t\"\nleft_path = \"v1.parquet\"\nright_path = \"v2.parquet\"\nkey = [\"id\"]\n",
+        )
+        .unwrap();
+        let args = serde_json::json!({
+            "left_dir": allowed.join("left").to_string_lossy(),
+            "right_dir": allowed.join("right").to_string_lossy(),
+            "config": ok_suite.to_string_lossy(),
+        });
+        assert!(build_cli_args("lakediff_suite", &args, &cfg).is_ok());
+
+        for (idx, body) in [
+            "[[tables]]\nname = \"t\"\nleft_path = \"../../outside/a.parquet\"\nright_path = \"v2.parquet\"\nkey = [\"id\"]\n",
+            "[[tables]]\nname = \"t\"\nleft_path = \"v1.parquet\"\nright_path = \"../../outside/b.parquet\"\nkey = [\"id\"]\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let suite_path = allowed.join(format!("suite_asym_escape_{idx}.toml"));
+            std::fs::write(&suite_path, body).unwrap();
+            let req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 30 + idx,
+                "method": "tools/call",
+                "params": {
+                    "name": "lakediff_suite",
+                    "arguments": {
+                        "left_dir": allowed.join("left").to_string_lossy(),
+                        "right_dir": allowed.join("right").to_string_lossy(),
+                        "config": suite_path.to_string_lossy(),
+                    }
+                }
+            });
+            let resp = send_one(&req.to_string(), &cfg);
+            assert_eq!(resp["result"]["isError"], true);
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("rejected"), "expected rejection, got: {text}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn at_version_symlink_escape_rejected_in_diff_and_suite() {
+        let dir = tempfile::tempdir().unwrap();
+        let allowed = dir.path().join("allowed");
+        let outside = dir.path().join("outside");
+        let outside_tbl = outside.join("tbl");
+        std::fs::create_dir_all(allowed.join("left")).unwrap();
+        std::fs::create_dir_all(allowed.join("right")).unwrap();
+        std::fs::create_dir_all(&outside_tbl).unwrap();
+
+        let evil_diff = allowed.join("evil");
+        std::os::unix::fs::symlink(&outside_tbl, &evil_diff).unwrap();
+        let evil_suite = allowed.join("left").join("evil");
+        std::os::unix::fs::symlink(&outside_tbl, &evil_suite).unwrap();
+
+        // Literal file containing `@` inside allowed root should still resolve and be allowed.
+        let literal_at = allowed.join("literal@0.parquet");
+        std::fs::write(&literal_at, b"PAR1").unwrap();
+
+        let cfg = McpServerConfig {
+            allow_roots: vec![allowed.clone()],
+            allow_remote: false,
+            memory_limit: "128MiB".to_owned(),
+        };
+
+        assert!(validate_uri_or_path(&literal_at.to_string_lossy(), &cfg).is_ok());
+
+        let diff_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 40,
+            "method": "tools/call",
+            "params": {
+                "name": "lakediff_diff",
+                "arguments": {
+                    "left_uri": format!("{}@0", evil_diff.to_string_lossy()),
+                    "right_uri": allowed.join("right").to_string_lossy(),
+                }
+            }
+        });
+        let diff_resp = send_one(&diff_req.to_string(), &cfg);
+        assert_eq!(diff_resp["result"]["isError"], true);
+        let diff_text = diff_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            diff_text.contains("rejected"),
+            "expected diff symlink@0 rejection, got: {diff_text}"
+        );
+
+        let suite_path = allowed.join("suite_symlink_at.toml");
+        std::fs::write(
+            &suite_path,
+            "[[tables]]\nname = \"t\"\nleft_path = \"evil@0\"\nright_path = \"v2.parquet\"\nkey = [\"id\"]\n",
+        )
+        .unwrap();
+        let suite_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "tools/call",
+            "params": {
+                "name": "lakediff_suite",
+                "arguments": {
+                    "left_dir": allowed.join("left").to_string_lossy(),
+                    "right_dir": allowed.join("right").to_string_lossy(),
+                    "config": suite_path.to_string_lossy(),
+                }
+            }
+        });
+        let suite_resp = send_one(&suite_req.to_string(), &cfg);
+        assert_eq!(suite_resp["result"]["isError"], true);
+        let suite_text = suite_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            suite_text.contains("rejected"),
+            "expected suite symlink@0 rejection, got: {suite_text}"
+        );
     }
 }

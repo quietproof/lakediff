@@ -30,6 +30,7 @@ use crate::report::ReportPayload;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    lakediff_core::spill::set_global_spill_dir(cli.spill_dir.clone());
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

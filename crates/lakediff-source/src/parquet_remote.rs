@@ -53,6 +53,8 @@ pub struct ObjectStoreReader {
     location: ObjectPath,
     file_size: Option<u64>,
     prefetch_hint: Option<usize>,
+    e_tag: Option<String>,
+    version: Option<String>,
 }
 
 impl ObjectStoreReader {
@@ -64,6 +66,8 @@ impl ObjectStoreReader {
             location,
             file_size: None,
             prefetch_hint: None,
+            e_tag: None,
+            version: None,
         }
     }
 
@@ -78,13 +82,35 @@ impl ObjectStoreReader {
         self.prefetch_hint = prefetch_hint;
         self
     }
+
+    #[must_use]
+    pub fn with_version_pin(mut self, e_tag: Option<String>, version: Option<String>) -> Self {
+        self.e_tag = e_tag;
+        self.version = version;
+        self
+    }
+
+    fn pinned_get_options(&self) -> GetOptions {
+        let mut opts = GetOptions::new();
+        opts.if_match.clone_from(&self.e_tag);
+        opts.version.clone_from(&self.version);
+        opts
+    }
 }
 
 impl AsyncFileReader for ObjectStoreReader {
     fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
         async move {
-            self.store
-                .get_range(&self.location, range)
+            let opts = self
+                .pinned_get_options()
+                .with_range(Some(GetRange::Bounded(range)));
+            let get_result = self
+                .store
+                .get_opts(&self.location, opts)
+                .await
+                .map_err(|e| ParquetError::External(Box::new(e)))?;
+            get_result
+                .bytes()
                 .await
                 .map_err(|e| ParquetError::External(Box::new(e)))
         }
@@ -96,10 +122,31 @@ impl AsyncFileReader for ObjectStoreReader {
         ranges: Vec<Range<u64>>,
     ) -> BoxFuture<'_, parquet::errors::Result<Vec<Bytes>>> {
         async move {
-            self.store
-                .get_ranges(&self.location, &ranges)
-                .await
-                .map_err(|e| ParquetError::External(Box::new(e)))
+            if self.e_tag.is_none() && self.version.is_none() {
+                return self
+                    .store
+                    .get_ranges(&self.location, &ranges)
+                    .await
+                    .map_err(|e| ParquetError::External(Box::new(e)));
+            }
+            let futs = ranges.into_iter().map(|range| {
+                let opts = self
+                    .pinned_get_options()
+                    .with_range(Some(GetRange::Bounded(range)));
+                let store = Arc::clone(&self.store);
+                let location = self.location.clone();
+                async move {
+                    let get_result = store
+                        .get_opts(&location, opts)
+                        .await
+                        .map_err(|e| ParquetError::External(Box::new(e)))?;
+                    get_result
+                        .bytes()
+                        .await
+                        .map_err(|e| ParquetError::External(Box::new(e)))
+                }
+            });
+            futures::future::try_join_all(futs).await
         }
         .boxed()
     }
@@ -125,7 +172,9 @@ impl AsyncFileReader for ObjectStoreReader {
 impl MetadataSuffixFetch for &mut ObjectStoreReader {
     fn fetch_suffix(&mut self, suffix: usize) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
         async move {
-            let opts = GetOptions::new().with_range(Some(GetRange::Suffix(suffix as u64)));
+            let opts = self
+                .pinned_get_options()
+                .with_range(Some(GetRange::Suffix(suffix as u64)));
             let get_result = self
                 .store
                 .get_opts(&self.location, opts)
@@ -138,6 +187,36 @@ impl MetadataSuffixFetch for &mut ObjectStoreReader {
         }
         .boxed()
     }
+}
+
+fn map_object_store_error(
+    location: &ObjectPath,
+    err: &object_store::Error,
+    fallback: impl FnOnce() -> LakeDiffError,
+) -> LakeDiffError {
+    match err {
+        object_store::Error::Precondition { .. } | object_store::Error::NotModified { .. } => {
+            LakeDiffError::SnapshotMutated(format!(
+                "remote Parquet object `{location}` changed during diff: {err}"
+            ))
+        }
+        _ => fallback(),
+    }
+}
+
+fn map_parquet_error(location: &ObjectPath, err: ParquetError) -> LakeDiffError {
+    if let ParquetError::External(ref inner) = err
+        && let Some(os_err) = inner.downcast_ref::<object_store::Error>()
+        && matches!(
+            os_err,
+            object_store::Error::Precondition { .. } | object_store::Error::NotModified { .. }
+        )
+    {
+        return LakeDiffError::SnapshotMutated(format!(
+            "remote Parquet object `{location}` changed during diff: {os_err}"
+        ));
+    }
+    LakeDiffError::Parquet(format!("{location}: {err}"))
 }
 
 #[derive(Debug, Clone)]
@@ -252,11 +331,19 @@ impl RemoteParquetSource {
         let trimmed = self.key.trim_matches('/');
         if self.is_http || trimmed.to_ascii_lowercase().ends_with(".parquet") {
             let location = ObjectPath::from(trimmed);
-            let head_meta = self.store.head(&location).await.ok();
-            let size = head_meta.as_ref().map(|m| m.size);
-            let e_tag = head_meta.as_ref().and_then(|m| m.e_tag.clone());
-            let version = head_meta.and_then(|m| m.version);
-            return Ok(vec![RemoteObject::new(location, size, e_tag, version)]);
+            let head_meta = self.store.head(&location).await.map_err(|e| {
+                map_object_store_error(&location, &e, || {
+                    LakeDiffError::External(format!(
+                        "remote object HEAD failed for `{location}`: {e}"
+                    ))
+                })
+            })?;
+            return Ok(vec![RemoteObject::new(
+                location,
+                Some(head_meta.size),
+                head_meta.e_tag,
+                head_meta.version,
+            )]);
         }
 
         let prefix = if trimmed.is_empty() {
@@ -357,15 +444,16 @@ impl LakeSource for RemoteParquetSource {
             let mut max_estimated_page_column: Option<String> = None;
 
             for obj in objects {
-                check_remote_parquet_magic(&self.store, &obj.location, &self.uri_display).await?;
+                check_remote_parquet_magic_pinned(&self.store, obj, &self.uri_display).await?;
                 let reader = ObjectStoreReader::new(Arc::clone(&self.store), obj.location.clone())
-                    .with_file_size(obj.size);
+                    .with_file_size(obj.size)
+                    .with_version_pin(obj.e_tag.clone(), obj.version.clone());
                 let mut spawned = SpawnedReader::new(reader, Handle::current());
                 let options =
                     ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
                 let arrow_meta = ArrowReaderMetadata::load_async(&mut spawned, options)
                     .await
-                    .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", obj.location)))?;
+                    .map_err(|e| map_parquet_error(&obj.location, e))?;
                 let stripped = strip_page_index(arrow_meta.metadata());
                 let cached_meta =
                     ArrowReaderMetadata::try_new(Arc::new(stripped), ArrowReaderOptions::new())
@@ -680,15 +768,31 @@ impl LakeSource for RemoteParquetSource {
                         let slice_end = pos
                             .saturating_add(CHUNK_HASH_SLICE_BYTES)
                             .min(leaf.byte_range.end);
+                        let mut get_opts =
+                            GetOptions::new().with_range(Some(GetRange::Bounded(pos..slice_end)));
+                        get_opts.if_match.clone_from(&obj.e_tag);
+                        get_opts.version.clone_from(&obj.version);
                         let bytes = self
                             .store
-                            .get_range(&obj.location, pos..slice_end)
+                            .get_opts(&obj.location, get_opts)
                             .await
                             .map_err(|e| {
-                                LakeDiffError::External(format!(
-                                    "failed to read chunk range {}..{} from `{}`: {e}",
-                                    pos, slice_end, obj.location
-                                ))
+                                map_object_store_error(&obj.location, &e, || {
+                                    LakeDiffError::External(format!(
+                                        "failed to read chunk range {}..{} from `{}`: {e}",
+                                        pos, slice_end, obj.location
+                                    ))
+                                })
+                            })?
+                            .bytes()
+                            .await
+                            .map_err(|e| {
+                                map_object_store_error(&obj.location, &e, || {
+                                    LakeDiffError::External(format!(
+                                        "failed to read chunk range {}..{} from `{}`: {e}",
+                                        pos, slice_end, obj.location
+                                    ))
+                                })
                             })?;
                         let expected_len = usize::try_from(slice_end - pos).unwrap_or(0);
                         if bytes.len() != expected_len {
@@ -1395,24 +1499,26 @@ async fn load_metadata_with_page_index(
             page_index_cols,
         );
         let reader = ObjectStoreReader::new(Arc::clone(store), obj.location.clone())
-            .with_file_size(obj.size);
+            .with_file_size(obj.size)
+            .with_version_pin(obj.e_tag.clone(), obj.version.clone());
         let mut spawned = SpawnedReader::new(reader, Handle::current());
         let page_opts = ArrowReaderOptions::new()
             .with_page_index_policy(PageIndexPolicy::Optional)
             .with_page_index_mask(mask);
         return ArrowReaderMetadata::load_async(&mut spawned, page_opts)
             .await
-            .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", obj.location)));
+            .map_err(|e| map_parquet_error(&obj.location, e));
     }
 
-    check_remote_parquet_magic(store, &obj.location, uri_display).await?;
-    let reader =
-        ObjectStoreReader::new(Arc::clone(store), obj.location.clone()).with_file_size(obj.size);
+    check_remote_parquet_magic_pinned(store, obj, uri_display).await?;
+    let reader = ObjectStoreReader::new(Arc::clone(store), obj.location.clone())
+        .with_file_size(obj.size)
+        .with_version_pin(obj.e_tag.clone(), obj.version.clone());
     let mut spawned = SpawnedReader::new(reader, Handle::current());
     let page_opts = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
     let loaded = ArrowReaderMetadata::load_async(&mut spawned, page_opts)
         .await
-        .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", obj.location)))?;
+        .map_err(|e| map_parquet_error(&obj.location, e))?;
     let stripped = strip_page_index(loaded.metadata());
     if let Ok(cached) = ArrowReaderMetadata::try_new(Arc::new(stripped), ArrowReaderOptions::new())
     {
@@ -1428,17 +1534,45 @@ async fn load_or_get_footer_meta(
 ) -> Result<Arc<ArrowReaderMetadata>> {
     obj.footer_meta
         .get_or_try_init(|| async {
-            check_remote_parquet_magic(store, &obj.location, uri_display).await?;
+            check_remote_parquet_magic_pinned(store, obj, uri_display).await?;
             let reader = ObjectStoreReader::new(Arc::clone(store), obj.location.clone())
-                .with_file_size(obj.size);
+                .with_file_size(obj.size)
+                .with_version_pin(obj.e_tag.clone(), obj.version.clone());
             let mut spawned = SpawnedReader::new(reader, Handle::current());
             let meta = ArrowReaderMetadata::load_async(&mut spawned, ArrowReaderOptions::new())
                 .await
-                .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", obj.location)))?;
+                .map_err(|e| map_parquet_error(&obj.location, e))?;
             Ok(Arc::new(meta))
         })
         .await
         .map(Arc::clone)
+}
+
+async fn check_remote_parquet_magic_pinned(
+    store: &Arc<dyn ObjectStore>,
+    obj: &RemoteObject,
+    uri_display: &str,
+) -> Result<()> {
+    let mut opts = GetOptions::new().with_range(Some(GetRange::Bounded(0..4)));
+    opts.if_match.clone_from(&obj.e_tag);
+    opts.version.clone_from(&obj.version);
+    let magic = store
+        .get_opts(&obj.location, opts)
+        .await
+        .map_err(|e| {
+            map_object_store_error(&obj.location, &e, || {
+                LakeDiffError::External(format!("failed to read magic from `{uri_display}`: {e}"))
+            })
+        })?
+        .bytes()
+        .await
+        .map_err(|e| {
+            map_object_store_error(&obj.location, &e, || {
+                LakeDiffError::External(format!("failed to read magic from `{uri_display}`: {e}"))
+            })
+        })?;
+    let display_path = PathBuf::from(obj.location.as_ref());
+    check_parquet_magic_bytes(&magic, &display_path)
 }
 
 pub(crate) async fn check_remote_parquet_magic(
@@ -1479,17 +1613,19 @@ async fn scan_single_remote_object(
         estimate_parquet_scan_footprint(arrow_meta.metadata(), opts.projected_columns.as_deref());
     let batch_size = opts.budget.adaptive_batch_size(est_row_bytes, max_readers);
 
-    let reader = ObjectStoreReader::new(store, obj.location.clone()).with_file_size(obj.size);
+    let reader = ObjectStoreReader::new(store, obj.location.clone())
+        .with_file_size(obj.size)
+        .with_version_pin(obj.e_tag.clone(), obj.version.clone());
     let spawned = SpawnedReader::new(reader, Handle::current());
     let mut stream = ParquetRecordBatchStreamBuilder::new_with_metadata(spawned, arrow_meta)
         .with_projection(projection)
         .with_batch_size(batch_size)
         .build()
-        .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", obj.location)))?;
+        .map_err(|e| map_parquet_error(&obj.location, e))?;
 
     let mut cur_offset = 0_u32;
     while let Some(batch_res) = stream.next().await {
-        let batch = batch_res.map_err(|e| LakeDiffError::Parquet(e.to_string()))?;
+        let batch = batch_res.map_err(|e| map_parquet_error(&obj.location, e))?;
         let batch_rows = u32::try_from(batch.num_rows()).map_err(|_| {
             LakeDiffError::InvalidContract("batch row count exceeds u32::MAX".to_owned())
         })?;
@@ -1505,10 +1641,12 @@ async fn scan_single_remote_object(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drain_hashed_stream_into_tx(
     stream: &mut parquet::arrow::async_reader::ParquetRecordBatchStream<
         SpawnedReader<ObjectStoreReader>,
     >,
+    location: &ObjectPath,
     file_idx: u32,
     start_offset: u32,
     hash_plan: &Arc<CompiledHashPlan>,
@@ -1521,7 +1659,7 @@ async fn drain_hashed_stream_into_tx(
         if tx.is_closed() {
             return Ok(false);
         }
-        let batch = batch_res.map_err(|e| LakeDiffError::Parquet(e.to_string()))?;
+        let batch = batch_res.map_err(|e| map_parquet_error(location, e))?;
         let batch_rows = u32::try_from(batch.num_rows()).map_err(|_| {
             LakeDiffError::InvalidContract("batch row count exceeds u32::MAX".to_owned())
         })?;
@@ -1615,7 +1753,8 @@ async fn hashed_scan_path_a_object(
                 break;
             }
             let reader = ObjectStoreReader::new(Arc::clone(&store), obj.location.clone())
-                .with_file_size(obj.size);
+                .with_file_size(obj.size)
+                .with_version_pin(obj.e_tag.clone(), obj.version.clone());
             let spawned = SpawnedReader::new(reader, Handle::current());
             let mut stream =
                 ParquetRecordBatchStreamBuilder::new_with_metadata(spawned, arrow_meta.clone())
@@ -1623,9 +1762,10 @@ async fn hashed_scan_path_a_object(
                     .with_row_groups(vec![rg_idx])
                     .with_batch_size(batch_size)
                     .build()
-                    .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", obj.location)))?;
+                    .map_err(|e| map_parquet_error(&obj.location, e))?;
             if !drain_hashed_stream_into_tx(
                 &mut stream,
+                &obj.location,
                 file_idx,
                 rg_start_offset,
                 &hash_plan,
@@ -1639,15 +1779,18 @@ async fn hashed_scan_path_a_object(
             }
         }
     } else {
-        let reader = ObjectStoreReader::new(store, obj.location.clone()).with_file_size(obj.size);
+        let reader = ObjectStoreReader::new(store, obj.location.clone())
+            .with_file_size(obj.size)
+            .with_version_pin(obj.e_tag.clone(), obj.version.clone());
         let spawned = SpawnedReader::new(reader, Handle::current());
         let mut stream = ParquetRecordBatchStreamBuilder::new_with_metadata(spawned, arrow_meta)
             .with_projection(projection)
             .with_batch_size(batch_size)
             .build()
-            .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", obj.location)))?;
+            .map_err(|e| map_parquet_error(&obj.location, e))?;
         let _ = drain_hashed_stream_into_tx(
             &mut stream,
+            &obj.location,
             file_idx,
             0,
             &hash_plan,
@@ -1754,8 +1897,9 @@ async fn fold_path_b_column_into(
         .max(1);
 
     let projection = ProjectionMask::roots(schema_descr, [root_idx]);
-    let reader =
-        ObjectStoreReader::new(Arc::clone(store), obj.location.clone()).with_file_size(obj.size);
+    let reader = ObjectStoreReader::new(Arc::clone(store), obj.location.clone())
+        .with_file_size(obj.size)
+        .with_version_pin(obj.e_tag.clone(), obj.version.clone());
     let spawned = SpawnedReader::new(reader, Handle::current());
     let mut builder =
         ParquetRecordBatchStreamBuilder::new_with_metadata(spawned, arrow_meta.clone())
@@ -1771,14 +1915,14 @@ async fn fold_path_b_column_into(
     }
     let mut stream = builder
         .build()
-        .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", obj.location)))?;
+        .map_err(|e| map_parquet_error(&obj.location, e))?;
 
     let mut cursor = 0_usize;
     while let Some(batch_res) = stream.next().await {
         if tx.is_closed() {
             return Ok(false);
         }
-        let batch = batch_res.map_err(|e| LakeDiffError::Parquet(e.to_string()))?;
+        let batch = batch_res.map_err(|e| map_parquet_error(&obj.location, e))?;
         let n = batch.num_rows();
         if n == 0 {
             continue;
@@ -2089,7 +2233,8 @@ async fn hashed_scan_path_b_object(
                 let projection =
                     build_projection_mask_with_strict(schema_descr, Some(hint_cols), false)?;
                 let reader = ObjectStoreReader::new(Arc::clone(&store), obj.location.clone())
-                    .with_file_size(obj.size);
+                    .with_file_size(obj.size)
+                    .with_version_pin(obj.e_tag.clone(), obj.version.clone());
                 let spawned = SpawnedReader::new(reader, Handle::current());
                 let mut stream =
                     ParquetRecordBatchStreamBuilder::new_with_metadata(spawned, arrow_meta.clone())
@@ -2097,10 +2242,11 @@ async fn hashed_scan_path_b_object(
                         .with_row_groups(vec![rg_idx])
                         .with_batch_size(batch_size)
                         .build()
-                        .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", obj.location)))?;
+                        .map_err(|e| map_parquet_error(&obj.location, e))?;
 
                 if !drain_hashed_stream_into_tx(
                     &mut stream,
+                    &obj.location,
                     file_idx,
                     rg_start_offset,
                     &hash_plan,
@@ -2168,7 +2314,9 @@ async fn hydrate_single_remote_object(
         .min(1024);
     let batch_size = plan.valid_offsets.len().clamp(1, max_batch);
 
-    let reader = ObjectStoreReader::new(store, obj.location.clone()).with_file_size(obj.size);
+    let reader = ObjectStoreReader::new(store, obj.location.clone())
+        .with_file_size(obj.size)
+        .with_version_pin(obj.e_tag.clone(), obj.version.clone());
     let spawned = SpawnedReader::new(reader, Handle::current());
     let mut stream = ParquetRecordBatchStreamBuilder::new_with_metadata(spawned, arrow_meta)
         .with_projection(projection)
@@ -2176,12 +2324,12 @@ async fn hydrate_single_remote_object(
         .with_row_selection(plan.selection)
         .with_batch_size(batch_size)
         .build()
-        .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", obj.location)))?;
+        .map_err(|e| map_parquet_error(&obj.location, e))?;
 
     let mut out = Vec::new();
     let mut cursor = 0_usize;
     while let Some(batch_res) = stream.next().await {
-        let batch = batch_res.map_err(|e| LakeDiffError::Parquet(e.to_string()))?;
+        let batch = batch_res.map_err(|e| map_parquet_error(&obj.location, e))?;
         let n = batch.num_rows();
         if n == 0 {
             continue;
@@ -2235,7 +2383,8 @@ async fn hydrate_chunk_one_col_at_a_time(
     for (root_idx, col_name) in target_cols {
         let projection = ProjectionMask::roots(schema_descr, [*root_idx]);
         let reader = ObjectStoreReader::new(Arc::clone(store), obj.location.clone())
-            .with_file_size(obj.size);
+            .with_file_size(obj.size)
+            .with_version_pin(obj.e_tag.clone(), obj.version.clone());
         let spawned = SpawnedReader::new(reader, Handle::current());
         let mut stream =
             ParquetRecordBatchStreamBuilder::new_with_metadata(spawned, arrow_meta.clone())
@@ -2244,13 +2393,13 @@ async fn hydrate_chunk_one_col_at_a_time(
                 .with_row_selection(chunk_plan.selection.clone())
                 .with_batch_size(expected_rows.max(1))
                 .build()
-                .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", obj.location)))?;
+                .map_err(|e| map_parquet_error(&obj.location, e))?;
 
         let mut col_field: Option<Field> = None;
         let mut col_array: Option<ArrayRef> = None;
 
         while let Some(batch_res) = stream.next().await {
-            let batch = batch_res.map_err(|e| LakeDiffError::Parquet(e.to_string()))?;
+            let batch = batch_res.map_err(|e| map_parquet_error(&obj.location, e))?;
             let n = batch.num_rows();
             if n == 0 {
                 continue;
@@ -2301,8 +2450,9 @@ async fn hydrate_single_remote_col_chunk_streaming(
     let expected_rows = chunk_plan.valid_offsets.len();
     let schema_descr = arrow_meta.metadata().file_metadata().schema_descr();
     let projection = ProjectionMask::roots(schema_descr, [root_idx]);
-    let reader =
-        ObjectStoreReader::new(Arc::clone(store), obj.location.clone()).with_file_size(obj.size);
+    let reader = ObjectStoreReader::new(Arc::clone(store), obj.location.clone())
+        .with_file_size(obj.size)
+        .with_version_pin(obj.e_tag.clone(), obj.version.clone());
     let spawned = SpawnedReader::new(reader, Handle::current());
     let mut stream =
         ParquetRecordBatchStreamBuilder::new_with_metadata(spawned, arrow_meta.clone())
@@ -2311,11 +2461,11 @@ async fn hydrate_single_remote_col_chunk_streaming(
             .with_row_selection(chunk_plan.selection)
             .with_batch_size(expected_rows.max(1))
             .build()
-            .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", obj.location)))?;
+            .map_err(|e| map_parquet_error(&obj.location, e))?;
 
     let mut offset = 0_usize;
     while let Some(batch_res) = stream.next().await {
-        let batch = batch_res.map_err(|e| LakeDiffError::Parquet(e.to_string()))?;
+        let batch = batch_res.map_err(|e| map_parquet_error(&obj.location, e))?;
         let n = batch.num_rows();
         if n == 0 {
             continue;
@@ -3502,5 +3652,78 @@ mod tests {
 
         assert_eq!(rec_a, rec_b);
         assert_eq!(rec_a.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn remote_snapshot_mutated_between_meta_and_scan_or_hydrate() {
+        let store = Arc::new(InMemory::new());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("val", DataType::Utf8, false),
+        ]));
+        let batch_v1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(arrow_array::StringArray::from(vec!["a", "b"])),
+            ],
+        )
+        .unwrap();
+        let batch_v2 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20])),
+                Arc::new(arrow_array::StringArray::from(vec!["x", "y"])),
+            ],
+        )
+        .unwrap();
+
+        let path = ObjectPath::from("mutated.parquet");
+        store
+            .put(&path, write_parquet_bytes(&batch_v1, None).into())
+            .await
+            .unwrap();
+
+        let src = RemoteParquetSource::with_store(
+            "mem://mutated.parquet".to_owned(),
+            store.clone(),
+            "mutated.parquet".to_owned(),
+        );
+        let meta = src.snapshot_meta().await.unwrap();
+        assert_eq!(meta.total_rows, 2);
+
+        // Overwrite the object in the store, changing its e_tag.
+        store
+            .put(&path, write_parquet_bytes(&batch_v2, None).into())
+            .await
+            .unwrap();
+
+        let mut rx = src
+            .open_scan(ScanOptions::with_budget(Arc::new(MemoryBudget::default())))
+            .unwrap();
+        let scan_err = rx
+            .recv()
+            .await
+            .expect("scan channel should yield an error")
+            .expect_err("scan must fail with SnapshotMutated");
+        assert!(
+            matches!(scan_err, LakeDiffError::SnapshotMutated(_)),
+            "expected SnapshotMutated from scan, got: {scan_err:?}"
+        );
+
+        let hydrate_err = src
+            .hydrate_rows(
+                &[HydrationRequest {
+                    file_idx: 0,
+                    row_offsets: vec![0],
+                }],
+                &["id".to_owned(), "val".to_owned()],
+            )
+            .await
+            .expect_err("hydrate_rows must fail with SnapshotMutated");
+        assert!(
+            matches!(hydrate_err, LakeDiffError::SnapshotMutated(_)),
+            "expected SnapshotMutated from hydrate_rows, got: {hydrate_err:?}"
+        );
     }
 }

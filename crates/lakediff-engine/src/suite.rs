@@ -83,7 +83,10 @@ pub struct SuiteDefaults {
 #[serde(deny_unknown_fields)]
 pub struct SuiteTableConfig {
     pub name: Option<String>,
+    #[serde(default)]
     pub path: String,
+    pub left_path: Option<String>,
+    pub right_path: Option<String>,
     #[serde(default)]
     pub key: Vec<String>,
     #[serde(default)]
@@ -154,13 +157,15 @@ impl SuiteConfig {
     ) -> Vec<(String, Option<PathBuf>)> {
         let mut out = Vec::with_capacity(self.tables.len() * 3);
         for table in &self.tables {
+            let left_rel = table.left_path.as_deref().unwrap_or(&table.path);
+            let right_rel = table.right_path.as_deref().unwrap_or(&table.path);
             out.push((
-                join_root_and_path(left_root, &table.path),
-                Some(PathBuf::from(&table.path)),
+                join_root_and_path(left_root, left_rel),
+                Some(PathBuf::from(left_rel)),
             ));
             out.push((
-                join_root_and_path(right_root, &table.path),
-                Some(PathBuf::from(&table.path)),
+                join_root_and_path(right_root, right_rel),
+                Some(PathBuf::from(right_rel)),
             ));
             if let Some(contract_ref) = &table.contract {
                 let resolved = resolve_contract_path(config_path, contract_ref);
@@ -198,9 +203,21 @@ impl SuiteConfig {
         }
 
         for (idx, table) in self.tables.iter().enumerate() {
-            if table.path.trim().is_empty() {
+            let has_path = !table.path.trim().is_empty();
+            let has_left = table
+                .left_path
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_right = table
+                .right_path
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let valid_symmetric =
+                has_path && table.left_path.is_none() && table.right_path.is_none();
+            let valid_asymmetric = !has_path && has_left && has_right;
+            if !(valid_symmetric || valid_asymmetric) {
                 return Err(LakeDiffError::InvalidContract(format!(
-                    "tables[{idx}].path cannot be empty"
+                    "tables[{idx}] must set either `path` OR both `left_path` and `right_path`"
                 )));
             }
             if table.key.iter().any(|k| k.trim().is_empty()) {
@@ -230,6 +247,11 @@ impl SuiteConfig {
             {
                 return Err(LakeDiffError::InvalidContract(format!(
                     "tables[{idx}].contract cannot be empty"
+                )));
+            }
+            if table.meta_only && (table.expect.is_some() || self.defaults.expect.is_some()) {
+                return Err(LakeDiffError::InvalidContract(format!(
+                    "tables[{idx}] sets `meta_only = true` which cannot be combined with `expect` assertions"
                 )));
             }
             if let Some(expect) = &table.expect {
@@ -365,8 +387,10 @@ async fn run_single_table(
     budget: &Arc<MemoryBudget>,
 ) -> SingleTableOutcome {
     let table_name = resolve_table_name(table);
-    let left_uri = join_root_and_path(left_root, &table.path);
-    let right_uri = join_root_and_path(right_root, &table.path);
+    let left_rel = table.left_path.as_deref().unwrap_or(&table.path);
+    let right_rel = table.right_path.as_deref().unwrap_or(&table.path);
+    let left_uri = join_root_and_path(left_root, left_rel);
+    let right_uri = join_root_and_path(right_root, right_rel);
 
     if is_missing_local_table(&left_uri) {
         return missing_table_outcome(
@@ -753,7 +777,19 @@ fn resolve_table_name(table: &SuiteTableConfig) -> String {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(table.path.trim())
+        .or_else(|| {
+            let p = table.path.trim();
+            if !p.is_empty() {
+                Some(p)
+            } else {
+                table
+                    .left_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            }
+        })
+        .unwrap_or("")
         .to_owned()
 }
 
@@ -950,6 +986,33 @@ unknown_field = "nope"
 "#;
         assert!(matches!(
             SuiteConfig::from_toml_str(unknown_table),
+            Err(LakeDiffError::InvalidContract(_))
+        ));
+    }
+
+    #[test]
+    fn meta_only_rejects_table_or_default_expect() {
+        let with_table_expect = r#"
+[[tables]]
+path = "users"
+meta_only = true
+[tables.expect]
+max_added = 0
+"#;
+        assert!(matches!(
+            SuiteConfig::from_toml_str(with_table_expect),
+            Err(LakeDiffError::InvalidContract(_))
+        ));
+
+        let with_default_expect = r#"
+[defaults.expect]
+max_added = 0
+[[tables]]
+path = "users"
+meta_only = true
+"#;
+        assert!(matches!(
+            SuiteConfig::from_toml_str(with_default_expect),
             Err(LakeDiffError::InvalidContract(_))
         ));
     }
@@ -1513,5 +1576,71 @@ shapley = true
         assert!(explicit_diff.pruning_disabled_reason.is_some());
         assert_eq!(explicit_diff.pruned_row_groups, 0);
         assert!(!explicit_diff.shapley_attributions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn asymmetric_left_and_right_path_validation_and_execution() {
+        assert!(
+            SuiteConfig::from_toml_str(
+                r#"
+[[tables]]
+path = "a.parquet"
+left_path = "a.parquet"
+right_path = "b.parquet"
+"#,
+            )
+            .is_err()
+        );
+        assert!(
+            SuiteConfig::from_toml_str(
+                r#"
+[[tables]]
+left_path = "a.parquet"
+"#,
+            )
+            .is_err()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let left_root = dir.path().join("left");
+        let right_root = dir.path().join("right");
+        std::fs::create_dir_all(&left_root).unwrap();
+        std::fs::create_dir_all(&right_root).unwrap();
+
+        write_parquet_table(&left_root, "users_v1.parquet", &[1, 2], &["a", "b"]);
+        write_parquet_table(&right_root, "users_v2.parquet", &[1, 2], &["a", "b"]);
+
+        let cfg = SuiteConfig::from_toml_str(
+            r#"
+[[tables]]
+left_path = "users_v1.parquet"
+right_path = "users_v2.parquet"
+key = ["id"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_table_name(&cfg.tables[0]), "users_v1.parquet");
+
+        let report = run_suite(
+            left_root.to_str().unwrap(),
+            right_root.to_str().unwrap(),
+            &cfg,
+            &SuiteRunOptions {
+                config_path: dir.path().join("suite.toml"),
+                memory_limit_override: None,
+                strict_override: false,
+                fail_fast: false,
+                write_diff_dir: None,
+                budget: Arc::new(MemoryBudget::default()),
+                resolved_limit_bytes: 64 * 1024 * 1024,
+                resolved_limit_source: "test".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.tables_total, 1);
+        assert_eq!(report.tables[0].name, "users_v1.parquet");
+        assert_eq!(report.tables[0].status, SuiteTableStatus::Clean);
     }
 }

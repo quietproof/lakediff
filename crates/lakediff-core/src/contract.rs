@@ -36,6 +36,8 @@ pub struct ColumnContract {
     #[serde(default)]
     pub not_null: bool,
     #[serde(default)]
+    pub forbid_blank: bool,
+    #[serde(default)]
     pub unique: bool,
     pub max_null_rate: Option<f64>,
     pub min: Option<f64>,
@@ -43,6 +45,7 @@ pub struct ColumnContract {
     pub exclusive_min: Option<f64>,
     pub exclusive_max: Option<f64>,
     pub allowed_values: Option<Vec<String>>,
+    pub forbid_values: Option<Vec<String>>,
     pub regex: Option<String>,
     pub max_psi: Option<f64>,
     pub max_w1_sigma: Option<f64>,
@@ -206,6 +209,23 @@ impl Contract {
                 return Err(LakeDiffError::InvalidContract(format!(
                     "columns.{col_name}.exclusive_min ({ex_min}) must be < exclusive_max ({ex_max})"
                 )));
+            }
+
+            if let Some(vals) = &col.forbid_values
+                && vals.is_empty()
+            {
+                return Err(LakeDiffError::InvalidContract(format!(
+                    "columns.{col_name}.forbid_values must not be empty"
+                )));
+            }
+            if let (Some(allowed), Some(forbidden)) = (&col.allowed_values, &col.forbid_values) {
+                for val in forbidden {
+                    if allowed.contains(val) {
+                        return Err(LakeDiffError::InvalidContract(format!(
+                            "columns.{col_name} cannot both allow and forbid value `{val}`"
+                        )));
+                    }
+                }
             }
 
             if let Some(pattern) = &col.regex {
@@ -425,6 +445,40 @@ max_null_rate = 1.2
 "#;
         assert!(matches!(
             Contract::from_toml_str(bad_col_null_rate),
+            Err(LakeDiffError::InvalidContract(_))
+        ));
+    }
+
+    #[test]
+    fn validates_forbid_blank_and_forbid_values() {
+        let valid = r#"
+[columns.name]
+forbid_blank = true
+forbid_values = ["", "N/A"]
+"#;
+        let contract = Contract::from_toml_str(valid).unwrap();
+        assert!(contract.columns["name"].forbid_blank);
+        assert_eq!(
+            contract.columns["name"].forbid_values.as_deref(),
+            Some(&[String::new(), "N/A".to_string()][..])
+        );
+
+        let empty_forbid = r#"
+[columns.name]
+forbid_values = []
+"#;
+        assert!(matches!(
+            Contract::from_toml_str(empty_forbid),
+            Err(LakeDiffError::InvalidContract(_))
+        ));
+
+        let overlap = r#"
+[columns.status]
+allowed_values = ["pending", "N/A"]
+forbid_values = ["N/A", "unknown"]
+"#;
+        assert!(matches!(
+            Contract::from_toml_str(overlap),
             Err(LakeDiffError::InvalidContract(_))
         ));
     }

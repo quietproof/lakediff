@@ -93,6 +93,83 @@ pub(crate) fn compute_local_reader_cap(budget: &MemoryBudget, max_est_reader_byt
     compute_reader_cap(budget, max_est_reader_bytes, 0, usize::MAX, None, None, 1)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LocalFileIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_nanos: Option<i128>,
+}
+
+fn capture_fd_identity(file: &File) -> Result<LocalFileIdentity> {
+    let meta = file.metadata()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| i128::from(d.as_secs()) * 1_000_000_000 + i128::from(d.subsec_nanos()));
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0_u64, 0_u64);
+    Ok(LocalFileIdentity {
+        dev,
+        ino,
+        len: meta.len(),
+        mtime_nanos,
+    })
+}
+
+fn open_verified_local_file(
+    cached_identities: &[OnceLock<LocalFileIdentity>],
+    file_idx: usize,
+    path: &Path,
+) -> Result<File> {
+    let file = File::open(path)?;
+    let id = capture_fd_identity(&file)?;
+    if let Some(lock) = cached_identities.get(file_idx) {
+        if let Some(expected) = lock.get() {
+            if *expected != id {
+                return Err(LakeDiffError::SnapshotMutated(format!(
+                    "local Parquet file `{}` changed during diff (expected {:?}, found {:?})",
+                    path.display(),
+                    expected,
+                    id
+                )));
+            }
+        } else {
+            let _ = lock.set(id);
+            if let Some(expected) = lock.get()
+                && *expected != id
+            {
+                return Err(LakeDiffError::SnapshotMutated(format!(
+                    "local Parquet file `{}` changed during diff (expected {:?}, found {:?})",
+                    path.display(),
+                    expected,
+                    id
+                )));
+            }
+        }
+    }
+    Ok(file)
+}
+
+fn open_verified_local_parquet_file(
+    cached_identities: &[OnceLock<LocalFileIdentity>],
+    file_idx: usize,
+    path: &Path,
+) -> Result<File> {
+    let mut file = open_verified_local_file(cached_identities, file_idx, path)?;
+    let mut magic = [0_u8; 4];
+    let n = file.read(&mut magic)?;
+    check_parquet_magic_bytes(&magic[..n], path)?;
+    file.rewind()?;
+    Ok(file)
+}
+
 /// Local filesystem Parquet source supporting single files and directories of `*.parquet`.
 #[derive(Debug, Clone)]
 pub struct LocalParquetSource {
@@ -101,6 +178,7 @@ pub struct LocalParquetSource {
     files: Vec<PathBuf>,
     cached_footers: Arc<OnceLock<Vec<Arc<ParquetMetaData>>>>,
     cached_hydration_meta: Arc<Vec<OnceLock<ArrowReaderMetadata>>>,
+    cached_file_identities: Arc<Vec<OnceLock<LocalFileIdentity>>>,
 }
 
 impl LocalParquetSource {
@@ -113,12 +191,14 @@ impl LocalParquetSource {
             None
         };
         let cached_hydration_meta = Arc::new((0..files.len()).map(|_| OnceLock::new()).collect());
+        let cached_file_identities = Arc::new((0..files.len()).map(|_| OnceLock::new()).collect());
         Ok(Self {
             uri_display,
             root_dir,
             files,
             cached_footers: Arc::new(OnceLock::new()),
             cached_hydration_meta,
+            cached_file_identities,
         })
     }
 
@@ -158,6 +238,7 @@ impl LakeSource for LocalParquetSource {
         let root_dir = self.root_dir.clone();
         let files = self.files.clone();
         let cached_footers = Arc::clone(&self.cached_footers);
+        let cached_identities = Arc::clone(&self.cached_file_identities);
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 read_local_snapshot_meta(
@@ -165,6 +246,7 @@ impl LakeSource for LocalParquetSource {
                     root_dir.as_deref(),
                     &files,
                     &cached_footers,
+                    &cached_identities,
                     true,
                 )
             })
@@ -180,6 +262,7 @@ impl LakeSource for LocalParquetSource {
         let root_dir = self.root_dir.clone();
         let files = self.files.clone();
         let cached_footers = Arc::clone(&self.cached_footers);
+        let cached_identities = Arc::clone(&self.cached_file_identities);
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 read_local_snapshot_meta(
@@ -187,6 +270,7 @@ impl LakeSource for LocalParquetSource {
                     root_dir.as_deref(),
                     &files,
                     &cached_footers,
+                    &cached_identities,
                     false,
                 )
             })
@@ -232,10 +316,16 @@ impl LakeSource for LocalParquetSource {
     ) -> Pin<Box<dyn Future<Output = Result<TableScanFootprint>> + Send + '_>> {
         let files = self.files.clone();
         let cached_footers = self.cached_footers.get().cloned();
+        let cached_identities = Arc::clone(&self.cached_file_identities);
         let proj = projected_columns.map(<[String]>::to_vec);
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                compute_local_scan_footprint(&files, cached_footers.as_deref(), proj.as_deref())
+                compute_local_scan_footprint(
+                    &files,
+                    cached_footers.as_deref(),
+                    &cached_identities,
+                    proj.as_deref(),
+                )
             })
             .await
             .map_err(|e| LakeDiffError::External(format!("scan footprint task failed: {e}")))?
@@ -258,9 +348,10 @@ impl LakeSource for LocalParquetSource {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<FileContentIdentity>>> + Send + '_>> {
         let files = self.files.clone();
         let root_dir = self.root_dir.clone();
+        let cached_identities = Arc::clone(&self.cached_file_identities);
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                collect_local_file_identities(&files, root_dir.as_deref())
+                collect_local_file_identities(&files, root_dir.as_deref(), &cached_identities)
             })
             .await
             .map_err(|e| LakeDiffError::External(format!("file identity task failed: {e}")))?
@@ -276,6 +367,7 @@ impl LakeSource for LocalParquetSource {
         let files = self.files.clone();
         let root_dir = self.root_dir.clone();
         let cached_footers = self.cached_footers.get().cloned();
+        let cached_identities = Arc::clone(&self.cached_file_identities);
         let rg_indices = rg_indices.to_vec();
         let aligned_root_cols = aligned_root_cols.to_vec();
         Box::pin(async move {
@@ -284,6 +376,7 @@ impl LakeSource for LocalParquetSource {
                     &files,
                     root_dir.as_deref(),
                     cached_footers.as_deref(),
+                    &cached_identities,
                     file_idx,
                     &rg_indices,
                     &aligned_root_cols,
@@ -301,6 +394,7 @@ impl LakeSource for LocalParquetSource {
         let files = self.files.clone();
         let root_dir = self.root_dir.clone();
         let cached_footers = self.cached_footers.get().cloned();
+        let cached_identities = Arc::clone(&self.cached_file_identities);
         let key_col = key_column.to_owned();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
@@ -308,6 +402,7 @@ impl LakeSource for LocalParquetSource {
                     &files,
                     root_dir.as_deref(),
                     cached_footers.as_deref(),
+                    &cached_identities,
                     &key_col,
                 )
             })
@@ -339,6 +434,7 @@ impl LocalParquetSource {
         let files = self.files.clone();
         let root_dir = self.root_dir.clone();
         let cached_hydration_meta = Arc::clone(&self.cached_hydration_meta);
+        let cached_file_identities = Arc::clone(&self.cached_file_identities);
         let cached_footers = self.cached_footers.get().cloned();
         let scan_limit = budget.scan_limit();
         let budget_arc = Arc::new(MemoryBudget::new(budget.total_bytes()));
@@ -393,6 +489,7 @@ impl LocalParquetSource {
                 let proj = Arc::clone(&projected);
                 let b_clone = Arc::clone(&budget_arc);
                 let cache_arc = Arc::clone(&cached_hydration_meta);
+                let identities_arc = Arc::clone(&cached_file_identities);
                 let fallback_footer = cached_footers
                     .as_ref()
                     .and_then(|v| v.get(file_idx as usize))
@@ -416,6 +513,7 @@ impl LocalParquetSource {
                                 max_concurrent,
                                 cache_slot,
                                 fallback_footer,
+                                &identities_arc,
                             )
                         } else {
                             hydrate_single_local_file(
@@ -428,6 +526,7 @@ impl LocalParquetSource {
                                 &b_clone,
                                 max_concurrent,
                                 fallback_footer,
+                                &identities_arc,
                             )
                         }
                     })
@@ -517,6 +616,7 @@ impl LocalParquetSource {
         let is_single_file = total_files == 1;
         let root_dir = self.root_dir.clone();
         let cached_footers = self.cached_footers.get().cloned();
+        let cached_identities = Arc::clone(&self.cached_file_identities);
         tokio::spawn(async move {
             let mut active: Vec<(u32, PathBuf)> = Vec::with_capacity(files.len());
             for (idx, path) in files.iter().enumerate() {
@@ -547,6 +647,7 @@ impl LocalParquetSource {
             let proj_cols = opts.projected_columns.clone();
             let inspect_root = root_dir.clone();
             let skip_indices = opts.skip_file_indices.clone();
+            let inspect_identities = Arc::clone(&cached_identities);
             type FileRgPlan = Vec<(u32, PathBuf, Vec<(usize, u32)>)>;
             let inspect_res =
                 tokio::task::spawn_blocking(move || -> Result<(u64, usize, FileRgPlan)> {
@@ -586,8 +687,11 @@ impl LocalParquetSource {
                     }
 
                     for (file_idx, path) in inspect_active {
-                        check_local_parquet_magic(&path)?;
-                        let file = File::open(&path)?;
+                        let file = open_verified_local_parquet_file(
+                            &inspect_identities,
+                            file_idx as usize,
+                            &path,
+                        )?;
                         let meta = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new())
                             .map_err(|e| {
                                 LakeDiffError::Parquet(format!("{}: {e}", path.display()))
@@ -692,6 +796,7 @@ impl LocalParquetSource {
                         let opts_clone = opts.clone();
                         let path_clone = path.clone();
                         let root_clone = root_dir.clone();
+                        let identities_clone = Arc::clone(&cached_identities);
                         let handle = tokio::task::spawn_blocking(move || {
                             let _permit = permit;
                             if let Err(err) = scan_single_local_file(
@@ -703,6 +808,7 @@ impl LocalParquetSource {
                                 &opts_clone,
                                 effective_readers,
                                 &sink_clone,
+                                &identities_clone,
                             ) {
                                 sink_clone.send_err_blocking(err);
                             }
@@ -721,6 +827,7 @@ impl LocalParquetSource {
                     let sink_clone = sink.clone();
                     let opts_clone = opts.clone();
                     let root_clone = root_dir.clone();
+                    let identities_clone = Arc::clone(&cached_identities);
                     let handle = tokio::task::spawn_blocking(move || {
                         let _permit = permit;
                         if let Err(err) = scan_single_local_file(
@@ -732,6 +839,7 @@ impl LocalParquetSource {
                             &opts_clone,
                             effective_readers,
                             &sink_clone,
+                            &identities_clone,
                         ) {
                             sink_clone.send_err_blocking(err);
                         }
@@ -763,6 +871,7 @@ impl LocalParquetSource {
         let is_single_file = total_files == 1;
         let root_dir = self.root_dir.clone();
         let cached_footers = self.cached_footers.get().cloned();
+        let cached_identities = Arc::clone(&self.cached_file_identities);
         tokio::spawn(async move {
             let active = match collect_active_files(&files, &opts.skip_file_indices) {
                 Ok(a) => a,
@@ -782,6 +891,7 @@ impl LocalParquetSource {
             let skip_row_groups = opts.skip_row_groups.clone();
             let inspect_footers = cached_footers.clone();
             let inspect_files = files.clone();
+            let inspect_identities = Arc::clone(&cached_identities);
 
             let inspect_res = tokio::task::spawn_blocking(move || {
                 inspect_hashed_scan_plan(
@@ -793,6 +903,7 @@ impl LocalParquetSource {
                     &skip_indices,
                     &skip_row_groups,
                     inspect_footers.as_deref(),
+                    &inspect_identities,
                 )
             })
             .await;
@@ -869,6 +980,7 @@ impl LocalParquetSource {
                         let hash_clone = Arc::clone(&hash_plan);
                         let path_clone = plan.path.clone();
                         let root_clone = root_dir.clone();
+                        let identities_clone = Arc::clone(&cached_identities);
                         let handle = tokio::task::spawn_blocking(move || {
                             let _permit = permit;
                             if let Err(err) = hash_local_file_path_a(
@@ -881,6 +993,7 @@ impl LocalParquetSource {
                                 &hash_clone,
                                 effective_readers,
                                 &tx_clone,
+                                &identities_clone,
                             ) {
                                 let _ = tx_clone.blocking_send(Err(err));
                             }
@@ -900,6 +1013,7 @@ impl LocalParquetSource {
                     let opts_clone = opts.clone();
                     let hash_clone = Arc::clone(&hash_plan);
                     let root_clone = root_dir.clone();
+                    let identities_clone = Arc::clone(&cached_identities);
                     let handle = tokio::task::spawn_blocking(move || {
                         let _permit = permit;
                         let res = if use_path_b {
@@ -912,6 +1026,7 @@ impl LocalParquetSource {
                                 &hash_clone,
                                 effective_readers,
                                 &tx_clone,
+                                &identities_clone,
                             )
                         } else {
                             hash_local_file_path_a(
@@ -924,6 +1039,7 @@ impl LocalParquetSource {
                                 &hash_clone,
                                 effective_readers,
                                 &tx_clone,
+                                &identities_clone,
                             )
                         };
                         if let Err(err) = res {
@@ -1045,14 +1161,15 @@ fn accumulate_meta_footprint(
 }
 
 fn load_or_cached_parquet_meta(
+    cached_identities: &[OnceLock<LocalFileIdentity>],
+    file_idx: usize,
     path: &Path,
     cached_meta: Option<&Arc<ParquetMetaData>>,
 ) -> Result<Arc<ParquetMetaData>> {
     if let Some(meta) = cached_meta {
         return Ok(Arc::clone(meta));
     }
-    check_local_parquet_magic(path)?;
-    let file = File::open(path)?;
+    let file = open_verified_local_parquet_file(cached_identities, file_idx, path)?;
     let arrow_meta = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new())
         .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", path.display())))?;
     Ok(Arc::clone(arrow_meta.metadata()))
@@ -1061,6 +1178,7 @@ fn load_or_cached_parquet_meta(
 fn compute_local_scan_footprint(
     files: &[PathBuf],
     cached_footers: Option<&[Arc<ParquetMetaData>]>,
+    cached_identities: &[OnceLock<LocalFileIdentity>],
     projected_columns: Option<&[String]>,
 ) -> Result<TableScanFootprint> {
     let mut max_rg_proj_data_bytes = 0_u64;
@@ -1069,7 +1187,7 @@ fn compute_local_scan_footprint(
 
     for (idx, path) in files.iter().enumerate() {
         let cached = cached_footers.and_then(|f| f.get(idx));
-        let meta = load_or_cached_parquet_meta(path, cached)?;
+        let meta = load_or_cached_parquet_meta(cached_identities, idx, path, cached)?;
         accumulate_meta_footprint(
             &meta,
             projected_columns,
@@ -1097,6 +1215,7 @@ fn inspect_hashed_scan_plan(
     skip_indices: &HashSet<u32>,
     skip_row_groups: &BTreeMap<u32, HashSet<usize>>,
     cached_footers: Option<&[Arc<ParquetMetaData>]>,
+    cached_identities: &[OnceLock<LocalFileIdentity>],
 ) -> Result<(TableScanFootprint, Vec<HashedFilePlan>)> {
     let mut seen_projected: HashSet<String> = HashSet::new();
 
@@ -1137,7 +1256,8 @@ fn inspect_hashed_scan_plan(
 
     for (file_idx, path) in active {
         let cached = cached_footers.and_then(|f| f.get(*file_idx as usize));
-        let meta = load_or_cached_parquet_meta(path, cached)?;
+        let meta =
+            load_or_cached_parquet_meta(cached_identities, *file_idx as usize, path, cached)?;
 
         if let Some(cols) = proj_cols {
             let root_fields = meta
@@ -1393,12 +1513,12 @@ fn hash_local_file_path_a(
     hash_plan: &CompiledHashPlan,
     effective_readers: usize,
     tx: &mpsc::Sender<Result<HashedBatchChunk>>,
+    cached_identities: &[OnceLock<LocalFileIdentity>],
 ) -> Result<()> {
     if tx.is_closed() {
         return Ok(());
     }
-    check_local_parquet_magic(path)?;
-    let file = File::open(path)?;
+    let file = open_verified_local_parquet_file(cached_identities, file_idx as usize, path)?;
 
     let hive_parts = root_dir
         .map(|root| extract_hive_partitions(root, path))
@@ -1785,12 +1905,12 @@ fn hash_local_file_path_b(
     hash_plan: &CompiledHashPlan,
     effective_readers: usize,
     tx: &mpsc::Sender<Result<HashedBatchChunk>>,
+    cached_identities: &[OnceLock<LocalFileIdentity>],
 ) -> Result<()> {
     if tx.is_closed() {
         return Ok(());
     }
-    check_local_parquet_magic(path)?;
-    let file = File::open(path)?;
+    let file = open_verified_local_parquet_file(cached_identities, file_idx as usize, path)?;
     let hive_parts = root_dir
         .map(|root| extract_hive_partitions(root, path))
         .unwrap_or_default();
@@ -1974,6 +2094,7 @@ fn hash_local_file_path_b(
 fn collect_local_file_identities(
     files: &[PathBuf],
     root_dir: Option<&Path>,
+    cached_identities: &[OnceLock<LocalFileIdentity>],
 ) -> Result<Vec<FileContentIdentity>> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
@@ -1983,7 +2104,8 @@ fn collect_local_file_identities(
         let file_idx = u32::try_from(idx).map_err(|_| {
             LakeDiffError::InvalidContract("file count exceeds u32::MAX".to_owned())
         })?;
-        let meta = std::fs::metadata(path)?;
+        let file = open_verified_local_file(cached_identities, idx, path)?;
+        let meta = file.metadata()?;
         let file_size_bytes = Some(meta.len());
         #[cfg(unix)]
         let (local_dev_ino, mtime_ns) = (
@@ -2021,6 +2143,7 @@ fn compute_local_exact_key_bounds(
     files: &[PathBuf],
     root_dir: Option<&Path>,
     cached_footers: Option<&[Arc<ParquetMetaData>]>,
+    cached_identities: &[OnceLock<LocalFileIdentity>],
     key_column: &str,
 ) -> Result<Vec<Vec<RowGroupKeyBounds>>> {
     let mut out = Vec::with_capacity(files.len());
@@ -2029,8 +2152,7 @@ fn compute_local_exact_key_bounds(
             ArrowReaderMetadata::try_new(Arc::clone(meta), ArrowReaderOptions::new())
                 .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", path.display())))?
         } else {
-            check_local_parquet_magic(path)?;
-            let file = File::open(path)?;
+            let file = open_verified_local_parquet_file(cached_identities, idx, path)?;
             ArrowReaderMetadata::load(&file, ArrowReaderOptions::new())
                 .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", path.display())))?
         };
@@ -2104,6 +2226,7 @@ fn compute_local_row_group_chunk_hashes(
     files: &[PathBuf],
     root_dir: Option<&Path>,
     cached_footers: Option<&[Arc<ParquetMetaData>]>,
+    cached_identities: &[OnceLock<LocalFileIdentity>],
     file_idx: u32,
     rg_indices: &[usize],
     aligned_root_cols: &[String],
@@ -2120,8 +2243,7 @@ fn compute_local_row_group_chunk_hashes(
         return Ok(Vec::new());
     }
 
-    check_local_parquet_magic(path)?;
-    let mut file = File::open(path)?;
+    let mut file = open_verified_local_parquet_file(cached_identities, idx, path)?;
     let file_size = file.metadata()?.len();
     let parquet_meta = if let Some(meta) = cached_footers.and_then(|f| f.get(idx)) {
         Arc::clone(meta)
@@ -2279,6 +2401,7 @@ fn read_local_snapshot_meta(
     root_dir: Option<&Path>,
     files: &[PathBuf],
     cached_footers: &OnceLock<Vec<Arc<ParquetMetaData>>>,
+    cached_identities: &[OnceLock<LocalFileIdentity>],
     include_col_stats: bool,
 ) -> Result<TableSnapshotMeta> {
     let mut file_metas = Vec::with_capacity(files.len());
@@ -2293,9 +2416,8 @@ fn read_local_snapshot_meta(
     let mut hive_col_names: Vec<String> = Vec::new();
     let mut hive_seen: HashSet<String> = HashSet::new();
 
-    for path in files {
-        check_local_parquet_magic(path)?;
-        let file = File::open(path)?;
+    for (idx, path) in files.iter().enumerate() {
+        let file = open_verified_local_parquet_file(cached_identities, idx, path)?;
         let file_size = file.metadata().ok().map(|m| m.len());
         let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
         let arrow_meta = ArrowReaderMetadata::load(&file, options)
@@ -2506,9 +2628,9 @@ fn scan_single_local_file(
     opts: &ScanOptions,
     max_readers: usize,
     sink: &LocalScanSink,
+    cached_identities: &[OnceLock<LocalFileIdentity>],
 ) -> Result<()> {
-    check_local_parquet_magic(path)?;
-    let file = File::open(path)?;
+    let file = open_verified_local_parquet_file(cached_identities, file_idx as usize, path)?;
 
     let hive_parts = root_dir
         .map(|root| extract_hive_partitions(root, path))
@@ -3346,9 +3468,9 @@ fn hydrate_single_local_file(
     budget: &MemoryBudget,
     max_concurrent: usize,
     cached_footer: Option<Arc<ParquetMetaData>>,
+    cached_identities: &[OnceLock<LocalFileIdentity>],
 ) -> Result<Vec<HydratedBatch>> {
-    check_local_parquet_magic(path)?;
-    let file = File::open(path)?;
+    let file = open_verified_local_parquet_file(cached_identities, file_idx as usize, path)?;
 
     let hive_parts = root_dir
         .map(|root| extract_hive_partitions(root, path))
@@ -3563,9 +3685,9 @@ fn hydrate_single_local_file_one_col_cached(
     max_concurrent: usize,
     cache_slot: Option<&OnceLock<ArrowReaderMetadata>>,
     cached_footer: Option<Arc<ParquetMetaData>>,
+    cached_identities: &[OnceLock<LocalFileIdentity>],
 ) -> Result<Vec<HydratedBatch>> {
-    check_local_parquet_magic(path)?;
-    let file = File::open(path)?;
+    let file = open_verified_local_parquet_file(cached_identities, file_idx as usize, path)?;
 
     let hive_parts = root_dir
         .map(|root| extract_hive_partitions(root, path))
@@ -5015,5 +5137,77 @@ mod tests {
         let chunk_l = rx_hl.recv().await.unwrap().unwrap();
         let chunk_r = rx_hr.recv().await.unwrap().unwrap();
         assert_eq!(chunk_l.records[0].val_hash, chunk_r.records[0].val_hash);
+    }
+
+    #[tokio::test]
+    async fn local_snapshot_mutated_between_meta_and_scan_or_hydrate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mutated.parquet");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("val", DataType::Utf8, false),
+        ]));
+        let batch_v1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["a", "b"])),
+            ],
+        )
+        .unwrap();
+        let batch_v2 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![10, 20, 30])),
+                Arc::new(StringArray::from(vec!["x", "y", "z"])),
+            ],
+        )
+        .unwrap();
+
+        let write_file = |p: &Path, batch: &RecordBatch| {
+            let f = File::create(p).unwrap();
+            let mut w = parquet::arrow::ArrowWriter::try_new(f, Arc::clone(&schema), None).unwrap();
+            w.write(batch).unwrap();
+            w.close().unwrap();
+        };
+        write_file(&path, &batch_v1);
+
+        let src = LocalParquetSource::new(path.display().to_string(), &path).unwrap();
+        let meta = src.snapshot_meta().await.unwrap();
+        assert_eq!(meta.total_rows, 2);
+
+        // Atomically replace the local file with a different payload (new inode + length).
+        let staging = dir.path().join("mutated.parquet.tmp");
+        write_file(&staging, &batch_v2);
+        std::fs::rename(&staging, &path).unwrap();
+
+        let mut rx = src
+            .open_scan(ScanOptions::with_budget(Arc::new(MemoryBudget::default())))
+            .unwrap();
+        let scan_err = rx
+            .recv()
+            .await
+            .expect("scan channel should yield an error")
+            .expect_err("scan must fail with SnapshotMutated");
+        assert!(
+            matches!(scan_err, LakeDiffError::SnapshotMutated(_)),
+            "expected SnapshotMutated from open_scan, got: {scan_err:?}"
+        );
+
+        let hydrate_err = src
+            .hydrate_rows(
+                &[HydrationRequest {
+                    file_idx: 0,
+                    row_offsets: vec![0],
+                }],
+                &["id".to_owned(), "val".to_owned()],
+            )
+            .await
+            .expect_err("hydrate_rows must fail with SnapshotMutated");
+        assert!(
+            matches!(hydrate_err, LakeDiffError::SnapshotMutated(_)),
+            "expected SnapshotMutated from hydrate_rows, got: {hydrate_err:?}"
+        );
     }
 }

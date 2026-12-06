@@ -235,6 +235,7 @@ struct ColumnRuleState {
     name: String,
     contract: ColumnContract,
     allowed_set: Option<HashSet<String>>,
+    forbid_set: Option<HashSet<String>>,
     regex: Option<Regex>,
     total_rows: u64,
     null_count: u64,
@@ -244,6 +245,8 @@ struct ColumnRuleState {
     exclusive_min_failures: u64,
     exclusive_max_failures: u64,
     allowed_failures: u64,
+    blank_failures: u64,
+    forbid_failures: u64,
     regex_failures: u64,
     non_numeric_error: bool,
     seen_in_scan: bool,
@@ -256,10 +259,15 @@ impl ColumnRuleState {
             .allowed_values
             .as_ref()
             .map(|vals| vals.iter().cloned().collect());
+        let forbid_set = contract
+            .forbid_values
+            .as_ref()
+            .map(|vals| vals.iter().cloned().collect());
         Ok(Self {
             name,
             contract,
             allowed_set,
+            forbid_set,
             regex,
             total_rows: 0,
             null_count: 0,
@@ -269,6 +277,8 @@ impl ColumnRuleState {
             exclusive_min_failures: 0,
             exclusive_max_failures: 0,
             allowed_failures: 0,
+            blank_failures: 0,
+            forbid_failures: 0,
             regex_failures: 0,
             non_numeric_error: false,
             seen_in_scan: false,
@@ -330,10 +340,18 @@ impl ColumnRuleState {
             }
         }
 
-        if self.allowed_set.is_some() || self.regex.is_some() {
+        if self.allowed_set.is_some()
+            || self.regex.is_some()
+            || self.forbid_set.is_some()
+            || self.contract.forbid_blank
+        {
             let allowed = self.allowed_set.as_ref();
+            let forbid = self.forbid_set.as_ref();
             let regex = self.regex.as_ref();
+            let check_blank = self.contract.forbid_blank;
             let mut allowed_fail = 0u64;
+            let mut blank_fail = 0u64;
+            let mut forbid_fail = 0u64;
             let mut regex_fail = 0u64;
             visit_str_values(array, |opt_s| {
                 if let Some(s) = opt_s {
@@ -341,6 +359,14 @@ impl ColumnRuleState {
                         && !set.contains(s.as_ref())
                     {
                         allowed_fail += 1;
+                    }
+                    if check_blank && s.trim().is_empty() {
+                        blank_fail += 1;
+                    }
+                    if let Some(set) = forbid
+                        && set.contains(s.as_ref())
+                    {
+                        forbid_fail += 1;
                     }
                     if let Some(re) = regex
                         && !re.is_match(s.as_ref())
@@ -350,6 +376,8 @@ impl ColumnRuleState {
                 }
             });
             self.allowed_failures += allowed_fail;
+            self.blank_failures += blank_fail;
+            self.forbid_failures += forbid_fail;
             self.regex_failures += regex_fail;
         }
     }
@@ -1381,6 +1409,33 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
                 format!(
                     "{} values outside allowed_values on `{}`",
                     state.allowed_failures, state.name
+                ),
+            );
+        }
+        if state.contract.forbid_blank {
+            let passed = state.blank_failures == 0;
+            push_rule_and_finding(
+                &mut rules,
+                &mut findings,
+                "contract.forbid_blank",
+                Some(state.name.clone()),
+                passed,
+                state.blank_failures,
+                format!("{} blank values on `{}`", state.blank_failures, state.name),
+            );
+        }
+        if state.contract.forbid_values.is_some() {
+            let passed = state.forbid_failures == 0;
+            push_rule_and_finding(
+                &mut rules,
+                &mut findings,
+                "contract.forbid_values",
+                Some(state.name.clone()),
+                passed,
+                state.forbid_failures,
+                format!(
+                    "{} forbidden values on `{}`",
+                    state.forbid_failures, state.name
                 ),
             );
         }
@@ -3869,5 +3924,78 @@ schema:
                 .iter()
                 .any(|f| f.rule_id == "stitching_drift.unknown" && f.severity == Severity::Warning)
         );
+    }
+
+    #[tokio::test]
+    async fn forbid_blank_and_forbid_values_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("strings.parquet");
+        let contract_path = dir.path().join("contract.toml");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8, true),
+            Field::new("code", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec![
+                    Some("ok"),
+                    Some(""),
+                    Some("   "),
+                    None,
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("100"),
+                    Some("-999"),
+                    Some("UNKNOWN"),
+                    None,
+                ])),
+            ],
+        )
+        .unwrap();
+        write_parquet(&data_path, &batch);
+
+        std::fs::write(
+            &contract_path,
+            r#"
+[columns.name]
+forbid_blank = true
+
+[columns.code]
+forbid_values = ["-999", "UNKNOWN"]
+"#,
+        )
+        .unwrap();
+
+        let src = open_source(data_path.to_str().unwrap()).await.unwrap();
+        let report = check(
+            src.as_ref(),
+            &CheckOptions {
+                contract_path: Some(contract_path),
+                contract_object: None,
+                baseline: None,
+                save_profile: None,
+                budget: Arc::new(MemoryBudget::default()),
+                vector_columns: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.outcome, ExitOutcome::Finding);
+        let by_id: HashMap<(&str, Option<&str>), &RuleResult> = report
+            .rules
+            .iter()
+            .map(|r| ((r.rule_id.as_str(), r.column.as_deref()), r))
+            .collect();
+
+        let blank_rule = by_id[&("contract.forbid_blank", Some("name"))];
+        assert!(!blank_rule.passed);
+        assert_eq!(blank_rule.failed_count, 2);
+
+        let forbid_rule = by_id[&("contract.forbid_values", Some("code"))];
+        assert!(!forbid_rule.passed);
+        assert_eq!(forbid_rule.failed_count, 2);
     }
 }

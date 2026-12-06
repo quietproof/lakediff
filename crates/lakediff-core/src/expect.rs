@@ -9,6 +9,8 @@ use crate::error::{LakeDiffError, Result};
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct DiffExpectation {
+    #[serde(default)]
+    pub append_only: bool,
     pub min_row_count_ratio: Option<f64>,
     pub max_row_count_ratio: Option<f64>,
     pub max_removed_pct: Option<f64>,
@@ -22,6 +24,8 @@ pub struct DiffExpectation {
     pub max_null_to_val_pct: BTreeMap<String, f64>,
     #[serde(default)]
     pub max_sum_delta_pct: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub max_abs_sum_delta: BTreeMap<String, f64>,
     pub key_multiplicity_max: Option<u64>,
 }
 
@@ -78,6 +82,7 @@ impl DiffExpectation {
         validate_col_pct_map("max_val_to_null_pct", &self.max_val_to_null_pct)?;
         validate_col_pct_map("max_null_to_val_pct", &self.max_null_to_val_pct)?;
         validate_col_pct_map("max_sum_delta_pct", &self.max_sum_delta_pct)?;
+        validate_col_pct_map("max_abs_sum_delta", &self.max_abs_sum_delta)?;
 
         Ok(())
     }
@@ -193,5 +198,45 @@ max_added_pct = inf
         let exp = DiffExpectation::from_file(&path).unwrap();
         assert_eq!(exp.max_removed_pct, Some(1.0));
         assert_eq!(exp.key_multiplicity_max, Some(2));
+    }
+
+    #[test]
+    fn validates_append_only_and_max_abs_sum_delta() {
+        let toml_str = r#"
+append_only = true
+
+[max_abs_sum_delta]
+net_balance = 0.01
+"#;
+        let exp = DiffExpectation::from_toml_str(toml_str).unwrap();
+        assert!(exp.append_only);
+        assert_eq!(exp.max_abs_sum_delta.get("net_balance"), Some(&0.01));
+
+        let neg = r#"
+[max_abs_sum_delta]
+net_balance = -1.0
+"#;
+        assert!(matches!(
+            DiffExpectation::from_toml_str(neg),
+            Err(LakeDiffError::InvalidContract(_))
+        ));
+
+        let nan_val = r#"
+[max_abs_sum_delta]
+net_balance = nan
+"#;
+        assert!(matches!(
+            DiffExpectation::from_toml_str(nan_val),
+            Err(LakeDiffError::InvalidContract(_))
+        ));
+
+        let empty_col = r#"
+[max_abs_sum_delta]
+"   " = 1.0
+"#;
+        assert!(matches!(
+            DiffExpectation::from_toml_str(empty_col),
+            Err(LakeDiffError::InvalidContract(_))
+        ));
     }
 }
