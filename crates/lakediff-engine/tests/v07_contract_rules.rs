@@ -54,9 +54,10 @@ fn i64s(vals: Vec<Option<i64>>) -> ArrayRef {
 }
 
 fn micros(rfc3339: &str) -> i64 {
-    chrono::DateTime::parse_from_rfc3339(rfc3339)
+    let ns = lakediff_core::temporal::AsOf::parse(rfc3339)
         .expect("rfc3339")
-        .timestamp_micros()
+        .epoch_ns;
+    i64::try_from(ns / 1_000).expect("micros fit i64")
 }
 
 fn ts_utc(vals: Vec<Option<i64>>) -> ArrayRef {

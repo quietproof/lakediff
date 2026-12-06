@@ -2,7 +2,12 @@
 all-features = true
 
 [advisories]
-ignore = []
+ignore = [
+  # chrono is flagged *unmaintained* (informational, no vulnerability). lakediff has no direct
+  # dependency on it; it is pulled transitively by arrow/parquet 60.x, object_store, and
+  # delta_kernel. Revisit when those crates migrate to jiff/time.
+  { id = "RUSTSEC-2026-0543", reason = "transitive via arrow/parquet/object_store/delta_kernel; informational unmaintained notice" },
+]
 
 [licenses]
 confidence-threshold = 0.8

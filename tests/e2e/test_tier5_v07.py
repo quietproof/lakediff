@@ -56,7 +56,9 @@ def _keyed_pair(tmp: Path) -> tuple[Path, Path, dict[str, set[tuple[Any, ...]]]]
     right_vals += ["new1", "new2"]
     right_amt += [1.0, 2.0]
 
-    def tbl(ids: list[int], decs: list[decimal.Decimal], vals: list[str], amt: list[float]) -> pa.Table:
+    def tbl(
+        ids: list[int], decs: list[decimal.Decimal], vals: list[str], amt: list[float]
+    ) -> pa.Table:
         return pa.table(
             {
                 "id": pa.array(ids, pa.int64()),
@@ -66,19 +68,26 @@ def _keyed_pair(tmp: Path) -> tuple[Path, Path, dict[str, set[tuple[Any, ...]]]]
             }
         )
 
-    left = write_parquet(tmp / "left.parquet", tbl(left_ids, left_decs, left_vals, left_amt))
+    left = write_parquet(
+        tmp / "left.parquet", tbl(left_ids, left_decs, left_vals, left_amt)
+    )
     right = write_parquet(
         tmp / "right.parquet", tbl(right_ids, right_decs, right_vals, right_amt)
     )
     expected = {
         "removed": {(left_ids[0], left_decs[0])},
-        "added": {(BIG + 100, _dec("2.000000000000000001")), (BIG + 101, _dec("2.000000000000000002"))},
+        "added": {
+            (BIG + 100, _dec("2.000000000000000001")),
+            (BIG + 101, _dec("2.000000000000000002")),
+        },
         "modified": {(left_ids[i], left_decs[i]) for i in (1, 2, 3)},
     }
     return left, right, expected
 
 
-def _duckdb_dirty_keys(left: Path, right: Path, keys: list[str], values: list[str]) -> dict[str, set[tuple[Any, ...]]]:
+def _duckdb_dirty_keys(
+    left: Path, right: Path, keys: list[str], values: list[str]
+) -> dict[str, set[tuple[Any, ...]]]:
     """Independent DuckDB oracle of added/removed/modified key tuples."""
     con = duckdb.connect(":memory:")
     try:
@@ -141,7 +150,11 @@ def test_t5_01_dirty_keys_parquet(ctx: RunContext) -> None:
     assert tbl.schema.field("d").type == DEC_TYPE
     assert tbl.schema.field("change_kind").type == pa.string()
     assert tbl.schema.field("changed_columns").type == pa.list_(pa.string())
-    got: dict[str, set[tuple[Any, ...]]] = {"added": set(), "removed": set(), "modified": set()}
+    got: dict[str, set[tuple[Any, ...]]] = {
+        "added": set(),
+        "removed": set(),
+        "modified": set(),
+    }
     changed: dict[tuple[Any, ...], list[str] | None] = {}
     for row in tbl.to_pylist():
         key = (row["id"], row["d"])
@@ -166,7 +179,15 @@ def test_t5_02_dirty_keys_ndjson(ctx: RunContext) -> None:
     left, right, expected = _keyed_pair(ctx.tmp_dir)
     out = ctx.tmp_dir / "dirty.ndjson"
     res = ctx.run_lakediff(
-        ["diff", str(left), str(right), "--key", "id,d", "--write-dirty-keys", str(out)],
+        [
+            "diff",
+            str(left),
+            str(right),
+            "--key",
+            "id,d",
+            "--write-dirty-keys",
+            str(out),
+        ],
         expected_exit=1,
     )
     if res.skipped:
@@ -175,7 +196,11 @@ def test_t5_02_dirty_keys_ndjson(ctx: RunContext) -> None:
     assert '"id":9007199254740993' in raw, raw[:300]
     lines = [json.loads(line) for line in raw.splitlines() if line.strip()]
     assert len(lines) == 6
-    got: dict[str, set[tuple[Any, ...]]] = {"added": set(), "removed": set(), "modified": set()}
+    got: dict[str, set[tuple[Any, ...]]] = {
+        "added": set(),
+        "removed": set(),
+        "modified": set(),
+    }
     for obj in lines:
         assert list(obj)[:3] == ["id", "d", "change_kind"], list(obj)
         assert isinstance(obj["id"], int)
@@ -220,7 +245,9 @@ def _wide_pair(tmp: Path, n: int, seed: int = 7) -> tuple[Path, Path]:
         r_vals.append(v + 1 if i % 10 == 1 else v)  # modified
     r_ids += list(range(n, n + n // 20))  # added
     r_vals += [0] * (n // 20)
-    right = pa.table({"id": pa.array(r_ids, pa.int64()), "v": pa.array(r_vals, pa.int64())})
+    right = pa.table(
+        {"id": pa.array(r_ids, pa.int64()), "v": pa.array(r_vals, pa.int64())}
+    )
     return (
         write_parquet(tmp / "wl.parquet", left, row_group_size=50_000),
         write_parquet(tmp / "wr.parquet", right, row_group_size=50_000),
@@ -300,7 +327,9 @@ def test_t5_04_dirty_keys_bounded_spill(ctx: RunContext) -> None:
 )
 def test_t5_05_diff_duplicate_samples(ctx: RunContext) -> None:
     ids = [BIG, BIG, BIG, BIG + 1, BIG + 1, BIG + 2, BIG + 3]
-    tbl = pa.table({"id": pa.array(ids, pa.int64()), "v": pa.array(range(len(ids)), pa.int64())})
+    tbl = pa.table(
+        {"id": pa.array(ids, pa.int64()), "v": pa.array(range(len(ids)), pa.int64())}
+    )
     left = write_parquet(ctx.tmp_dir / "l.parquet", tbl.slice(5))
     right = write_parquet(ctx.tmp_dir / "r.parquet", tbl)
     res = ctx.run_lakediff(
@@ -375,7 +404,9 @@ def _suite_tree(root: Path) -> tuple[Path, Path]:
             v = [i + (delta if (name in "ace" and i % 7 == 0) else 0) for i in ids]
             write_parquet(
                 side / name / "part-0.parquet",
-                pa.table({"id": pa.array(ids, pa.int64()), "v": pa.array(v, pa.int64())}),
+                pa.table(
+                    {"id": pa.array(ids, pa.int64()), "v": pa.array(v, pa.int64())}
+                ),
             )
     return left_dir, right_dir
 
@@ -389,7 +420,9 @@ def _suite_tree(root: Path) -> tuple[Path, Path]:
 def test_t5_07_suite_explicit_files(ctx: RunContext) -> None:
     left_dir, right_dir = _suite_tree(ctx.tmp_dir)
     # orphan with a different schema in the same folder: globbing it would break the diff
-    write_parquet(right_dir / "a" / "orphan.parquet", pa.table({"zzz": pa.array(["x"])}))
+    write_parquet(
+        right_dir / "a" / "orphan.parquet", pa.table({"zzz": pa.array(["x"])})
+    )
     cfg = ctx.tmp_dir / "suite.toml"
     cfg.write_text(
         '[[tables]]\nname = "a"\nkey = ["id"]\nleft_files = ["a/part-0.parquet"]\n'
@@ -397,7 +430,15 @@ def test_t5_07_suite_explicit_files(ctx: RunContext) -> None:
         encoding="utf-8",
     )
     res = ctx.run_lakediff(
-        ["suite", str(left_dir), str(right_dir), "--config", str(cfg), "--format", "json"],
+        [
+            "suite",
+            str(left_dir),
+            str(right_dir),
+            "--config",
+            str(cfg),
+            "--format",
+            "json",
+        ],
         expected_exit=0,
     )
     if not res.skipped:
@@ -427,14 +468,26 @@ def test_t5_07_suite_explicit_files(ctx: RunContext) -> None:
 )
 def test_t5_08_cli_explicit_files(ctx: RunContext) -> None:
     left_dir, right_dir = _suite_tree(ctx.tmp_dir)
-    write_parquet(right_dir / "a" / "orphan.parquet", pa.table({"zzz": pa.array(["x"])}))
+    write_parquet(
+        right_dir / "a" / "orphan.parquet", pa.table({"zzz": pa.array(["x"])})
+    )
     lf = str(left_dir / "a" / "part-0.parquet")
     rf = str(right_dir / "a" / "part-0.parquet")
     lst = ctx.tmp_dir / "lists" / "right_files.txt"
     lst.parent.mkdir()
     lst.write_text(f"# pinned manifest\n\n{rf}\n", encoding="utf-8")
     for args in (
-        ["diff", "--left-file", lf, "--right-file", rf, "--key", "id", "--format", "json"],
+        [
+            "diff",
+            "--left-file",
+            lf,
+            "--right-file",
+            rf,
+            "--key",
+            "id",
+            "--format",
+            "json",
+        ],
         ["diff", lf, f"@{lst}", "--key", "id", "--format", "json"],
     ):
         res = ctx.run_lakediff(args, expected_exit=1)
@@ -479,7 +532,15 @@ def test_t5_09_skip_identical(ctx: RunContext) -> None:
         encoding="utf-8",
     )
     res = ctx.run_lakediff(
-        ["suite", str(left_dir), str(right_dir), "--config", str(cfg), "--format", "json"],
+        [
+            "suite",
+            str(left_dir),
+            str(right_dir),
+            "--config",
+            str(cfg),
+            "--format",
+            "json",
+        ],
         expected_exit=1,
     )
     if res.skipped:
@@ -547,11 +608,21 @@ def test_t5_10_jobs_byte_identical(ctx: RunContext) -> None:
         outputs.append(report.read_bytes())
     assert outputs[0] == outputs[1] == outputs[2], "suite JSON differs across --jobs"
     rep = json.loads(outputs[1])
-    assert [t["name"] for t in rep["tables"]] == ["a", "b", "c", "d", "e", "f", "missing"]
+    assert [t["name"] for t in rep["tables"]] == [
+        "a",
+        "b",
+        "c",
+        "d",
+        "e",
+        "f",
+        "missing",
+    ]
     kinds = [(f["table"], f["kind"]) for f in rep["failures"]]
     assert kinds[-1] == ("missing", "missing"), kinds
     assert ("b", "contract") in kinds and ("a", "diff") in kinds
-    assert [k for k, _ in kinds] == sorted([k for k, _ in kinds], key="abcdefmissing".index)
+    assert [k for k, _ in kinds] == sorted(
+        [k for k, _ in kinds], key="abcdefmissing".index
+    )
     ctx.run_lakediff(
         [
             "suite",
@@ -587,12 +658,21 @@ def test_t5_11_left_snapshot(ctx: RunContext) -> None:
     snap = ctx.tmp_dir / "snaps" / "a.lkdfsnap"
     snap.parent.mkdir()
     res = ctx.run_lakediff(
-        ["snapshot", str(left_dir / "a"), "--key", "id", "-o", str(snap)], expected_exit=0
+        ["snapshot", str(left_dir / "a"), "--key", "id", "-o", str(snap)],
+        expected_exit=0,
     )
     if res.skipped:
         return
     live = ctx.run_lakediff(
-        ["diff", str(left_dir / "a"), str(right_dir / "a"), "--key", "id", "--format", "json"],
+        [
+            "diff",
+            str(left_dir / "a"),
+            str(right_dir / "a"),
+            "--key",
+            "id",
+            "--format",
+            "json",
+        ],
         expected_exit=1,
     )
     live_rep = parse_json_report(live.stdout)
@@ -626,7 +706,9 @@ def test_t5_11_left_snapshot(ctx: RunContext) -> None:
     assert t["diff_report"]["against_snap"] == str(snap)
     assert t["dirty_key_count"] == t["modified"]
     rows = pq.read_table(t["dirty_keys_path"]).to_pylist()
-    assert all(r["change_kind"] == "modified" and r["changed_columns"] is None for r in rows)
+    assert all(
+        r["change_kind"] == "modified" and r["changed_columns"] is None for r in rows
+    )
 
 
 @REGISTRY.register(
@@ -676,8 +758,13 @@ def test_t5_12_suite_dirty_keys_dir(ctx: RunContext) -> None:
         n_lines = len(Path(st[name]["dirty_keys_path"]).read_text().splitlines())
         assert n_lines == st[name]["dirty_key_count"] == st[name]["modified"] > 0
     for name in ("kl", "meta", "genesis", "off"):
-        assert st[name]["dirty_keys_path"] is None and st[name]["dirty_key_count"] is None
-    assert sorted(p.name for p in dk_dir.iterdir()) == ["units_a-2.ndjson", "units_a.ndjson"]
+        assert (
+            st[name]["dirty_keys_path"] is None and st[name]["dirty_key_count"] is None
+        )
+    assert sorted(p.name for p in dk_dir.iterdir()) == [
+        "units_a-2.ndjson",
+        "units_a.ndjson",
+    ]
 
 
 @REGISTRY.register(
@@ -766,14 +853,16 @@ def test_t5_14_forbid_regex_redaction(ctx: RunContext) -> None:
     )
     for fmt in ("json", "term", "sarif", "markdown", "agent-brief"):
         res = ctx.run_lakediff(
-            ["check", str(data), "--contract", str(contract), "--format", fmt], expected_exit=1
+            ["check", str(data), "--contract", str(contract), "--format", fmt],
+            expected_exit=1,
         )
         if res.skipped:
             return
         assert "alice" not in res.stdout and "example" not in res.stdout, fmt
         assert "alice" not in res.stderr
     res = ctx.run_lakediff(
-        ["check", str(data), "--contract", str(contract), "--format", "json"], expected_exit=1
+        ["check", str(data), "--contract", str(contract), "--format", "json"],
+        expected_exit=1,
     )
     rep = parse_json_report(res.stdout)
     rule = _rule(rep["rules"], "contract.forbid_regex")
@@ -801,21 +890,46 @@ def test_t5_14_forbid_regex_redaction(ctx: RunContext) -> None:
 def test_t5_15_freshness(ctx: RunContext) -> None:
     data = _write_rules_fixture(ctx.tmp_dir)  # ts = 2023-11-14T22:13:20Z
     contract = ctx.tmp_dir / "c.toml"
-    contract.write_text("[columns.ts]\nmax_age_days = 30\nforbid_future = true\n", encoding="utf-8")
-    res = ctx.run_lakediff(["check", str(data), "--contract", str(contract)], expected_exit=2)
+    contract.write_text(
+        "[columns.ts]\nmax_age_days = 30\nforbid_future = true\n", encoding="utf-8"
+    )
+    res = ctx.run_lakediff(
+        ["check", str(data), "--contract", str(contract)], expected_exit=2
+    )
     if res.skipped:
         return
     assert "--as-of" in res.stderr
     ctx.run_lakediff(
-        ["check", str(data), "--contract", str(contract), "--as-of", "2023-12-01T00:00:00Z"],
+        [
+            "check",
+            str(data),
+            "--contract",
+            str(contract),
+            "--as-of",
+            "2023-12-01T00:00:00Z",
+        ],
         expected_exit=0,
     )
     ctx.run_lakediff(
-        ["check", str(data), "--contract", str(contract), "--as-of", "2024-06-01T00:00:00Z"],
+        [
+            "check",
+            str(data),
+            "--contract",
+            str(contract),
+            "--as-of",
+            "2024-06-01T00:00:00Z",
+        ],
         expected_exit=1,
     )
     ctx.run_lakediff(
-        ["check", str(data), "--contract", str(contract), "--as-of", "2023-11-01T00:00:00Z"],
+        [
+            "check",
+            str(data),
+            "--contract",
+            str(contract),
+            "--as-of",
+            "2023-11-01T00:00:00Z",
+        ],
         expected_exit=1,
     )
     ctx.run_lakediff(
@@ -825,8 +939,13 @@ def test_t5_15_freshness(ctx: RunContext) -> None:
     root = ctx.tmp_dir / "r"
     write_parquet(root / "t" / "x.parquet", pq.read_table(data))
     cfg = ctx.tmp_dir / "suite.toml"
-    cfg.write_text(f'[[tables]]\nname = "t"\nright_path = "t"\ncontract = "{contract}"\n', encoding="utf-8")
-    res = ctx.run_lakediff(["suite", str(root), str(root), "--config", str(cfg)], expected_exit=2)
+    cfg.write_text(
+        f'[[tables]]\nname = "t"\nright_path = "t"\ncontract = "{contract}"\n',
+        encoding="utf-8",
+    )
+    res = ctx.run_lakediff(
+        ["suite", str(root), str(root), "--config", str(cfg)], expected_exit=2
+    )
     assert "--as-of" in res.stderr
     res = ctx.run_lakediff(
         [
@@ -855,7 +974,7 @@ def test_t5_16_comparisons_conditional_sorted(ctx: RunContext) -> None:
     data = _write_rules_fixture(ctx.tmp_dir)
     contract = ctx.tmp_dir / "c.toml"
     contract.write_text(
-        "[table]\nsorted_by = [\"seq\"]\n\n"
+        '[table]\nsorted_by = ["seq"]\n\n'
         '[[column_comparisons]]\nleft = "q_lo"\nop = "lte"\nright = "q_hi"\n\n'
         "[[conditional_rules]]\n"
         'name = "public_rows_no_dob"\nwhen_column = "label"\nwhen_eq = "PUBLIC"\n'
@@ -863,7 +982,8 @@ def test_t5_16_comparisons_conditional_sorted(ctx: RunContext) -> None:
         encoding="utf-8",
     )
     res = ctx.run_lakediff(
-        ["check", str(data), "--contract", str(contract), "--format", "json"], expected_exit=1
+        ["check", str(data), "--contract", str(contract), "--format", "json"],
+        expected_exit=1,
     )
     if res.skipped:
         return
@@ -898,17 +1018,32 @@ def test_t5_17_suite_duplicate_reuse(ctx: RunContext) -> None:
     left_dir = ctx.tmp_dir / "l"
     right_dir = ctx.tmp_dir / "r"
     ids = list(range(50)) + [BIG, BIG, BIG]
-    write_parquet(left_dir / "t" / "x.parquet", pa.table({"id": pa.array(list(range(50)), pa.int64())}))
-    write_parquet(right_dir / "t" / "x.parquet", pa.table({"id": pa.array(ids, pa.int64())}))
+    write_parquet(
+        left_dir / "t" / "x.parquet",
+        pa.table({"id": pa.array(list(range(50)), pa.int64())}),
+    )
+    write_parquet(
+        right_dir / "t" / "x.parquet", pa.table({"id": pa.array(ids, pa.int64())})
+    )
     contract = ctx.tmp_dir / "c.toml"
-    contract.write_text('[table]\nprimary_key = ["id"]\nmax_duplicate_key_pct = 5.0\n', encoding="utf-8")
+    contract.write_text(
+        '[table]\nprimary_key = ["id"]\nmax_duplicate_key_pct = 5.0\n', encoding="utf-8"
+    )
     cfg = ctx.tmp_dir / "suite.toml"
     cfg.write_text(
         f'[[tables]]\nname = "t"\npath = "t"\nkey = ["id"]\non_dup = "warn"\nmax_diff = "100%"\ncontract = "{contract}"\n',
         encoding="utf-8",
     )
     res = ctx.run_lakediff(
-        ["suite", str(left_dir), str(right_dir), "--config", str(cfg), "--format", "json"],
+        [
+            "suite",
+            str(left_dir),
+            str(right_dir),
+            "--config",
+            str(cfg),
+            "--format",
+            "json",
+        ],
         expected_exit=0,
     )
     if res.skipped:
