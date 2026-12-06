@@ -61,15 +61,32 @@ impl Drop for StagedFile {
     }
 }
 
-/// Refuse an output path that is one of `inputs` or lies inside an input directory, before
-/// anything is created, truncated, or deleted.
+/// Refuse a dataset output (Parquet / NDJSON export, snapshot, profile) that is one of `inputs`
+/// or lies inside an input directory, before anything is created, truncated, or deleted.
 pub fn ensure_output_outside_inputs(output: &Path, inputs: &[PathBuf]) -> Result<()> {
+    check_output(output, inputs, |_| true)
+}
+
+/// Refuse a report-style output that is one of `inputs` or a Parquet file inside an input
+/// directory (the files a directory source reads); other files beside the data stay allowed.
+pub fn ensure_not_an_input_file(output: &Path, inputs: &[PathBuf]) -> Result<()> {
+    check_output(output, inputs, |out| {
+        out.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("parquet"))
+    })
+}
+
+fn check_output(
+    output: &Path,
+    inputs: &[PathBuf],
+    refuse_inside_dir: impl Fn(&Path) -> bool,
+) -> Result<()> {
     let out = resolve_path(output)?;
     for input in inputs {
         let Ok(input) = std::fs::canonicalize(input) else {
             continue;
         };
-        if out == input || (input.is_dir() && out.starts_with(&input)) {
+        if out == input || (input.is_dir() && out.starts_with(&input) && refuse_inside_dir(&out)) {
             return Err(LakeDiffError::InvalidContract(format!(
                 "output `{}` would overwrite or land inside input `{}`; write it elsewhere",
                 output.display(),
@@ -81,7 +98,8 @@ pub fn ensure_output_outside_inputs(output: &Path, inputs: &[PathBuf]) -> Result
 }
 
 /// Absolute, symlink-resolved form of a path that may not exist yet: canonicalize the deepest
-/// existing ancestor and append the rest.
+/// existing ancestor, then apply the remaining components lexically. They do not exist, so they
+/// cannot be symlinks, and `missing/..` resolves exactly as `create_dir_all` + open would.
 fn resolve_path(path: &Path) -> Result<PathBuf> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -89,23 +107,32 @@ fn resolve_path(path: &Path) -> Result<PathBuf> {
         std::env::current_dir()?.join(path)
     };
     let mut existing = abs.as_path();
-    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
-    loop {
+    let mut rest: Vec<Component<'_>> = Vec::new();
+    let mut out = loop {
         if let Ok(canon) = std::fs::canonicalize(existing) {
-            let mut out = canon;
-            for part in rest.iter().rev() {
-                out.push(part);
-            }
-            return Ok(out);
+            break canon;
         }
         match (existing.parent(), existing.components().next_back()) {
-            (Some(parent), Some(Component::Normal(name))) => {
-                rest.push(name);
+            (
+                Some(parent),
+                Some(c @ (Component::Normal(_) | Component::CurDir | Component::ParentDir)),
+            ) => {
+                rest.push(c);
                 existing = parent;
             }
             _ => return Ok(abs),
         }
+    };
+    for c in rest.iter().rev() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(name) => out.push(name),
+            _ => {}
+        }
     }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -150,6 +177,13 @@ mod tests {
             data.join("missing").join("x.parquet"),
             single.clone(),
             dir.path().join(".").join("left.parquet"),
+            dir.path().join("nosuch").join("..").join("left.parquet"),
+            data.join("x").join("..").join("p=1").join("a.parquet"),
+            dir.path()
+                .join("nosuch")
+                .join("..")
+                .join("right")
+                .join("new.parquet"),
         ] {
             assert!(
                 ensure_output_outside_inputs(&bad, &inputs).is_err(),
@@ -162,6 +196,15 @@ mod tests {
             dir.path().join("out").join("dk.parquet"),
         ] {
             ensure_output_outside_inputs(&ok, &inputs).unwrap();
+        }
+        // Reports: only input files (and Parquet files a directory source would read) are refused.
+        ensure_not_an_input_file(&data.join("report.json"), &inputs).unwrap();
+        for bad in [single.clone(), file.clone(), data.join("new.parquet")] {
+            assert!(
+                ensure_not_an_input_file(&bad, &inputs).is_err(),
+                "{}",
+                bad.display()
+            );
         }
     }
 }

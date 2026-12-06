@@ -55,7 +55,79 @@ fn main() -> ExitCode {
     }
 }
 
+/// Local files and directories a command reads (`@list` files and their entries included).
+fn command_inputs(cmd: &Command) -> Vec<PathBuf> {
+    let (uris, mut paths): (Vec<&String>, Vec<PathBuf>) = match cmd {
+        Command::Inspect { uri, .. }
+        | Command::Snapshot { uri, .. }
+        | Command::Init {
+            target_uri: uri, ..
+        } => (vec![uri], Vec::new()),
+        Command::Diff(a) => (
+            a.left_uri
+                .iter()
+                .chain(&a.right_uri)
+                .chain(&a.left_files)
+                .chain(&a.right_files)
+                .collect(),
+            a.against.iter().cloned().collect(),
+        ),
+        Command::Check {
+            uri,
+            files,
+            baseline,
+            contract,
+            ..
+        } => (
+            uri.iter().chain(files).chain(baseline).collect(),
+            contract.iter().cloned().collect(),
+        ),
+        Command::Hash { uri, files, .. } => (uri.iter().chain(files).collect(), Vec::new()),
+        Command::Suite {
+            left_dir,
+            right_dir,
+            config,
+            ..
+        } => (vec![left_dir, right_dir], vec![config.clone()]),
+        Command::ImportOdcs { input, .. } => (Vec::new(), vec![input.clone()]),
+        Command::Mcp { .. } => (Vec::new(), Vec::new()),
+    };
+    for uri in uris {
+        let uri = uri.trim();
+        if let Some(list) = uri.strip_prefix('@') {
+            let list = PathBuf::from(list);
+            if let Ok(entries) = lakediff_source::read_file_list(&list) {
+                paths.extend(entries.iter().map(PathBuf::from));
+            }
+            paths.push(list);
+        } else if let Ok(SourceUri::LocalPath(p)) = SourceUri::parse(uri) {
+            paths.push(p);
+        }
+    }
+    paths
+}
+
+/// Report-style files a command writes itself (dataset exports are checked by the engine).
+fn command_text_outputs(cmd: &Command) -> Vec<&std::path::Path> {
+    let (report, extra) = match cmd {
+        Command::Inspect { report, .. }
+        | Command::Snapshot { report, .. }
+        | Command::Check { report, .. }
+        | Command::Suite { report, .. }
+        | Command::Hash { report, .. } => (report.as_deref(), None),
+        Command::Diff(a) => (a.report.as_deref(), None),
+        Command::Init { report, output, .. } => (report.as_deref(), output.as_deref()),
+        Command::ImportOdcs { output, .. } => (None, output.as_deref()),
+        Command::Mcp { .. } => (None, None),
+    };
+    report.into_iter().chain(extra).collect()
+}
+
 async fn run(cli: Cli) -> Result<u8> {
+    let inputs = command_inputs(&cli.command);
+    for out in command_text_outputs(&cli.command) {
+        lakediff_core::output::ensure_not_an_input_file(out, &inputs)?;
+    }
     let (payload, strict, format, report_path) = match cli.command {
         Command::Inspect {
             uri,
@@ -620,7 +692,10 @@ fn emit_report(
 ) -> Result<()> {
     let rendered = report::render(payload, format)?;
     if let Some(path) = report_path {
-        std::fs::write(path, rendered)?;
+        let (staged, mut file) = lakediff_core::output::StagedFile::create(path)?;
+        std::io::Write::write_all(&mut file, rendered.as_bytes())?;
+        drop(file);
+        staged.commit()?;
     } else {
         println!("{rendered}");
     }

@@ -464,12 +464,6 @@ pub async fn run_suite(
             )
         };
 
-    if let Some(dir) = &opts.write_diff_dir {
-        std::fs::create_dir_all(dir)?;
-    }
-    if let Some(dir) = &opts.write_dirty_keys_dir {
-        std::fs::create_dir_all(dir)?;
-    }
     if opts.as_of.is_none() {
         prevalidate_as_of_requirements(config, &opts.config_path)?;
     }
@@ -502,13 +496,7 @@ pub async fn run_suite(
         None => Arc::clone(&budget),
     };
     let output_paths = plan_output_paths(config, opts);
-    reset_outputs(
-        config,
-        left_root,
-        right_root,
-        &opts.config_path,
-        &output_paths,
-    )?;
+    reset_outputs(config, left_root, right_root, opts, &output_paths)?;
 
     let results: Vec<Option<SingleTableOutcome>> = if workers <= 1 {
         let mut out = Vec::with_capacity(table_count);
@@ -754,19 +742,24 @@ fn reset_outputs(
     config: &SuiteConfig,
     left_root: &str,
     right_root: &str,
-    config_path: &Path,
+    opts: &SuiteRunOptions,
     output_paths: &[TableOutputPaths],
 ) -> Result<()> {
-    let mut inputs = vec![config_path.to_path_buf()];
+    let mut inputs = vec![opts.config_path.clone()];
     for table in &config.tables {
         if let Some(left) = resolve_left_input(left_root, table) {
             inputs.extend(left.local_paths());
         }
         inputs.extend(resolve_right_input(right_root, table).local_paths());
     }
+    let dirs = [&opts.write_diff_dir, &opts.write_dirty_keys_dir];
     let planned = || output_paths.iter().flat_map(TableOutputPaths::files);
-    for path in planned() {
+    for path in dirs.into_iter().flatten().chain(planned()) {
         lakediff_core::output::ensure_output_outside_inputs(path, &inputs)?;
+    }
+    // Only now touch the filesystem: create the output directories, drop stale outputs.
+    for dir in dirs.into_iter().flatten() {
+        std::fs::create_dir_all(dir)?;
     }
     for path in planned() {
         remove_stale_file(path)?;

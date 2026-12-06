@@ -137,7 +137,7 @@ allow_either_null = true        # default true; false makes any null a violation
 
 | rule_id | notes |
 |---|---|
-| `contract.forbid_regex` | one count per offending row; `violation_samples` (≤ 5, smallest `(file,row)`) carry `pattern_index` and, unless redacted, `value`. Patterns see each cell's full display text (ISO 8601 for dates/timestamps, nested values untruncated); a binary column is rejected (exit 2) |
+| `contract.forbid_regex` | one count per offending row; `violation_samples` (≤ 5, smallest `(file,row)`) carry `pattern_index` and, unless redacted, `value`. Patterns see each cell's full display text, the same text reports show: dates `2026-01-01`, timestamps as the UTC instant `2024-07-01T12:00:00Z` (naive: no `Z`) plus `[Zone]` for non-UTC zones, nested values untruncated; a binary column is rejected (exit 2) |
 | `contract.conditional.<predicate>` | one result per configured predicate; message names the rule. `when_eq`/`when_in` literals must fit the column: numbers for numeric/decimal columns (`1` matches `1.00`), booleans for boolean, quoted text for text/temporal/nested; a mismatch is rejected (exit 2) instead of matching nothing |
 | `contract.column_comparison` | exact: integers as `i128`, decimals rescaled in `i256`, Date/Timestamp as epoch ns (naive = UTC wall clock); NaN fails; incompatible types fail |
 | `contract.max_age_days`, `contract.forbid_future`, `contract.min_date`, `contract.max_date` | temporal columns only (`contract.temporal_type` otherwise); no non-null values ⇒ `max_age_days` fails (freshness is unknown), while the three bounds pass (no value is out of bounds; add `not_null` to require values) |
@@ -215,6 +215,9 @@ Applies to `--write-diff`, `--write-dirty-keys`, `--write-triage-pack`, `check -
 * An output path that is an input file, or lies inside an input directory (in a suite: of any
   table), is refused with exit 2 before anything is created, truncated, or deleted. Paths are
   compared after resolving symlinks, `.`/`..`, and not-yet-existing parents.
+* `--report`, `init -o` and `import-odcs -o` are refused only when they would overwrite an input
+  file or write a `.parquet` file inside an input directory; a report beside the data (e.g.
+  `releases/v42/gate-report.json`) is allowed.
 * Every export is written to a hidden `.<name>.<pid>.<n>.partial` sibling and renamed into place
   only when complete, so a killed or failed run never leaves a truncated file that looks finished.
 * Outputs always match the report: a single `diff` removes its previous outputs before running; a

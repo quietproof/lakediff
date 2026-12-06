@@ -1136,3 +1136,29 @@ async fn suite_masks_redacted_columns_in_diff_samples_and_keeps_the_rest() {
         Some(&("10".to_owned(), "11".to_owned()))
     );
 }
+
+#[tokio::test]
+async fn suite_refuses_an_output_dir_inside_an_input_without_creating_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let (left, right) = build_suite_tree(dir.path());
+    let cfg_path = dir.path().join("suite.toml");
+    fs::write(
+        &cfg_path,
+        "[[tables]]\nname = \"a\"\npath = \"a\"\nkey = [\"id\"]\n",
+    )
+    .unwrap();
+    let cfg = SuiteConfig::from_file(&cfg_path).unwrap();
+    let before = dir_names(&right.join("a"));
+    let mut o = suite_opts(&cfg_path, 256);
+    // `nosuch/..` resolves to the table's own input directory.
+    o.write_diff_dir = Some(right.join("a").join("nosuch").join(".."));
+    let err = run_suite(left.to_str().unwrap(), right.to_str().unwrap(), &cfg, &o)
+        .await
+        .expect_err("output dir is the table's input directory");
+    assert!(matches!(err, LakeDiffError::InvalidContract(_)), "{err:?}");
+    assert_eq!(
+        dir_names(&right.join("a")),
+        before,
+        "nothing created inside the input"
+    );
+}

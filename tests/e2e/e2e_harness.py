@@ -2006,9 +2006,9 @@ def run_suite(tier: str, dry_run: bool, filter_substr: str = "") -> int:
     if tier == "all" and not filter_substr:
         all_t = REGISTRY.all_tests()
         counts = {t: sum(1 for tc in all_t if tc.tier == t) for t in (1, 2, 3, 4, 5)}
-        if counts != {1: 54, 2: 43, 3: 12, 4: 6, 5: 18}:
+        if counts != {1: 54, 2: 43, 3: 12, 4: 6, 5: 19}:
             raise AssertionError(
-                f"Expected tier counts {{1: 54, 2: 43, 3: 12, 4: 6, 5: 18}}, got {counts}"
+                f"Expected tier counts {{1: 54, 2: 43, 3: 12, 4: 6, 5: 19}}, got {counts}"
             )
 
     selected = REGISTRY.select(tier, filter_substr)

@@ -1131,3 +1131,61 @@ def test_t5_18_suite_outputs_and_renamed_redaction(ctx: RunContext) -> None:
     dk_tbl = pq.read_table(out / "t.dirty_keys.parquet")
     assert diff_tbl.num_rows == 20 and "_diff_kind" in diff_tbl.column_names
     assert dk_tbl.num_rows == 20 and "change_kind" in dk_tbl.column_names
+
+
+@REGISTRY.register(
+    "T5-19",
+    5,
+    "Safety",
+    "no output flag can overwrite or truncate an input (incl. missing/.. paths, symlinks, --report); outputs beside the data still work",
+)
+def test_t5_19_outputs_never_overwrite_inputs(ctx: RunContext) -> None:
+    left = ctx.tmp_dir / "l.parquet"
+    right_dir = ctx.tmp_dir / "right"
+    ids = list(range(50))
+    write_parquet(left, pa.table({"id": pa.array(ids, pa.int64()), "v": ids}))
+    write_parquet(
+        right_dir / "part-0.parquet",
+        pa.table({"id": pa.array(ids, pa.int64()), "v": [i * 2 for i in ids]}),
+    )
+    inputs = [left, right_dir / "part-0.parquet"]
+    before = {p: p.read_bytes() for p in inputs}
+    link = ctx.tmp_dir / "link.parquet"
+    link.symlink_to(left)
+    sneaky = ctx.tmp_dir / "nosuch" / ".." / "l.parquet"
+    diff = ["diff", str(left), str(right_dir), "--key", "id"]
+    for flag, target in [
+        ("--write-diff", left),
+        ("--write-diff", sneaky),
+        ("--write-dirty-keys", right_dir / "part-0.parquet"),
+        ("--write-dirty-keys", right_dir / "new.parquet"),
+        ("--write-triage-pack", sneaky),
+        ("--report", sneaky),
+        ("--report", link),
+    ]:
+        res = ctx.run_lakediff([*diff, flag, str(target)], expected_exit=2)
+        if res.skipped:
+            return
+        assert "input" in res.stderr, (flag, target, res.stderr)
+    res = ctx.run_lakediff(
+        ["snapshot", str(left), "--key", "id", "-o", str(sneaky)], expected_exit=2
+    )
+    assert {p: p.read_bytes() for p in inputs} == before, "an input was modified"
+    assert sorted(x.name for x in right_dir.iterdir()) == ["part-0.parquet"]
+    assert not (ctx.tmp_dir / "nosuch").exists()
+    # Positive control: outputs beside (not inside) the inputs are written.
+    out = ctx.tmp_dir / "out"
+    res = ctx.run_lakediff(
+        [
+            *diff,
+            "--write-dirty-keys",
+            str(out / "dk.parquet"),
+            "--report",
+            str(right_dir / "report.json"),
+            "--format",
+            "json",
+        ],
+        expected_exit=1,
+    )
+    assert (out / "dk.parquet").exists()
+    assert parse_json_report((right_dir / "report.json").read_text())["modified"] == 49
