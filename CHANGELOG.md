@@ -13,6 +13,7 @@
 - **Fix:** `skip_if_same_inputs` no longer reports a clean skip when a file list names the same file twice; the table now fails with the same "more than once" error (exit 2) as without the skip.
 - **Fix:** a Parquet directory that mixes dictionary-encoded and plain string files now reads as one logical column instead of failing with `schema incompatible`. Applies to `hash`, `diff`, `check`, and `suite`.
 - **Docs:** `forbid_future`, `min_date`, and `max_date` pass on an all-null column (no value is out of bounds); only `max_age_days` fails when there is no value. The release-gates reference now says so.
+- **DuckLake catalogs fail closed on NULL required columns:** a NULL id, snapshot, schema version, name, path, `record_count`, or inlined/positional delete key in the catalog is now an error naming the table and column (exit 2). Previously it became `0`/`""`, which could skip a data file as empty, attach deletes to file 0, or drop an inlined table, so a diff or check read clean.
 
 ## 0.7.0
 

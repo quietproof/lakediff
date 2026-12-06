@@ -8,7 +8,7 @@ use lakediff_core::canonical::TzKind;
 use lakediff_core::hasher::DefaultScalar;
 use lakediff_core::{LakeDiffError, Result};
 
-use crate::ducklake::backend::CatalogBackend;
+use crate::ducklake::backend::{CatalogBackend, RowAt};
 use crate::traits::DuckLakeFileColumnStat;
 use crate::uri::SnapshotSelector;
 
@@ -295,13 +295,15 @@ fn resolve_snapshot(
     }
 
     let mut snapshots = Vec::with_capacity(rows.len());
-    for row in rows {
-        let snapshot_id = row[0].as_i64()?.ok_or_else(|| {
-            LakeDiffError::External("ducklake_snapshot.snapshot_id is NULL".to_owned())
-        })?;
+    for (i, row) in rows.into_iter().enumerate() {
+        let at = RowAt {
+            table: "ducklake_snapshot",
+            row: i,
+        };
+        let snapshot_id = row[0].req_i64(at, "snapshot_id")?;
         let snapshot_time = row[1].to_opt_string()?.unwrap_or_default();
-        let schema_version = row[2].as_i64()?.unwrap_or(0);
-        let next_file_id = row[4].as_i64()?.unwrap_or(0);
+        let schema_version = row[2].req_i64(at, "schema_version")?;
+        let next_file_id = row[4].req_i64(at, "next_file_id")?;
         snapshots.push((snapshot_id, snapshot_time, schema_version, next_file_id));
     }
 
@@ -366,9 +368,13 @@ fn resolve_schema_and_table(
     )?;
 
     let mut schemas_by_id: HashMap<i64, (String, String)> = HashMap::new();
-    for row in schema_rows {
-        let schema_id = row[0].as_i64()?.unwrap_or(0);
-        let schema_name = row[1].to_opt_string()?.unwrap_or_default();
+    for (i, row) in schema_rows.into_iter().enumerate() {
+        let at = RowAt {
+            table: "ducklake_schema",
+            row: i,
+        };
+        let schema_id = row[0].req_i64(at, "schema_id")?;
+        let schema_name = row[1].req_string(at, "schema_name")?;
         let path_opt = row[2].to_opt_string()?;
         let is_rel = row[3].as_bool()?.unwrap_or(true);
         let resolved_schema_path =
@@ -404,13 +410,17 @@ fn resolve_schema_and_table(
     }
 
     let mut active_tables = Vec::new();
-    for row in table_rows {
-        let table_id = row[0].as_i64()?.unwrap_or(0);
-        let schema_id = row[1].as_i64()?.unwrap_or(0);
+    for (i, row) in table_rows.into_iter().enumerate() {
+        let at = RowAt {
+            table: "ducklake_table",
+            row: i,
+        };
+        let table_id = row[0].req_i64(at, "table_id")?;
+        let schema_id = row[1].req_i64(at, "schema_id")?;
         let Some((schema_name, schema_base)) = schemas_by_id.get(&schema_id) else {
             continue;
         };
-        let table_name = row[2].to_opt_string()?.unwrap_or_default();
+        let table_name = row[2].req_string(at, "table_name")?;
         let path_opt = row[3].to_opt_string()?;
         let is_rel = row[4].as_bool()?.unwrap_or(true);
         let table_base = match path_opt.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
@@ -554,11 +564,15 @@ fn load_columns(backend: &CatalogBackend, table_id: i64, s: i64) -> Result<Loade
     let mut top = Vec::new();
     let mut children: HashMap<i64, Vec<DuckLakeColumn>> = HashMap::new();
 
-    for row in rows {
+    for (i, row) in rows.into_iter().enumerate() {
+        let at = RowAt {
+            table: "ducklake_column",
+            row: i,
+        };
         let col = DuckLakeColumn {
-            column_id: row[0].as_i64()?.unwrap_or(0),
-            column_name: row[2].to_opt_string()?.unwrap_or_default(),
-            column_type: row[3].to_opt_string()?.unwrap_or_default(),
+            column_id: row[0].req_i64(at, "column_id")?,
+            column_name: row[2].req_string(at, "column_name")?,
+            column_type: row[3].req_string(at, "column_type")?,
             initial_default: row[4].to_opt_string()?,
             nulls_allowed: row[5].as_bool()?.unwrap_or(true),
             parent_column: row[6].as_i64()?,
@@ -610,9 +624,13 @@ fn load_data_files(
     )?;
 
     let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let data_file_id = row[0].as_i64()?.unwrap_or(0);
-        let raw_path = row[1].to_opt_string()?.unwrap_or_default();
+    for (i, row) in rows.into_iter().enumerate() {
+        let at = RowAt {
+            table: "ducklake_data_file",
+            row: i,
+        };
+        let data_file_id = row[0].req_i64(at, "data_file_id")?;
+        let raw_path = row[1].req_string(at, "path")?;
         let is_rel = row[2].as_bool()?.unwrap_or(true);
         let resolved_path = if is_rel {
             join_file_path(table_base, &raw_path)
@@ -640,7 +658,7 @@ fn load_data_files(
         out.push(DuckLakeDataFile {
             data_file_id,
             resolved_path,
-            record_count: row[4].as_u64()?.unwrap_or(0),
+            record_count: row[4].req_u64(at, "record_count")?,
             file_size_bytes: row[5].as_u64()?,
             row_id_start: row[6].as_i64()?,
             mapping_id: row[8].as_i64()?,
@@ -678,11 +696,15 @@ fn load_delete_files(
     )?;
 
     let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let delete_file_id = row[0].as_i64()?.unwrap_or(0);
-        let data_file_id = row[1].as_i64()?.unwrap_or(0);
-        let begin_snapshot = row[2].as_i64()?.unwrap_or(0);
-        let raw_path = row[3].to_opt_string()?.unwrap_or_default();
+    for (i, row) in rows.into_iter().enumerate() {
+        let at = RowAt {
+            table: "ducklake_delete_file",
+            row: i,
+        };
+        let delete_file_id = row[0].req_i64(at, "delete_file_id")?;
+        let data_file_id = row[1].req_i64(at, "data_file_id")?;
+        let begin_snapshot = row[2].req_i64(at, "begin_snapshot")?;
+        let raw_path = row[3].req_string(at, "path")?;
         let is_rel = row[4].as_bool()?.unwrap_or(true);
         let resolved_path = if is_rel {
             join_file_path(table_base, &raw_path)
@@ -736,11 +758,15 @@ fn load_name_mappings(
     )?;
 
     let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
+    for (i, row) in rows.into_iter().enumerate() {
+        let at = RowAt {
+            table: "ducklake_name_mapping",
+            row: i,
+        };
         out.push(DuckLakeNameMappingEntry {
-            mapping_id: row[0].as_i64()?.unwrap_or(0),
-            source_name: row[1].to_opt_string()?.unwrap_or_default(),
-            target_field_id: row[2].as_i64()?.unwrap_or(0),
+            mapping_id: row[0].req_i64(at, "mapping_id")?,
+            source_name: row[1].req_string(at, "source_name")?,
+            target_field_id: row[2].req_i64(at, "target_field_id")?,
             parent_column: row[3].as_i64()?,
         });
     }
@@ -759,10 +785,14 @@ fn load_inlined_tables(
     );
     let rows = backend.query_named(&sql, &["table_name", "schema_version"])?;
     let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let table_name = row[0].to_opt_string()?.unwrap_or_default();
-        let schema_version = row[1].as_i64()?.unwrap_or(0);
-        if !table_name.is_empty() && backend.table_exists(&table_name)? {
+    for (i, row) in rows.into_iter().enumerate() {
+        let at = RowAt {
+            table: "ducklake_inlined_data_tables",
+            row: i,
+        };
+        let table_name = row[0].req_string(at, "table_name")?;
+        let schema_version = row[1].req_i64(at, "schema_version")?;
+        if backend.table_exists(&table_name)? {
             out.push(DuckLakeInlinedTableRef {
                 table_name,
                 schema_version,
@@ -786,10 +816,14 @@ fn load_inlined_deletes(
     );
     let rows = backend.query_named(&sql, &["file_id", "row_id"])?;
     let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
+    for (i, row) in rows.into_iter().enumerate() {
+        let at = RowAt {
+            table: &tbl_name,
+            row: i,
+        };
         out.push(DuckLakeInlinedDelete {
-            file_id: row[0].as_i64()?.unwrap_or(0),
-            row_id: row[1].as_i64()?.unwrap_or(0),
+            file_id: row[0].req_i64(at, "file_id")?,
+            row_id: row[1].req_i64(at, "row_id")?,
         });
     }
     Ok(out)
@@ -837,14 +871,18 @@ fn load_file_column_stats(
     )?;
 
     let mut out = Vec::new();
-    for row in rows {
-        let data_file_id = row[0].as_i64()?.unwrap_or(0);
+    for (i, row) in rows.into_iter().enumerate() {
+        let at = RowAt {
+            table: "ducklake_file_column_stats",
+            row: i,
+        };
+        let data_file_id = row[0].req_i64(at, "data_file_id")?;
         if !active_ids.contains(&data_file_id) {
             continue;
         }
         out.push(DuckLakeFileColumnStat {
             data_file_id,
-            column_id: row[1].as_i64()?.unwrap_or(0),
+            column_id: row[1].req_i64(at, "column_id")?,
             value_count: row[2].as_u64()?,
             null_count: row[3].as_u64()?,
             min_value: row[4].to_opt_string()?,
@@ -866,9 +904,13 @@ fn load_schema_versions(backend: &CatalogBackend, table_id: i64) -> Result<HashM
     );
     let rows = backend.query_named(&sql, &["schema_version", "begin_snapshot"])?;
     let mut map = HashMap::with_capacity(rows.len());
-    for row in rows {
-        let ver = row[0].as_i64()?.unwrap_or(0);
-        let snap = row[1].as_i64()?.unwrap_or(0);
+    for (i, row) in rows.into_iter().enumerate() {
+        let at = RowAt {
+            table: "ducklake_schema_versions",
+            row: i,
+        };
+        let ver = row[0].req_i64(at, "schema_version")?;
+        let snap = row[1].req_i64(at, "begin_snapshot")?;
         map.insert(ver, snap);
     }
     Ok(map)

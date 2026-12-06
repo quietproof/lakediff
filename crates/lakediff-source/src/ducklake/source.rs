@@ -6623,4 +6623,103 @@ mod tests {
             ]
         );
     }
+
+    /// Build a one-file DuckLake catalog (3 Parquet rows + 1 inlined row), apply `mutation`,
+    /// and return what `open_source` + `snapshot_meta` report.
+    async fn open_ducklake_with_mutation(mutation: &str) -> Result<u64> {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("nullcat.sqlite");
+        let data_dir = dir.path().join("data");
+        let pq_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_KEY.to_owned(),
+                "1".to_owned(),
+            )])),
+        ]));
+        let pq_batch = RecordBatch::try_new(
+            Arc::clone(&pq_schema),
+            vec![Arc::new(Int64Array::from(vec![10, 11, 12]))],
+        )
+        .unwrap();
+        write_parquet_with_field_ids(&data_dir.join("main/items/part-0.parquet"), &pq_batch);
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            create_ducklake_v1_0_schema(&conn);
+            conn.execute_batch(&format!(
+                "INSERT INTO ducklake_metadata VALUES ('version', '1.0', NULL, NULL), ('data_path', '{}', NULL, NULL);
+                 INSERT INTO ducklake_snapshot VALUES (1, '2026-01-01 00:00:00+00', 1, 10, 10);
+                 INSERT INTO ducklake_schema VALUES (0, 's0', 0, NULL, 'main', 'main/', 1);
+                 INSERT INTO ducklake_table VALUES (1, 't1', 0, NULL, 0, 'items', 'items/', 1);
+                 INSERT INTO ducklake_column VALUES (1, 0, NULL, 1, 1, 'id', 'int64', NULL, NULL, 0, NULL);
+                 INSERT INTO ducklake_data_file VALUES (10, 1, 1, NULL, 0, 'part-0.parquet', 1, 'parquet', 3, 1024, 128, 100, NULL, NULL, NULL, NULL);
+                 INSERT INTO ducklake_schema_versions VALUES (0, 1, 1);
+                 INSERT INTO ducklake_inlined_data_tables VALUES (1, 'ducklake_inlined_data_1_1', 1);
+                 CREATE TABLE ducklake_inlined_data_1_1(row_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT, id BIGINT);
+                 INSERT INTO ducklake_inlined_data_1_1 VALUES (0, 1, NULL, 1);
+                 CREATE TABLE ducklake_inlined_delete_1(file_id BIGINT, row_id BIGINT, begin_snapshot BIGINT);
+                 {mutation}",
+                data_dir.display()
+            ))
+            .unwrap();
+        }
+        let src = open_source(&format!("ducklake:sqlite:{}", db_path.display())).await?;
+        Ok(src.snapshot_meta().await?.total_rows)
+    }
+
+    #[tokio::test]
+    async fn ducklake_null_required_catalog_columns_fail_closed() {
+        // Baseline: the valid catalog reads 3 Parquet rows + 1 inlined row.
+        assert_eq!(open_ducklake_with_mutation("").await.unwrap(), 4);
+
+        // Each mutation NULLs a column the DuckLake spec always populates. Reading on would
+        // silently drop or misplace rows, so each must be an error naming table and column.
+        let cases = [
+            (
+                "UPDATE ducklake_data_file SET record_count = NULL;",
+                "ducklake_data_file.record_count",
+            ),
+            (
+                "UPDATE ducklake_data_file SET data_file_id = NULL;",
+                "ducklake_data_file.data_file_id",
+            ),
+            (
+                "UPDATE ducklake_inlined_data_tables SET table_name = NULL;",
+                "ducklake_inlined_data_tables.table_name",
+            ),
+            (
+                "INSERT INTO ducklake_inlined_delete_1 VALUES (10, NULL, 1);",
+                "ducklake_inlined_delete_1.row_id",
+            ),
+            (
+                "INSERT INTO ducklake_inlined_delete_1 VALUES (NULL, 0, 1);",
+                "ducklake_inlined_delete_1.file_id",
+            ),
+            (
+                "INSERT INTO ducklake_delete_file VALUES (20, 1, 1, NULL, NULL, 'del.parquet', 1, 'parquet', 1, 10, 10, NULL, NULL);",
+                "ducklake_delete_file.data_file_id",
+            ),
+            (
+                "UPDATE ducklake_snapshot SET schema_version = NULL;",
+                "ducklake_snapshot.schema_version",
+            ),
+            (
+                "UPDATE ducklake_column SET column_name = NULL;",
+                "ducklake_column.column_name",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (mutation, column) in cases {
+            match open_ducklake_with_mutation(mutation).await {
+                Ok(rows) => failures.push(format!("`{mutation}` read as {rows} rows")),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if !(msg.contains(column) && msg.contains("NULL")) {
+                        failures.push(format!("`{mutation}` error does not name {column}: {msg}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 }

@@ -71,6 +71,21 @@ impl CatalogCell {
         }
     }
 
+    /// Reads a column the DuckLake spec always populates; NULL is a corrupt catalog.
+    pub(crate) fn req_i64(&self, at: RowAt<'_>, column: &str) -> Result<i64> {
+        self.as_i64()?.ok_or_else(|| at.null_error(column))
+    }
+
+    /// Like [`Self::req_i64`] for non-negative counts.
+    pub(crate) fn req_u64(&self, at: RowAt<'_>, column: &str) -> Result<u64> {
+        self.as_u64()?.ok_or_else(|| at.null_error(column))
+    }
+
+    /// Like [`Self::req_i64`] for names and paths.
+    pub(crate) fn req_string(&self, at: RowAt<'_>, column: &str) -> Result<String> {
+        self.to_opt_string()?.ok_or_else(|| at.null_error(column))
+    }
+
     pub(crate) fn to_opt_string(&self) -> Result<Option<String>> {
         match self {
             Self::Null => Ok(None),
@@ -81,6 +96,22 @@ impl CatalogCell {
                 .map(Some)
                 .map_err(|e| LakeDiffError::External(format!("non-UTF8 blob as string: {e}"))),
         }
+    }
+}
+
+/// Locates a catalog result row (`table`, 0-based `row` in query order) for error messages.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RowAt<'a> {
+    pub(crate) table: &'a str,
+    pub(crate) row: usize,
+}
+
+impl RowAt<'_> {
+    fn null_error(self, column: &str) -> LakeDiffError {
+        LakeDiffError::External(format!(
+            "corrupt DuckLake catalog: {}.{column} is NULL (result row {}); the spec requires a value",
+            self.table, self.row
+        ))
     }
 }
 

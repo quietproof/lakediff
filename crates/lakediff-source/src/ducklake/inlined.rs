@@ -22,7 +22,7 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use lakediff_core::hasher::DefaultScalar;
 use lakediff_core::{LakeDiffError, Result};
 
-use crate::ducklake::backend::{CatalogBackend, CatalogCell, quote_ident};
+use crate::ducklake::backend::{CatalogBackend, CatalogCell, RowAt, quote_ident};
 use crate::ducklake::schema::{
     DuckLakeColumn, DuckLakeInlinedTableRef, DuckLakeVersion, DuckVal, column_to_arrow_field,
     load_columns_at_snapshot, parse_blob_str, parse_bool_str_literal, parse_date_days,
@@ -81,10 +81,19 @@ pub(crate) fn resolve_inlined_tables(
         let active_row_count = count_rows
             .first()
             .and_then(|r| r.first())
-            .map(|c| c.as_u64())
-            .transpose()?
-            .flatten()
-            .unwrap_or(0);
+            .ok_or_else(|| {
+                LakeDiffError::External(format!(
+                    "COUNT(*) over inlined table `{}` returned no row",
+                    tbl_ref.table_name
+                ))
+            })?
+            .req_u64(
+                RowAt {
+                    table: &tbl_ref.table_name,
+                    row: 0,
+                },
+                "COUNT(*)",
+            )?;
 
         let mut physical_col_by_id = HashMap::new();
         if let Some(&ver_snap) = schema_versions.get(&tbl_ref.schema_version) {
