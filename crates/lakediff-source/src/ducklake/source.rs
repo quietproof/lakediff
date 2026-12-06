@@ -1229,13 +1229,12 @@ async fn read_parquet_delete_positions(
                 continue;
             }
             let fp_norm = normalize_path_for_match(fp_arr.value(i));
-            if fp_norm == target_norm
+            if (fp_norm == target_norm
                 || target_norm.ends_with(&format!("/{fp_norm}"))
-                || fp_norm.ends_with(&format!("/{target_norm}"))
+                || fp_norm.ends_with(&format!("/{target_norm}")))
+                && let Ok(pos) = u64::try_from(pos_arr.value(i))
             {
-                if let Ok(pos) = u64::try_from(pos_arr.value(i)) {
-                    positions.push(pos);
-                }
+                positions.push(pos);
             }
         }
     }

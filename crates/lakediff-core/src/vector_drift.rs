@@ -253,7 +253,7 @@ fn decode_binary_bytes(
     let width = encoding
         .elem_bytes()
         .ok_or(VectorRowError::EncodingRequired)?;
-    if bytes.len() % width != 0 {
+    if !bytes.len().is_multiple_of(width) {
         return Err(VectorRowError::DimMismatch);
     }
     let dim = bytes.len() / width;
@@ -262,19 +262,19 @@ fn decode_binary_bytes(
     let mut out = Vec::with_capacity(dim);
     match encoding {
         VectorEncoding::F16Le => {
-            for chunk in bytes.chunks_exact(2) {
+            for chunk in bytes.as_chunks::<2>().0 {
                 let val = F16::from_le_bytes([chunk[0], chunk[1]]);
                 out.push(f64::from(val));
             }
         }
         VectorEncoding::F32Le => {
-            for chunk in bytes.chunks_exact(4) {
+            for chunk in bytes.as_chunks::<4>().0 {
                 let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 out.push(f64::from(val));
             }
         }
         VectorEncoding::F64Le => {
-            for chunk in bytes.chunks_exact(8) {
+            for chunk in bytes.as_chunks::<8>().0 {
                 let val = f64::from_le_bytes([
                     chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
                 ]);

@@ -562,7 +562,7 @@ impl SnapBucketIter {
                     self.bucket
                 )));
             }
-            if payload_len % SnapRecord::BYTE_LEN != 0 {
+            if !payload_len.is_multiple_of(SnapRecord::BYTE_LEN) {
                 return Err(LakeDiffError::SpillCorrupt(format!(
                     ".snap frame payload length {payload_len} is not a multiple of {} in bucket {}",
                     SnapRecord::BYTE_LEN,
@@ -648,7 +648,7 @@ impl SnapReader {
         })?;
 
         let mut directory = Vec::with_capacity(NUM_BUCKETS);
-        for chunk in dir_buf.chunks_exact(16) {
+        for chunk in dir_buf.as_chunks::<16>().0 {
             let byte_offset = u64::from_le_bytes([
                 chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
             ]);

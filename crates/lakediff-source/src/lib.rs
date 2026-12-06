@@ -1,3 +1,4 @@
+pub mod delta;
 pub mod ducklake;
 pub mod parquet_local;
 pub mod parquet_remote;
@@ -7,6 +8,7 @@ pub mod uri;
 
 use lakediff_core::Result;
 
+pub use delta::DeltaSource;
 pub use ducklake::DuckLakeSource;
 pub use parquet_local::LocalParquetSource;
 pub use parquet_remote::{ObjectStoreReader, RemoteParquetSource};
@@ -22,13 +24,18 @@ pub use traits::{
     encode_inlined_row_loc, is_inlined_file_idx, reserve_path_b_window, should_use_one_col_path,
 };
 pub use uri::{
-    DuckLakeCatalogUri, SnapshotSelector, SourceUri, resolve_local_parquet_files,
+    DuckLakeCatalogUri, SnapshotSelector, SourceUri, parse_delta_uri, resolve_local_parquet_files,
     resolve_snapshot_shorthand,
 };
 
 /// Open a `LakeSource` from a local path, remote URI (`file://`, `s3://`, `r2://`, `gs://`,
-/// `az://`, `http(s)://`), or DuckLake catalog URI (`ducklake:`, `sqlite:`, `.ducklake`/`.sqlite`).
+/// `az://`, `http(s)://`), Delta Lake URI (`delta://` or directory with `_delta_log`), or
+/// DuckLake catalog URI (`ducklake:`, `sqlite:`, `.ducklake`/`.sqlite`).
 pub async fn open_source(uri: &str) -> Result<Box<dyn LakeSource>> {
+    if let Some((target, version)) = parse_delta_uri(uri)? {
+        let source = DeltaSource::open(uri.to_owned(), &target, version).await?;
+        return Ok(Box::new(source));
+    }
     let parsed = SourceUri::parse(uri)?;
     match &parsed {
         SourceUri::LocalPath(path) => {

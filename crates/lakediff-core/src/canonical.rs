@@ -179,24 +179,24 @@ pub fn canonical_decimal128_parts(unscaled: i128, scale: i8) -> (u8, [u8; 32], i
     let mut mag = unscaled.unsigned_abs();
     let mut norm_scale = i16::from(scale);
 
-    if mag % 10 == 0 {
+    if mag.is_multiple_of(10) {
         if mag <= u128::from(u64::MAX) {
             let mut mag64 = mag as u64;
-            while mag64 % 1_000_000_000 == 0 {
+            while mag64.is_multiple_of(1_000_000_000) {
                 mag64 /= 1_000_000_000;
                 norm_scale -= 9;
             }
-            while mag64 % 10 == 0 {
+            while mag64.is_multiple_of(10) {
                 mag64 /= 10;
                 norm_scale -= 1;
             }
             mag = u128::from(mag64);
         } else {
-            while mag % 1_000_000_000 == 0 {
+            while mag.is_multiple_of(1_000_000_000) {
                 mag /= 1_000_000_000;
                 norm_scale -= 9;
             }
-            while mag % 10 == 0 {
+            while mag.is_multiple_of(10) {
                 mag /= 10;
                 norm_scale -= 1;
             }

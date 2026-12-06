@@ -226,7 +226,7 @@ impl fmt::Display for SourceUri {
     }
 }
 
-/// Expand a snapshot shorthand such as `@42` against a DuckLake `base_uri`.
+/// Expand a snapshot shorthand such as `@42` against a DuckLake or Delta `base_uri`.
 pub fn resolve_snapshot_shorthand(base_uri: &str, right_uri: &str) -> Result<String> {
     let trimmed = right_uri.trim();
     if let Some(snap_raw) = trimmed.strip_prefix('@') {
@@ -236,11 +236,15 @@ pub fn resolve_snapshot_shorthand(base_uri: &str, right_uri: &str) -> Result<Str
                 reason: "snapshot shorthand `@` cannot be empty".to_owned(),
             });
         }
+        if let Some((delta_target, _)) = parse_delta_uri(base_uri)? {
+            return Ok(format!("delta://{delta_target}@{snap_raw}"));
+        }
         let parsed = SourceUri::parse(base_uri)?;
         let SourceUri::DuckLake { catalog, table, .. } = parsed else {
             return Err(LakeDiffError::InvalidUri {
                 uri: right_uri.to_owned(),
-                reason: "snapshot shorthand `@<snap>` requires a DuckLake left URI".to_owned(),
+                reason: "snapshot shorthand `@<snap>` requires a DuckLake or Delta left URI"
+                    .to_owned(),
             });
         };
         let mut out = format!("ducklake:{catalog}");
@@ -254,6 +258,118 @@ pub fn resolve_snapshot_shorthand(base_uri: &str, right_uri: &str) -> Result<Str
     } else {
         Ok(trimmed.to_owned())
     }
+}
+
+/// Parse an explicit `delta://` URI or auto-detect a local directory containing `_delta_log`
+/// (with an optional `@<version>` suffix, e.g. `/path/to/tbl@3`).
+///
+/// Returns `Ok(Some((target_uri, version)))` when the URI targets a Delta table, or `Ok(None)`
+/// when it should be handled by non-Delta URI parsing.
+pub fn parse_delta_uri(raw: &str) -> Result<Option<(SourceUri, Option<u64>)>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("delta://") {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return Err(LakeDiffError::InvalidUri {
+                uri: raw.to_owned(),
+                reason: "delta:// URI is missing a table path".to_owned(),
+            });
+        }
+        let (base, version) = split_delta_version(raw, rest)?;
+        let target = if base.starts_with("s3://")
+            || base.starts_with("r2://")
+            || base.starts_with("gs://")
+            || base.starts_with("az://")
+            || base.starts_with("http://")
+            || base.starts_with("https://")
+            || base.starts_with("file://")
+        {
+            SourceUri::parse(base)?
+        } else {
+            let local = base.strip_prefix("localhost/").map_or(base, |_s| {
+                // Keep leading slash for `delta://localhost/tmp/tbl`.
+                let offset = "localhost".len();
+                &base[offset..]
+            });
+            SourceUri::LocalPath(PathBuf::from(local))
+        };
+        return Ok(Some((target, version)));
+    }
+
+    // Auto-detect local directory (or file://) containing `_delta_log`, with optional `@<version>`.
+    let local_str = if let Some(rest) = trimmed.strip_prefix("file://") {
+        rest.strip_prefix("localhost").unwrap_or(rest)
+    } else if trimmed.contains("://")
+        || trimmed.starts_with("ducklake:")
+        || trimmed.starts_with("sqlite:")
+    {
+        return Ok(None);
+    } else {
+        trimmed
+    };
+
+    if local_str.is_empty() {
+        return Ok(None);
+    }
+
+    let exact_path = Path::new(local_str);
+    if exact_path.join("_delta_log").is_dir() {
+        return Ok(Some((SourceUri::LocalPath(exact_path.to_path_buf()), None)));
+    }
+
+    let (base, version) = split_delta_version(raw, local_str)?;
+    if version.is_some() {
+        let base_path = Path::new(base);
+        if base_path.join("_delta_log").is_dir() {
+            return Ok(Some((
+                SourceUri::LocalPath(base_path.to_path_buf()),
+                version,
+            )));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Split an optional `@<u64_version|latest>` suffix from the final path segment.
+pub fn split_delta_version<'a>(raw: &str, input: &'a str) -> Result<(&'a str, Option<u64>)> {
+    let tail_start = input.rfind('/').map_or(0, |idx| idx + 1);
+    let tail = &input[tail_start..];
+    let Some(at_pos) = tail.rfind('@') else {
+        return Ok((input, None));
+    };
+    let snap = &tail[at_pos + 1..];
+    if snap.is_empty() {
+        return Err(LakeDiffError::InvalidUri {
+            uri: raw.to_owned(),
+            reason: "Delta version selector `@` cannot be empty".to_owned(),
+        });
+    }
+    let base_len = tail_start + at_pos;
+    if snap.eq_ignore_ascii_case("latest") {
+        return Ok((&input[..base_len], None));
+    }
+    if snap.bytes().all(|b| b.is_ascii_digit()) {
+        let ver = snap.parse::<u64>().map_err(|e| LakeDiffError::InvalidUri {
+            uri: raw.to_owned(),
+            reason: format!("invalid Delta version `@{snap}`: {e}"),
+        })?;
+        return Ok((&input[..base_len], Some(ver)));
+    }
+    // Not a numeric Delta version (e.g. `@v1` in a filename); leave untouched for non-Delta paths.
+    if raw.trim().starts_with("delta://") {
+        return Err(LakeDiffError::InvalidUri {
+            uri: raw.to_owned(),
+            reason: format!(
+                "invalid Delta version `@{snap}`: expected integer version or `latest`"
+            ),
+        });
+    }
+    Ok((input, None))
 }
 
 fn parse_ducklake_uri(raw: &str, rest: &str) -> Result<SourceUri> {
@@ -423,13 +539,13 @@ fn split_tail_modifiers<'a>(
         (Some(h), Some(a)) => (&tail[..a], Some(&tail[h + 1..]), Some(&tail[a + 1..h])),
     };
 
-    if let Some(tbl) = table_raw {
-        if tbl.is_empty() || tbl.contains('#') || tbl.contains('@') {
-            return Err(LakeDiffError::InvalidUri {
-                uri: raw.to_owned(),
-                reason: format!("invalid table selector `#{tbl}`"),
-            });
-        }
+    if let Some(tbl) = table_raw
+        && (tbl.is_empty() || tbl.contains('#') || tbl.contains('@'))
+    {
+        return Err(LakeDiffError::InvalidUri {
+            uri: raw.to_owned(),
+            reason: format!("invalid table selector `#{tbl}`"),
+        });
     }
 
     let snapshot = if let Some(snap) = snap_raw {
@@ -572,7 +688,7 @@ pub fn extract_hive_partitions(root_dir: &Path, file_path: &Path) -> Vec<(String
     partitions
 }
 
-fn percent_decode(input: &str) -> String {
+pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -817,5 +933,38 @@ mod tests {
                 ("bucket".to_owned(), None),
             ]
         );
+    }
+
+    #[test]
+    fn parse_delta_uris_and_auto_detect() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("_delta_log")).unwrap();
+
+        let (target, ver) = parse_delta_uri(dir.path().to_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(target, SourceUri::LocalPath(dir.path().to_path_buf()));
+        assert_eq!(ver, None);
+
+        let with_ver = format!("{}@3", dir.path().display());
+        let (target, ver) = parse_delta_uri(&with_ver).unwrap().unwrap();
+        assert_eq!(target, SourceUri::LocalPath(dir.path().to_path_buf()));
+        assert_eq!(ver, Some(3));
+
+        let (target, ver) = parse_delta_uri("delta:///tmp/my_tbl@7").unwrap().unwrap();
+        assert_eq!(target, SourceUri::LocalPath(PathBuf::from("/tmp/my_tbl")));
+        assert_eq!(ver, Some(7));
+
+        let (target, ver) = parse_delta_uri("delta://s3://my-bucket/delta/tbl@12")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            target,
+            SourceUri::S3 { ref bucket, ref key, .. } if bucket == "my-bucket" && key == "delta/tbl"
+        ));
+        assert_eq!(ver, Some(12));
+
+        let expanded = resolve_snapshot_shorthand("delta:///tmp/my_tbl@0", "@1").unwrap();
+        assert_eq!(expanded, "delta:///tmp/my_tbl@1");
     }
 }

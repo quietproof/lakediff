@@ -26,6 +26,8 @@ crc32fast.workspace = true
 roaring.workspace = true
 rusqlite.workspace = true
 twox-hash.workspace = true
+url.workspace = true
+delta_kernel.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

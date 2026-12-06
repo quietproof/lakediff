@@ -286,33 +286,29 @@ impl CompiledHashPlan {
 #[inline]
 fn mix_col_into_acc(acc: &mut [u128], col_hashes: &[u128], col_ordinal_seed: u128) {
     let n = acc.len().min(col_hashes.len());
-    let mut acc_chunks = acc[..n].chunks_exact_mut(4);
-    let mut col_chunks = col_hashes[..n].chunks_exact(4);
-    for (a, c) in acc_chunks.by_ref().zip(col_chunks.by_ref()) {
+    let (acc_chunks, acc_rem) = acc[..n].as_chunks_mut::<4>();
+    let (col_chunks, col_rem) = col_hashes[..n].as_chunks::<4>();
+    for (a, c) in acc_chunks.iter_mut().zip(col_chunks.iter()) {
         a[0] = mix128(a[0].wrapping_mul(K_ACC) ^ c[0].wrapping_add(col_ordinal_seed));
         a[1] = mix128(a[1].wrapping_mul(K_ACC) ^ c[1].wrapping_add(col_ordinal_seed));
         a[2] = mix128(a[2].wrapping_mul(K_ACC) ^ c[2].wrapping_add(col_ordinal_seed));
         a[3] = mix128(a[3].wrapping_mul(K_ACC) ^ c[3].wrapping_add(col_ordinal_seed));
     }
-    for (a, &c) in acc_chunks
-        .into_remainder()
-        .iter_mut()
-        .zip(col_chunks.remainder())
-    {
+    for (a, &c) in acc_rem.iter_mut().zip(col_rem.iter()) {
         *a = mix128(a.wrapping_mul(K_ACC) ^ c.wrapping_add(col_ordinal_seed));
     }
 }
 
 #[inline]
 fn mix_scalar_into_acc(acc: &mut [u128], folded_scalar: u128) {
-    let mut chunks = acc.chunks_exact_mut(4);
-    for a in chunks.by_ref() {
+    let (chunks, rem) = acc.as_chunks_mut::<4>();
+    for a in chunks.iter_mut() {
         a[0] = mix128(a[0].wrapping_mul(K_ACC) ^ folded_scalar);
         a[1] = mix128(a[1].wrapping_mul(K_ACC) ^ folded_scalar);
         a[2] = mix128(a[2].wrapping_mul(K_ACC) ^ folded_scalar);
         a[3] = mix128(a[3].wrapping_mul(K_ACC) ^ folded_scalar);
     }
-    for a in chunks.into_remainder() {
+    for a in rem {
         *a = mix128(a.wrapping_mul(K_ACC) ^ folded_scalar);
     }
 }
@@ -929,19 +925,15 @@ where
     let values = arr.values();
     let n = out.len().min(values.len());
     if arr.null_count() == 0 {
-        let mut out_chunks = out[..n].chunks_exact_mut(4);
-        let mut val_chunks = values[..n].chunks_exact(4);
-        for (o, v) in out_chunks.by_ref().zip(val_chunks.by_ref()) {
+        let (out_chunks, out_rem) = out[..n].as_chunks_mut::<4>();
+        let (val_chunks, val_rem) = values[..n].as_chunks::<4>();
+        for (o, v) in out_chunks.iter_mut().zip(val_chunks.iter()) {
             o[0] = f(v[0]);
             o[1] = f(v[1]);
             o[2] = f(v[2]);
             o[3] = f(v[3]);
         }
-        for (o, &v) in out_chunks
-            .into_remainder()
-            .iter_mut()
-            .zip(val_chunks.remainder())
-        {
+        for (o, &v) in out_rem.iter_mut().zip(val_rem.iter()) {
             *o = f(v);
         }
     } else {
@@ -971,13 +963,13 @@ fn hash_float_primitive<T, F>(
     match (arr.null_count() == 0, per_row_counts) {
         (true, Some(counts)) => {
             let m = n.min(counts.len());
-            let mut out_chunks = out[..m].chunks_exact_mut(4);
-            let mut cnt_chunks = counts[..m].chunks_exact_mut(4);
-            let mut val_chunks = values[..m].chunks_exact(4);
+            let (out_chunks, out_rem) = out[..m].as_chunks_mut::<4>();
+            let (cnt_chunks, cnt_rem) = counts[..m].as_chunks_mut::<4>();
+            let (val_chunks, val_rem) = values[..m].as_chunks::<4>();
             for ((o, c), v) in out_chunks
-                .by_ref()
-                .zip(cnt_chunks.by_ref())
-                .zip(val_chunks.by_ref())
+                .iter_mut()
+                .zip(cnt_chunks.iter_mut())
+                .zip(val_chunks.iter())
             {
                 let (h0, c0) = f(v[0]);
                 let (h1, c1) = f(v[1]);
@@ -992,11 +984,10 @@ fn hash_float_primitive<T, F>(
                 c[2] = u64::from(c2);
                 c[3] = u64::from(c3);
             }
-            for ((o, c), &v) in out_chunks
-                .into_remainder()
+            for ((o, c), &v) in out_rem
                 .iter_mut()
-                .zip(cnt_chunks.into_remainder().iter_mut())
-                .zip(val_chunks.remainder())
+                .zip(cnt_rem.iter_mut())
+                .zip(val_rem.iter())
             {
                 let (h, canon) = f(v);
                 *o = h;
@@ -1005,9 +996,9 @@ fn hash_float_primitive<T, F>(
         }
         (true, None) => {
             let mut local = 0u64;
-            let mut out_chunks = out[..n].chunks_exact_mut(4);
-            let mut val_chunks = values[..n].chunks_exact(4);
-            for (o, v) in out_chunks.by_ref().zip(val_chunks.by_ref()) {
+            let (out_chunks, out_rem) = out[..n].as_chunks_mut::<4>();
+            let (val_chunks, val_rem) = values[..n].as_chunks::<4>();
+            for (o, v) in out_chunks.iter_mut().zip(val_chunks.iter()) {
                 let (h0, c0) = f(v[0]);
                 let (h1, c1) = f(v[1]);
                 let (h2, c2) = f(v[2]);
@@ -1018,11 +1009,7 @@ fn hash_float_primitive<T, F>(
                 o[3] = h3;
                 local += u64::from(c0) + u64::from(c1) + u64::from(c2) + u64::from(c3);
             }
-            for (o, &v) in out_chunks
-                .into_remainder()
-                .iter_mut()
-                .zip(val_chunks.remainder())
-            {
+            for (o, &v) in out_rem.iter_mut().zip(val_rem.iter()) {
                 let (h, canon) = f(v);
                 *o = h;
                 local += u64::from(canon);

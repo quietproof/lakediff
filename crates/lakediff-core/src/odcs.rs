@@ -531,13 +531,12 @@ impl<'a> YamlParser<'a> {
     ) -> Result<YamlValue> {
         let trimmed = raw_val.trim();
         if trimmed.is_empty() {
-            if let Some(next) = self.peek() {
-                if next.indent > parent_indent
-                    || (next.indent == parent_indent && is_seq_item(next.content))
-                {
-                    let next_indent = next.indent;
-                    return self.parse_node(next_indent, depth + 1);
-                }
+            if let Some(next) = self.peek()
+                && (next.indent > parent_indent
+                    || (next.indent == parent_indent && is_seq_item(next.content)))
+            {
+                let next_indent = next.indent;
+                return self.parse_node(next_indent, depth + 1);
             }
             return Ok(YamlValue::Null);
         }

@@ -1355,7 +1355,7 @@ pub(crate) fn parse_uuid_bytes(raw: &str) -> Result<[u8; 16]> {
         )));
     }
     let mut out = [0_u8; 16];
-    for (idx, chunk) in hex_only.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in hex_only.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let pair = std::str::from_utf8(chunk)
             .map_err(|e| LakeDiffError::External(format!("invalid UTF-8 in UUID: {e}")))?;
         out[idx] = u8::from_str_radix(pair, 16)
@@ -1372,20 +1372,20 @@ pub(crate) fn parse_blob_str(raw: &str) -> Result<Vec<u8>> {
     {
         return decode_hex_str(hex_body);
     }
-    if trimmed.len() % 2 == 0 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if trimmed.len().is_multiple_of(2) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return decode_hex_str(trimmed);
     }
     Ok(raw.as_bytes().to_vec())
 }
 
 pub(crate) fn decode_hex_str(hex: &str) -> Result<Vec<u8>> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err(LakeDiffError::External(format!(
             "odd-length hex blob `{hex}`"
         )));
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
-    for chunk in hex.as_bytes().chunks_exact(2) {
+    for chunk in hex.as_bytes().as_chunks::<2>().0 {
         let pair = std::str::from_utf8(chunk)
             .map_err(|e| LakeDiffError::External(format!("invalid UTF-8 hex: {e}")))?;
         out.push(
