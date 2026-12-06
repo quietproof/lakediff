@@ -53,10 +53,6 @@ pub(crate) fn arrow_err(err: ArrowError) -> LakeDiffError {
     ))
 }
 
-// ---------------------------------------------------------------------------------------------
-// Batch context
-// ---------------------------------------------------------------------------------------------
-
 /// One scanned batch plus its file/row provenance.
 pub(crate) struct BatchCtx<'a> {
     pub(crate) file_idx: u32,
@@ -118,10 +114,6 @@ fn ree_to_flat<R: RunEndIndexType>(array: &ArrayRef) -> Result<ArrayRef> {
     let values = unwrap_logical(run.values())?;
     arrow_select::take::take(values.as_ref(), &idx, None).map_err(arrow_err)
 }
-
-// ---------------------------------------------------------------------------------------------
-// Exact typed values
-// ---------------------------------------------------------------------------------------------
 
 /// Borrowed, exactly comparable cell value.
 #[derive(Debug, Clone, Copy)]
@@ -460,10 +452,6 @@ fn cmp_nullable(
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Bounded positional samples
-// ---------------------------------------------------------------------------------------------
-
 /// The `MAX_POS_SAMPLES` smallest `(file_idx, row_offset)` violations, independent of the order
 /// in which batches arrive.
 #[derive(Debug, Default)]
@@ -596,10 +584,6 @@ fn trim_decimal_zeros(s: &str) -> &str {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// forbid_regex (airlock)
-// ---------------------------------------------------------------------------------------------
-
 fn build_regex_set(patterns: &[String]) -> Result<RegexSet> {
     RegexSet::new(patterns).map_err(|err| {
         LakeDiffError::InvalidContract(format!("forbid_regex failed to compile: {err}"))
@@ -711,10 +695,6 @@ impl ForbidRegexState {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Conditional rules
-// ---------------------------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PredKind {
     MustBeNull,
@@ -746,6 +726,28 @@ struct PredSlot {
     kind: PredKind,
     failed: u64,
     samples: PosSamples,
+}
+
+/// Count non-null string cells for which `fails` holds and offer them as samples.
+fn offer_failing_strs(
+    array: &dyn Array,
+    slot: &mut PredSlot,
+    redact: bool,
+    pos_of: &dyn Fn(usize) -> (u32, u32),
+    fails: impl Fn(&str) -> bool,
+) {
+    let mut row = 0usize;
+    visit_str_values(array, CellText::Exact, |opt| {
+        let r = row;
+        row += 1;
+        if let Some(s) = opt
+            && fails(s.as_ref())
+        {
+            slot.failed += 1;
+            slot.samples
+                .offer(pos_of(r), None, || (!redact).then(|| cap_text(&s)));
+        }
+    });
 }
 
 /// One `[[conditional_rules]]` entry.
@@ -999,18 +1001,7 @@ impl ConditionalState {
                     }
                 }
                 PredKind::ForbidBlank => {
-                    let mut j = 0usize;
-                    visit_str_values(filtered, CellText::Exact, |opt| {
-                        let r = j;
-                        j += 1;
-                        if let Some(s) = opt
-                            && s.trim().is_empty()
-                        {
-                            slot.failed += 1;
-                            slot.samples
-                                .offer(pos_of(r), None, || (!redact).then(|| cap_text(&s)));
-                        }
-                    });
+                    offer_failing_strs(filtered, slot, redact, &pos_of, |s| s.trim().is_empty());
                 }
                 PredKind::ForbidRegex => {
                     if let Some(set) = &self.forbid {
@@ -1026,34 +1017,12 @@ impl ConditionalState {
                 }
                 PredKind::Regex => {
                     if let Some(re) = &self.regex {
-                        let mut j = 0usize;
-                        visit_str_values(filtered, CellText::Exact, |opt| {
-                            let r = j;
-                            j += 1;
-                            if let Some(s) = opt
-                                && !re.is_match(s.as_ref())
-                            {
-                                slot.failed += 1;
-                                slot.samples
-                                    .offer(pos_of(r), None, || (!redact).then(|| cap_text(&s)));
-                            }
-                        });
+                        offer_failing_strs(filtered, slot, redact, &pos_of, |s| !re.is_match(s));
                     }
                 }
                 PredKind::AllowedValues => {
                     if let Some(set) = &self.allowed {
-                        let mut j = 0usize;
-                        visit_str_values(filtered, CellText::Exact, |opt| {
-                            let r = j;
-                            j += 1;
-                            if let Some(s) = opt
-                                && !set.contains(s.as_ref())
-                            {
-                                slot.failed += 1;
-                                slot.samples
-                                    .offer(pos_of(r), None, || (!redact).then(|| cap_text(&s)));
-                            }
-                        });
+                        offer_failing_strs(filtered, slot, redact, &pos_of, |s| !set.contains(s));
                     }
                 }
                 PredKind::Min | PredKind::Max => {}
@@ -1113,10 +1082,6 @@ impl ConditionalState {
         out
     }
 }
-
-// ---------------------------------------------------------------------------------------------
-// Column comparisons
-// ---------------------------------------------------------------------------------------------
 
 /// Schema-time compatibility of two column types (`None` = comparable).
 pub(crate) fn comparison_incompatibility(
@@ -1235,10 +1200,6 @@ impl ComparisonState {
         res
     }
 }
-
-// ---------------------------------------------------------------------------------------------
-// Freshness / date bounds
-// ---------------------------------------------------------------------------------------------
 
 /// Freshness and date-bound rules for one temporal column. All arithmetic is exact `i128`
 /// epoch nanoseconds; naive timestamps are interpreted as UTC wall clock; dates are midnight UTC.
@@ -1447,10 +1408,6 @@ impl FreshState {
         out
     }
 }
-
-// ---------------------------------------------------------------------------------------------
-// sorted_by
-// ---------------------------------------------------------------------------------------------
 
 struct BatchSummary {
     file_idx: u32,
