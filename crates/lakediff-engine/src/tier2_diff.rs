@@ -55,7 +55,10 @@ use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::file::metadata::PageIndexPolicy;
 use tokio::sync::mpsc;
 
-use crate::diff_export::{DiffParquetWriter, ExportModifiedPair, ExportRemovedRow};
+use crate::diff_export::{
+    DiffParquetWriter, ExportModifiedPair, ExportRemovedRow, build_hydration_requests,
+    index_hydrated,
+};
 use crate::dirty_keys::DirtyKeysWriter;
 use crate::report::{
     AttributionMode, ColumnAttributionDetail, ColumnTransitionSummary, DiffReport, DiffSample,
@@ -5732,30 +5735,6 @@ async fn hydrate_dup_samples(
     Ok(out)
 }
 
-fn build_hydration_requests(locs: &[RowLoc]) -> Vec<HydrationRequest> {
-    if locs.is_empty() {
-        return Vec::new();
-    }
-    let mut by_file: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for loc in locs {
-        by_file
-            .entry(loc.file_idx)
-            .or_default()
-            .push(loc.row_offset);
-    }
-    by_file
-        .into_iter()
-        .map(|(file_idx, mut offsets)| {
-            offsets.sort_unstable();
-            offsets.dedup();
-            HydrationRequest {
-                file_idx,
-                row_offsets: offsets,
-            }
-        })
-        .collect()
-}
-
 async fn hydrate_locs(
     source: &dyn LakeSource,
     locs: &[RowLoc],
@@ -5787,16 +5766,6 @@ fn hydrated_pos(
                 loc.file_idx, loc.row_offset
             ))
         })
-}
-
-fn index_hydrated(batches: &[HydratedBatch]) -> HashMap<(u32, u32), (usize, usize)> {
-    let mut map = HashMap::new();
-    for (b_idx, hb) in batches.iter().enumerate() {
-        for (r_idx, &row_offset) in hb.row_offsets.iter().enumerate() {
-            map.insert((hb.file_idx, row_offset), (b_idx, r_idx));
-        }
-    }
-    map
 }
 
 fn hash_single_column_across_batches(
