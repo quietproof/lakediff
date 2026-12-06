@@ -27,7 +27,7 @@ SARIF_SCHEMA_URL = (
     "Schemata/sarif-schema-2.1.0.json"
 )
 VALID_SUBCOMMANDS = frozenset(
-    {"inspect", "diff", "check", "snapshot", "suite", "init", "import-odcs"}
+    {"inspect", "diff", "check", "snapshot", "suite", "init", "import-odcs", "hash"}
 )
 VALID_OUTCOMES = frozenset({"clean", "finding", "error"})
 
@@ -1997,6 +1997,7 @@ def _load_tier_modules() -> None:
     import test_tier2_boundaries  # noqa: F401
     import test_tier3_pairwise  # noqa: F401
     import test_tier4_scenarios  # noqa: F401
+    import test_tier5_v07  # noqa: F401
 
 
 def run_suite(tier: str, dry_run: bool, filter_substr: str = "") -> int:
@@ -2004,10 +2005,10 @@ def run_suite(tier: str, dry_run: bool, filter_substr: str = "") -> int:
 
     if tier == "all" and not filter_substr:
         all_t = REGISTRY.all_tests()
-        counts = {t: sum(1 for tc in all_t if tc.tier == t) for t in (1, 2, 3, 4)}
-        if counts != {1: 54, 2: 43, 3: 12, 4: 6}:
+        counts = {t: sum(1 for tc in all_t if tc.tier == t) for t in (1, 2, 3, 4, 5)}
+        if counts != {1: 54, 2: 43, 3: 12, 4: 6, 5: 17}:
             raise AssertionError(
-                f"Expected tier counts {{1: 54, 2: 43, 3: 12, 4: 6}}, got {counts}"
+                f"Expected tier counts {{1: 54, 2: 43, 3: 12, 4: 6, 5: 17}}, got {counts}"
             )
 
     selected = REGISTRY.select(tier, filter_substr)
@@ -2076,7 +2077,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="lakediff E2E test harness")
     parser.add_argument(
         "--tier",
-        choices=("1", "2", "3", "4", "all"),
+        choices=("1", "2", "3", "4", "5", "all"),
         default="all",
         help="Tier to execute",
     )

@@ -800,6 +800,11 @@ fn validate_uri_or_path(raw: &str, config: &McpServerConfig) -> std::result::Res
             "URI or path `{trimmed}` rejected: leading `-` is forbidden"
         ));
     }
+    if trimmed.starts_with('@') {
+        return Err(format!(
+            "URI or path `{trimmed}` rejected: `@file-list` indirection is not allowed over MCP (each listed file would bypass --allow-root containment)"
+        ));
+    }
 
     let parsed = SourceUri::parse(trimmed)
         .map_err(|err| format!("URI or path `{trimmed}` rejected: {err}"))?;

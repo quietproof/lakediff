@@ -11,6 +11,7 @@ pub(crate) fn render(payload: &ReportPayload) -> Result<String> {
         ReportPayload::Snapshot(report) => serde_json::to_string_pretty(report),
         ReportPayload::Suite(report) => serde_json::to_string_pretty(report),
         ReportPayload::Init(report) => serde_json::to_string_pretty(report),
+        ReportPayload::Hash(report) => serde_json::to_string_pretty(report),
     };
     serialized
         .map_err(|err| LakeDiffError::External(format!("failed to serialize JSON report: {err}")))

@@ -6,7 +6,7 @@ use lakediff_core::vector_drift::StitchingStatus;
 use lakediff_engine::InitReport;
 use lakediff_engine::report::{
     AttributionMode, CheckReport, ColumnTransitionSummary, DiffReport, ExitOutcome, Finding,
-    InspectReport, MetaDiffReport, MetadataDiffEntry, RuleResult, SampleKind, Severity,
+    HashReport, InspectReport, MetaDiffReport, MetadataDiffEntry, RuleResult, SampleKind, Severity,
     SnapshotReport, SuiteReport, SuiteTableStatus,
 };
 use lakediff_source::StatsStatus;
@@ -26,6 +26,7 @@ pub(crate) fn render(payload: &ReportPayload) -> String {
         ReportPayload::Snapshot(r) => render_snapshot(r),
         ReportPayload::Suite(r) => render_suite(r),
         ReportPayload::Init(r) => render_init(r),
+        ReportPayload::Hash(r) => render_hash(r),
     }
 }
 
@@ -607,6 +608,23 @@ fn render_diff(r: &DiffReport) -> String {
             format!("{path} ({} rows)", r.exported_diff_rows),
         ]);
     }
+    if let Some(path) = &r.dirty_keys_path {
+        summary_rows.push(vec![
+            "Dirty Keys".to_owned(),
+            format!("{path} ({} keys)", r.dirty_key_count.unwrap_or(0)),
+        ]);
+    }
+    for (label, samples) in [
+        ("Left Duplicate Keys", &r.left_duplicate_pk_samples),
+        ("Right Duplicate Keys", &r.right_duplicate_pk_samples),
+    ] {
+        if !samples.is_empty() {
+            summary_rows.push(vec![
+                label.to_owned(),
+                super::duplicate_sample_lines(samples).join("; "),
+            ]);
+        }
+    }
     if let Some(path) = &r.triage_pack_path {
         summary_rows.push(vec![
             "Triage Pack".to_owned(),
@@ -786,6 +804,38 @@ fn render_diff(r: &DiffReport) -> String {
     append_expect_results(&mut out, &r.expect_results);
     append_shapley_attributions(&mut out, &r.shapley_attributions);
     append_transition_matrix(&mut out, &r.transition_matrix);
+    append_findings(&mut out, &r.findings);
+    out
+}
+
+fn render_hash(r: &HashReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "## LakeDiff Hash: `{}`\n", escape_inline_code(&r.uri));
+    let mut rows = vec![
+        vec!["Format".to_owned(), r.format_version.clone()],
+        vec!["Digest (BLAKE3)".to_owned(), r.digest_blake3.clone()],
+        vec!["Schema Digest".to_owned(), r.schema_digest.clone()],
+        vec!["Rows".to_owned(), r.row_count.to_string()],
+        vec!["Files".to_owned(), r.files_hashed.to_string()],
+        vec![
+            "Columns".to_owned(),
+            r.columns
+                .iter()
+                .map(|c| format!("{} ({})", c.name, c.canonical_type))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ],
+    ];
+    if let Some(mem_limit) =
+        format_memory_limit(r.memory_limit_resolved_bytes, &r.memory_limit_source)
+    {
+        rows.push(vec!["Memory Limit".to_owned(), mem_limit]);
+    }
+    rows.push(vec![
+        "Outcome".to_owned(),
+        fmt_outcome(r.outcome).to_owned(),
+    ]);
+    out.push_str(&format_md_table(&["Metric", "Value"], &rows));
     append_findings(&mut out, &r.findings);
     out
 }

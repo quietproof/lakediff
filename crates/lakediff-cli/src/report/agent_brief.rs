@@ -237,6 +237,16 @@ fn build_brief(payload: &ReportPayload) -> AgentBrief {
                 ),
             )
         }
+        ReportPayload::Hash(r) => (
+            "hash",
+            format!(
+                "hash {}: {} rows, {} files, digest_blake3={}",
+                sanitize_display(&r.uri),
+                r.row_count,
+                r.files_hashed,
+                sanitize_display(&r.digest_blake3),
+            ),
+        ),
         ReportPayload::Init(r) => {
             collect_hazards_from_findings(&r.findings, &mut hazards);
             for tbl in &r.tables {

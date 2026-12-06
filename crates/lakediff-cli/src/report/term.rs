@@ -6,7 +6,7 @@ use lakediff_core::vector_drift::StitchingStatus;
 use lakediff_engine::InitReport;
 use lakediff_engine::report::{
     AttributionMode, CheckReport, ColumnTransitionSummary, DiffReport, ExitOutcome, Finding,
-    InspectReport, MetaDiffReport, MetadataDiffEntry, RuleResult, SampleKind, Severity,
+    HashReport, InspectReport, MetaDiffReport, MetadataDiffEntry, RuleResult, SampleKind, Severity,
     SnapshotReport, SuiteReport, SuiteTableStatus,
 };
 use lakediff_source::StatsStatus;
@@ -26,6 +26,7 @@ pub(crate) fn render(payload: &ReportPayload) -> String {
         ReportPayload::Snapshot(r) => render_snapshot(r),
         ReportPayload::Suite(r) => render_suite(r),
         ReportPayload::Init(r) => render_init(r),
+        ReportPayload::Hash(r) => render_hash(r),
     }
 }
 
@@ -625,6 +626,26 @@ fn render_diff(r: &DiffReport) -> String {
     if r.within_tolerance_rows > 0 {
         let _ = writeln!(out, "Within Tolerance: {} rows", r.within_tolerance_rows);
     }
+    if let Some(path) = &r.dirty_keys_path {
+        let _ = writeln!(
+            out,
+            "Dirty Keys: {} ({} keys)",
+            sanitize_display(path),
+            r.dirty_key_count.unwrap_or(0)
+        );
+    }
+    for (side, samples) in [
+        ("Left", &r.left_duplicate_pk_samples),
+        ("Right", &r.right_duplicate_pk_samples),
+    ] {
+        if !samples.is_empty() {
+            let _ = writeln!(
+                out,
+                "{side} Duplicate Keys: {}",
+                super::duplicate_sample_lines(samples).join("; ")
+            );
+        }
+    }
     if let Some(path) = &r.exported_diff_path {
         let _ = writeln!(
             out,
@@ -884,6 +905,33 @@ fn render_snapshot(r: &SnapshotReport) -> String {
     out
 }
 
+fn render_hash(r: &HashReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Hash: {}", sanitize_display(&r.uri));
+    let _ = writeln!(
+        out,
+        "Format: {} | Files: {} | Rows: {} | Columns: {} | Outcome: {}",
+        sanitize_display(&r.format_version),
+        r.files_hashed,
+        r.row_count,
+        r.columns.len(),
+        fmt_outcome(r.outcome)
+    );
+    let _ = writeln!(
+        out,
+        "Digest (BLAKE3): {}",
+        sanitize_display(&r.digest_blake3)
+    );
+    let _ = writeln!(out, "Schema Digest: {}", sanitize_display(&r.schema_digest));
+    if let Some(mem_limit) =
+        format_memory_limit(r.memory_limit_resolved_bytes, &r.memory_limit_source)
+    {
+        let _ = writeln!(out, "Memory Limit: {mem_limit}");
+    }
+    append_findings(&mut out, &r.findings);
+    out
+}
+
 fn render_suite(r: &SuiteReport) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -962,6 +1010,40 @@ fn render_suite(r: &SuiteReport) -> String {
             ],
             &rows,
         ));
+    }
+
+    if r.tables_skipped > 0 {
+        let _ = writeln!(out, "\nSkipped (identical inputs): {}", r.tables_skipped);
+    }
+    let dirty: Vec<&lakediff_engine::report::SuiteTableReport> = r
+        .tables
+        .iter()
+        .filter(|t| t.dirty_keys_path.is_some())
+        .collect();
+    if !dirty.is_empty() {
+        out.push_str("\nDirty Keys:\n");
+        for t in dirty {
+            let _ = writeln!(
+                out,
+                "- {}: {} ({} keys)",
+                sanitize_display(&t.name),
+                sanitize_display(t.dirty_keys_path.as_deref().unwrap_or("-")),
+                t.dirty_key_count.unwrap_or(0)
+            );
+        }
+    }
+    if !r.failures.is_empty() {
+        out.push_str("\nFailures:\n");
+        for f in &r.failures {
+            let _ = writeln!(
+                out,
+                "- {} [{}] {}: {}",
+                sanitize_display(&f.table),
+                sanitize_display(&f.kind),
+                sanitize_display(&f.rule_id),
+                sanitize_display(&f.message)
+            );
+        }
     }
 
     let errored_tables: Vec<(&str, &str)> = r

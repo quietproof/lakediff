@@ -126,6 +126,11 @@ key = ["id"]
         budget: Arc::clone(&budget),
         resolved_limit_bytes: budget.total_bytes(),
         resolved_limit_source: "default".to_owned(),
+        write_dirty_keys_dir: None,
+        dirty_keys_format: lakediff_engine::dirty_keys::DirtyKeysFormat::Parquet,
+        jobs: 1,
+        per_table_memory_limit: None,
+        as_of: None,
     };
 
     let rep = run_suite(

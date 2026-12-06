@@ -8,9 +8,9 @@ use lakediff_core::Result;
 use lakediff_core::drift::DriftStatus;
 use lakediff_core::shapley::{ShapleyMetric, SliceAttributionResult};
 use lakediff_engine::report::{
-    CheckReport, DiffReport, ExitOutcome, Finding, InspectReport, MetaDiffReport,
-    MetadataDiffEntry, RuleResult, SnapshotReport, SuiteReport, TransitionPair, VectorDiffSummary,
-    VectorDriftReport,
+    CheckReport, DiffReport, DuplicateKeySample, ExitOutcome, Finding, HashReport, InspectReport,
+    MetaDiffReport, MetadataDiffEntry, RuleResult, SnapshotReport, SuiteReport, TransitionPair,
+    VectorDiffSummary, VectorDriftReport,
 };
 use lakediff_engine::{InitReport, InitTableSuggestion};
 
@@ -26,6 +26,7 @@ pub(crate) enum ReportPayload {
     Snapshot(SnapshotReport),
     Suite(Box<SuiteReport>),
     Init(Box<InitReport>),
+    Hash(Box<HashReport>),
 }
 
 impl ReportPayload {
@@ -38,6 +39,7 @@ impl ReportPayload {
             Self::Snapshot(r) => r.outcome,
             Self::Suite(r) => r.outcome,
             Self::Init(r) => r.outcome,
+            Self::Hash(r) => r.outcome,
         }
     }
 
@@ -50,6 +52,7 @@ impl ReportPayload {
             Self::Snapshot(r) => &r.findings,
             Self::Suite(r) => &r.findings,
             Self::Init(r) => &r.findings,
+            Self::Hash(r) => &r.findings,
         }
     }
 
@@ -62,6 +65,7 @@ impl ReportPayload {
             Self::Snapshot(r) => &r.source_uri,
             Self::Suite(r) => &r.right_root,
             Self::Init(r) => &r.target_uri,
+            Self::Hash(r) => &r.uri,
         }
     }
 }
@@ -127,6 +131,21 @@ pub(crate) fn render(payload: &ReportPayload, format: OutputFormat) -> Result<St
         OutputFormat::Sarif => sarif::render(payload),
         OutputFormat::AgentBrief => agent_brief::render(payload),
     }
+}
+
+/// Compact `{"k": v, ...} x count` rendering of duplicate key samples (values are exact JSON).
+pub(super) fn duplicate_sample_lines(samples: &[DuplicateKeySample]) -> Vec<String> {
+    samples
+        .iter()
+        .map(|s| {
+            let key = if s.key.0.is_empty() {
+                s.pk_hash.clone().unwrap_or_else(|| "?".to_owned())
+            } else {
+                serde_json::to_string(&s.key).unwrap_or_default()
+            };
+            format!("{} x{}", sanitize_display(&key), s.count)
+        })
+        .collect()
 }
 
 pub(super) fn fmt_yes_no(v: bool) -> &'static str {

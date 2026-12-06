@@ -15,7 +15,7 @@ Usage: tests/e2e/run_e2e.sh [OPTIONS]
 Opaque-box E2E test runner for lakediff (Milestone 2).
 
 Options:
-  --tier <1|2|3|4|all>   Test tier to run (default: all)
+  --tier <1|2|3|4|5|all>   Test tier to run (default: all)
   --dry-run, --self-test Run linters, type checks, fixture builders, and DuckDB
                          SQL oracles without requiring or invoking lakediff
   --filter <substring>   Only run tests whose ID or description contains substring
@@ -27,7 +27,7 @@ while [[ $# -gt 0 ]]; do
 	case "$1" in
 	--tier)
 		if [[ $# -lt 2 ]]; then
-			echo "error: --tier requires an argument (1|2|3|4|all)" >&2
+			echo "error: --tier requires an argument (1|2|3|4|5|all)" >&2
 			exit 2
 		fi
 		TIER="$2"
@@ -58,7 +58,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$TIER" in
-1 | 2 | 3 | 4 | all) ;;
+1 | 2 | 3 | 4 | 5 | all) ;;
 *)
 	echo "error: invalid --tier '$TIER' (expected 1, 2, 3, 4, or all)" >&2
 	exit 2

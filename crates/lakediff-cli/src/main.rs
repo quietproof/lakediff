@@ -13,6 +13,7 @@ use lakediff_core::contract::Contract;
 use lakediff_core::drift::DriftStatus;
 use lakediff_core::expect::DiffExpectation;
 use lakediff_core::schema::SchemaCompat;
+use lakediff_core::temporal::AsOf;
 use lakediff_core::vector_drift::VectorSpec;
 use lakediff_core::{LakeDiffError, MemoryBudget, Result};
 use lakediff_engine::report::{CheckReport, DiffReport, ExitOutcome, MaxDiffThreshold};
@@ -20,7 +21,10 @@ use lakediff_engine::{
     BaselineInput, CheckOptions, DiffOptions, InitOptions, MetaDiffOptions, SnapshotOptions,
     SuiteConfig, SuiteRunOptions, run_suite,
 };
-use lakediff_source::{StatsStatus, open_source, resolve_snapshot_shorthand};
+use lakediff_source::{
+    LakeSource, SourceUri, StatsStatus, open_source, open_source_files, open_source_spec,
+    parse_delta_uri, resolve_snapshot_shorthand,
+};
 
 use crate::cli::{
     Cli, CliAttributionMode, CliOnDupPolicy, CliSchemaMode, Command, DiffCliArgs, OutputFormat,
@@ -71,6 +75,10 @@ async fn run(cli: Cli) -> Result<u8> {
             let DiffCliArgs {
                 left_uri,
                 right_uri,
+                left_files,
+                right_files,
+                write_dirty_keys,
+                duplicate_sample_limit,
                 against,
                 key,
                 meta_only,
@@ -104,6 +112,10 @@ async fn run(cli: Cli) -> Result<u8> {
             let payload = run_diff(DiffArgs {
                 left_uri,
                 right_uri,
+                left_files,
+                right_files,
+                write_dirty_keys,
+                duplicate_sample_limit,
                 against,
                 key,
                 meta_only,
@@ -148,7 +160,7 @@ async fn run(cli: Cli) -> Result<u8> {
             let resolved = MemoryBudget::resolve_memory_limit_with_source(&memory_limit)?;
             let budget = Arc::new(MemoryBudget::new(resolved.bytes));
             let key = normalize_keys(key)?;
-            let source = open_source(&uri).await?;
+            let source = open_source_spec(&uri).await?;
             let effective_ignore = if select.is_empty() {
                 ignore_columns
             } else {
@@ -176,6 +188,8 @@ async fn run(cli: Cli) -> Result<u8> {
         }
         Command::Check {
             uri,
+            files,
+            as_of,
             contract,
             object,
             baseline,
@@ -189,7 +203,8 @@ async fn run(cli: Cli) -> Result<u8> {
             let resolved = MemoryBudget::resolve_memory_limit_with_source(&memory_limit)?;
             let budget = Arc::new(MemoryBudget::new(resolved.bytes));
             let vector_columns = parse_vector_columns(&vector_columns)?;
-            let source = open_source(&uri).await?;
+            let as_of = as_of.as_deref().map(AsOf::parse).transpose()?;
+            let source = open_dataset(uri.as_deref(), &files, "check", "<URI>", "--file").await?;
             let baseline_input = match baseline {
                 Some(b) if is_local_json_profile(&b) => {
                     Some(BaselineInput::ProfileFile(PathBuf::from(b)))
@@ -198,7 +213,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 None => None,
             };
             let opts = CheckOptions {
-                as_of: None,
+                as_of,
                 precomputed_duplicates: None,
                 contract_path: contract,
                 contract_object: object,
@@ -220,10 +235,21 @@ async fn run(cli: Cli) -> Result<u8> {
             strict,
             fail_fast,
             write_diff_dir,
+            write_dirty_keys_dir,
+            dirty_keys_format,
+            jobs,
+            per_table_memory_limit,
+            as_of,
             format,
             report,
         } => {
             let suite_config = SuiteConfig::from_file(&config)?;
+            let jobs = parse_jobs(&jobs)?;
+            let per_table_memory_limit = per_table_memory_limit
+                .as_deref()
+                .map(|raw| MemoryBudget::resolve_memory_limit_with_source(raw).map(|r| r.bytes))
+                .transpose()?;
+            let as_of = as_of.as_deref().map(AsOf::parse).transpose()?;
             let effective_limit = memory_limit
                 .as_deref()
                 .or(suite_config.defaults.memory_limit.as_deref())
@@ -239,12 +265,45 @@ async fn run(cli: Cli) -> Result<u8> {
                 budget,
                 resolved_limit_bytes: resolved.bytes,
                 resolved_limit_source: resolved.source.as_str().to_owned(),
+                write_dirty_keys_dir,
+                dirty_keys_format: dirty_keys_format.into(),
+                jobs,
+                per_table_memory_limit,
+                as_of,
             };
             let effective_strict = strict || suite_config.defaults.strict.unwrap_or(false);
             let suite_report = run_suite(&left_dir, &right_dir, &suite_config, &suite_opts).await?;
             (
                 ReportPayload::Suite(Box::new(suite_report)),
                 effective_strict,
+                format,
+                report,
+            )
+        }
+        Command::Hash {
+            uri,
+            files,
+            ignore_columns,
+            select,
+            memory_limit,
+            format,
+            report,
+        } => {
+            let resolved = MemoryBudget::resolve_memory_limit_with_source(&memory_limit)?;
+            let budget = Arc::new(MemoryBudget::new(resolved.bytes));
+            let source = open_dataset(uri.as_deref(), &files, "hash", "<URI>", "--file").await?;
+            let opts = lakediff_engine::multiset_hash::HashOptions {
+                budget,
+                ignore_columns,
+                select_columns: select,
+            };
+            let mut hash_report =
+                lakediff_engine::multiset_hash::hash_dataset(source.as_ref(), &opts).await?;
+            hash_report.memory_limit_resolved_bytes = resolved.bytes;
+            hash_report.memory_limit_source = resolved.source.as_str().to_owned();
+            (
+                ReportPayload::Hash(Box::new(hash_report)),
+                false,
                 format,
                 report,
             )
@@ -310,8 +369,12 @@ async fn run(cli: Cli) -> Result<u8> {
 }
 
 struct DiffArgs {
-    left_uri: String,
+    left_uri: Option<String>,
     right_uri: Option<String>,
+    left_files: Vec<String>,
+    right_files: Vec<String>,
+    write_dirty_keys: Option<PathBuf>,
+    duplicate_sample_limit: usize,
     against: Option<PathBuf>,
     key: Vec<String>,
     meta_only: bool,
@@ -341,6 +404,55 @@ struct DiffArgs {
     triage_limit: usize,
 }
 
+/// Parse `--jobs <N|auto>` (`auto` = available CPU parallelism).
+fn parse_jobs(raw: &str) -> Result<usize> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get));
+    }
+    match trimmed.parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err(LakeDiffError::InvalidContract(format!(
+            "invalid --jobs `{raw}`: expected an integer >= 1 or `auto`"
+        ))),
+    }
+}
+
+/// Open one dataset from either a positional URI (`@list.txt` = explicit file list) or a
+/// repeated explicit-file flag; exactly one of the two must be given.
+async fn open_dataset(
+    uri: Option<&str>,
+    files: &[String],
+    command: &str,
+    positional: &str,
+    flag: &str,
+) -> Result<Box<dyn LakeSource>> {
+    match (uri, files.is_empty()) {
+        (Some(u), true) => open_source_spec(u).await,
+        (None, false) => open_source_files(format!("{} files", files.len()), files).await,
+        (Some(_), false) => Err(LakeDiffError::InvalidContract(format!(
+            "{command}: pass either {positional} or {flag}, not both"
+        ))),
+        (None, true) => Err(LakeDiffError::InvalidContract(format!(
+            "{command} requires {positional} or {flag} <PATH>"
+        ))),
+    }
+}
+
+/// `@x` as a right URI is DuckLake/Delta snapshot shorthand when the left side is versioned,
+/// otherwise an explicit file list.
+fn resolve_right_spec(left: &str, right: &str) -> Result<String> {
+    let trimmed = right.trim();
+    if trimmed.starts_with('@') {
+        let versioned = parse_delta_uri(left).ok().flatten().is_some()
+            || matches!(SourceUri::parse(left), Ok(SourceUri::DuckLake { .. }));
+        if !versioned {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    resolve_snapshot_shorthand(left, trimmed)
+}
+
 fn parse_vector_columns(raw: &[String]) -> Result<Vec<VectorSpec>> {
     raw.iter().map(|entry| VectorSpec::parse(entry)).collect()
 }
@@ -348,7 +460,7 @@ fn parse_vector_columns(raw: &[String]) -> Result<Vec<VectorSpec>> {
 async fn run_diff(args: DiffArgs) -> Result<ReportPayload> {
     let resolved = MemoryBudget::resolve_memory_limit_with_source(&args.memory_limit)?;
     let budget = Arc::new(MemoryBudget::new(resolved.bytes));
-    let key = normalize_keys(args.key)?;
+    let key = normalize_keys(args.key.clone())?;
     let renames = parse_renames(&args.renames)?;
     let vector_columns = parse_vector_columns(&args.vector_columns)?;
     let max_diff = args
@@ -357,29 +469,30 @@ async fn run_diff(args: DiffArgs) -> Result<ReportPayload> {
         .map(MaxDiffThreshold::parse)
         .transpose()?;
 
+    if args.write_dirty_keys.is_some() && (args.keyless || args.meta_only) {
+        return Err(LakeDiffError::InvalidContract(format!(
+            "--write-dirty-keys requires a keyed row-level diff and cannot be combined with {}",
+            if args.keyless {
+                "--keyless"
+            } else {
+                "--meta-only"
+            }
+        )));
+    }
+
     if args.meta_only {
         if args.expect.is_some() {
             return Err(LakeDiffError::Unsupported(
                 "--expect is not supported with --meta-only".to_owned(),
             ));
         }
-        let right = match (args.right_uri, args.against) {
-            (_, Some(_)) => {
-                return Err(LakeDiffError::Unsupported(
-                    "--against snapshot comparison is not supported with --meta-only; pass <right_uri>"
-                        .to_owned(),
-                ));
-            }
-            (Some(r), None) => resolve_snapshot_shorthand(&args.left_uri, &r)?,
-            (None, None) => {
-                return Err(LakeDiffError::InvalidContract(
-                    "diff requires <right_uri>".to_owned(),
-                ));
-            }
-        };
-        let (left_res, right_res) = tokio::join!(open_source(&args.left_uri), open_source(&right));
-        let left_src = left_res?;
-        let right_src = right_res?;
+        if args.against.is_some() {
+            return Err(LakeDiffError::Unsupported(
+                "--against snapshot comparison is not supported with --meta-only; pass <right_uri>"
+                    .to_owned(),
+            ));
+        }
+        let (left_src, right_src) = open_diff_pair(&args).await?;
         let opts = MetaDiffOptions {
             schema_mode: args.schema_mode.into(),
             ignore_columns: args.ignore_columns,
@@ -401,8 +514,8 @@ async fn run_diff(args: DiffArgs) -> Result<ReportPayload> {
     let mut opts = DiffOptions::with_budget(budget);
     opts.key_columns = key;
     opts.schema_mode = args.schema_mode.into();
-    opts.ignore_columns = args.ignore_columns;
-    opts.select_columns = args.select;
+    opts.ignore_columns = args.ignore_columns.clone();
+    opts.select_columns = args.select.clone();
     opts.renames = renames;
     opts.coerce_naive_utc = args.coerce_naive_utc;
     opts.strict = args.strict;
@@ -415,44 +528,82 @@ async fn run_diff(args: DiffArgs) -> Result<ReportPayload> {
     opts.attribution_exact = matches!(args.attribution, Some(CliAttributionMode::Exact));
     opts.float_abs_tol = args.float_tol;
     opts.float_rel_tol = args.rel_tol;
-    opts.write_diff = args.write_diff;
+    opts.write_diff = args.write_diff.clone();
+    opts.write_dirty_keys = args.write_dirty_keys.clone();
+    opts.duplicate_sample_limit = args.duplicate_sample_limit;
     opts.disable_content_pruning = args.no_content_prune;
     opts.keyless = args.keyless;
     opts.vector_columns = vector_columns;
     opts.min_cosine = args.min_cosine;
     opts.norm_tol = args.norm_tol;
-    opts.write_triage_pack = args.write_triage_pack;
+    opts.write_triage_pack = args.write_triage_pack.clone();
     opts.triage_limit = args.triage_limit;
 
-    let mut diff_report = match (args.right_uri, args.against) {
-        (Some(_), Some(_)) => {
+    let mut diff_report = if let Some(snap_path) = args.against.clone() {
+        if args.right_uri.is_some() {
             return Err(LakeDiffError::InvalidContract(
                 "cannot specify both <right_uri> and --against".to_owned(),
             ));
         }
-        (None, None) => {
+        if !args.left_files.is_empty() {
             return Err(LakeDiffError::InvalidContract(
-                "diff requires <right_uri> or --against <file.snap>".to_owned(),
+                "--left-file is not used with --against; pass the target dataset as <left_uri> or --right-file".to_owned(),
             ));
         }
-        (Some(r_uri), None) => {
-            let resolved_right = resolve_snapshot_shorthand(&args.left_uri, &r_uri)?;
-            let (left_res, right_res) =
-                tokio::join!(open_source(&args.left_uri), open_source(&resolved_right));
-            let left_src = left_res?;
-            let right_src = right_res?;
-            lakediff_engine::tier2_diff(Some(left_src.as_ref()), right_src.as_ref(), &opts).await?
-        }
-        (None, Some(snap_path)) => {
-            // In `--against` mode, positional <left_uri> is the target dataset URI.
-            let right_src = open_source(&args.left_uri).await?;
-            opts.against_snap = Some(snap_path);
-            lakediff_engine::tier2_diff(None, right_src.as_ref(), &opts).await?
-        }
+        // In `--against` mode, positional <left_uri> (or --right-file) is the target dataset.
+        let right_src = open_dataset(
+            args.left_uri.as_deref(),
+            &args.right_files,
+            "diff --against",
+            "<left_uri>",
+            "--right-file",
+        )
+        .await?;
+        opts.against_snap = Some(snap_path);
+        lakediff_engine::tier2_diff(None, right_src.as_ref(), &opts).await?
+    } else {
+        let (left_src, right_src) = open_diff_pair(&args).await?;
+        lakediff_engine::tier2_diff(Some(left_src.as_ref()), right_src.as_ref(), &opts).await?
     };
     diff_report.memory_limit_resolved_bytes = resolved.bytes;
     diff_report.memory_limit_source = resolved.source.as_str().to_owned();
     Ok(ReportPayload::Diff(Box::new(diff_report)))
+}
+
+/// Open the left/right datasets of a two-sided diff from URIs, `@lists`, or explicit files.
+async fn open_diff_pair(args: &DiffArgs) -> Result<(Box<dyn LakeSource>, Box<dyn LakeSource>)> {
+    let right_spec = match (&args.left_uri, &args.right_uri) {
+        (Some(l), Some(r)) => Some(resolve_right_spec(l, r)?),
+        (None, Some(r)) => Some(r.trim().to_owned()),
+        (_, None) => None,
+    };
+    if args.left_uri.is_none() && args.left_files.is_empty() {
+        return Err(LakeDiffError::InvalidContract(
+            "diff requires <left_uri> or --left-file <PATH>".to_owned(),
+        ));
+    }
+    if right_spec.is_none() && args.right_files.is_empty() {
+        return Err(LakeDiffError::InvalidContract(
+            "diff requires <right_uri> or --against <file.snap>".to_owned(),
+        ));
+    }
+    let (left_res, right_res) = tokio::join!(
+        open_dataset(
+            args.left_uri.as_deref(),
+            &args.left_files,
+            "diff",
+            "<left_uri>",
+            "--left-file"
+        ),
+        open_dataset(
+            right_spec.as_deref(),
+            &args.right_files,
+            "diff",
+            "<right_uri>",
+            "--right-file"
+        ),
+    );
+    Ok((left_res?, right_res?))
 }
 
 fn emit_report(
@@ -523,7 +674,7 @@ fn has_strict_uncertainty(payload: &ReportPayload) -> bool {
         }
         ReportPayload::Diff(r) => diff_has_strict_uncertainty(r),
         ReportPayload::Check(r) => check_has_strict_uncertainty(r),
-        ReportPayload::Snapshot(_) | ReportPayload::Init(_) => false,
+        ReportPayload::Snapshot(_) | ReportPayload::Init(_) | ReportPayload::Hash(_) => false,
         ReportPayload::Suite(r) => r.tables.iter().any(|t| {
             t.diff_report
                 .as_deref()

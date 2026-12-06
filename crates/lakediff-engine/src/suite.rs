@@ -215,28 +215,30 @@ impl SuiteConfig {
     ) -> Vec<(String, Option<PathBuf>)> {
         let mut out = Vec::with_capacity(self.tables.len() * 3);
         for table in &self.tables {
-            let mut push = |root: &str, rel: &str| {
-                out.push((join_root_and_path(root, rel), Some(PathBuf::from(rel))));
-            };
+            let mut entries: Vec<(&str, &str, bool)> = Vec::new();
             if let Some(snap) = table.left_snapshot.as_deref() {
-                push(left_root, snap);
+                entries.push((left_root, snap, true));
             } else if let Some(files) = &table.left_files {
-                for f in files {
-                    push(left_root, f);
-                }
+                entries.extend(files.iter().map(|f| (left_root, f.as_str(), true)));
             } else if let Some(left_rel) = table.left_path.as_deref() {
-                push(left_root, left_rel);
+                entries.push((left_root, left_rel, false));
             } else if !table.path.trim().is_empty() {
-                push(left_root, &table.path);
+                entries.push((left_root, table.path.as_str(), false));
             }
             if let Some(files) = &table.right_files {
-                for f in files {
-                    push(right_root, f);
-                }
+                entries.extend(files.iter().map(|f| (right_root, f.as_str(), true)));
             } else if let Some(right_rel) = table.right_path.as_deref() {
-                push(right_root, right_rel);
+                entries.push((right_root, right_rel, false));
             } else if !table.path.trim().is_empty() {
-                push(right_root, &table.path);
+                entries.push((right_root, table.path.as_str(), false));
+            }
+            for (root, rel, allow_abs) in entries {
+                let resolved = if allow_abs {
+                    join_root_or_abs(root, rel)
+                } else {
+                    join_root_and_path(root, rel)
+                };
+                out.push((resolved, Some(PathBuf::from(rel))));
             }
             if let Some(contract_ref) = &table.contract {
                 let resolved = resolve_contract_path(config_path, contract_ref);
@@ -886,7 +888,7 @@ fn files_display(root: &str, files: &[String]) -> String {
 
 fn resolve_left_input(root: &str, table: &SuiteTableConfig) -> Option<SideInput> {
     if let Some(snap) = table.left_snapshot.as_deref() {
-        return Some(SideInput::Snapshot(join_root_and_path(root, snap)));
+        return Some(SideInput::Snapshot(join_root_or_abs(root, snap)));
     }
     if let Some(files) = &table.left_files {
         let resolved: Vec<String> = files.iter().map(|f| join_root_or_abs(root, f)).collect();
@@ -2116,6 +2118,11 @@ contract = "contracts/min_rows.toml"
             write_diff_dir: Some(diff_dir.clone()),
             resolved_limit_bytes: budget.total_bytes(),
             resolved_limit_source: "fallback_default".to_owned(),
+            write_dirty_keys_dir: None,
+            dirty_keys_format: crate::dirty_keys::DirtyKeysFormat::Parquet,
+            jobs: 1,
+            per_table_memory_limit: None,
+            as_of: None,
             budget,
         };
 
@@ -2231,6 +2238,11 @@ key = ["nonexistent_col"]
             write_diff_dir: None,
             resolved_limit_bytes: budget.total_bytes(),
             resolved_limit_source: "fallback_default".to_owned(),
+            write_dirty_keys_dir: None,
+            dirty_keys_format: crate::dirty_keys::DirtyKeysFormat::Parquet,
+            jobs: 1,
+            per_table_memory_limit: None,
+            as_of: None,
             budget,
         };
 
@@ -2418,6 +2430,11 @@ max_added_pct = 0.0
             write_diff_dir: None,
             resolved_limit_bytes: budget.total_bytes(),
             resolved_limit_source: "fallback_default".to_owned(),
+            write_dirty_keys_dir: None,
+            dirty_keys_format: crate::dirty_keys::DirtyKeysFormat::Parquet,
+            jobs: 1,
+            per_table_memory_limit: None,
+            as_of: None,
             budget,
         };
 
@@ -2479,6 +2496,11 @@ key = ["id"]
             write_diff_dir: None,
             resolved_limit_bytes: budget.total_bytes(),
             resolved_limit_source: "fallback_default".to_owned(),
+            write_dirty_keys_dir: None,
+            dirty_keys_format: crate::dirty_keys::DirtyKeysFormat::Parquet,
+            jobs: 1,
+            per_table_memory_limit: None,
+            as_of: None,
             budget: Arc::clone(&budget),
         };
 
@@ -2578,6 +2600,11 @@ key = ["id"]
                 budget: Arc::new(MemoryBudget::default()),
                 resolved_limit_bytes: 64 * 1024 * 1024,
                 resolved_limit_source: "test".to_owned(),
+                write_dirty_keys_dir: None,
+                dirty_keys_format: crate::dirty_keys::DirtyKeysFormat::Parquet,
+                jobs: 1,
+                per_table_memory_limit: None,
+                as_of: None,
             },
         )
         .await
@@ -2654,6 +2681,11 @@ contract = "contracts/drop.toml"
             write_diff_dir: None,
             resolved_limit_bytes: budget.total_bytes(),
             resolved_limit_source: "test".to_owned(),
+            write_dirty_keys_dir: None,
+            dirty_keys_format: crate::dirty_keys::DirtyKeysFormat::Parquet,
+            jobs: 1,
+            per_table_memory_limit: None,
+            as_of: None,
             budget,
         };
 
@@ -2720,6 +2752,11 @@ contract = "contracts/drift.toml"
             write_diff_dir: None,
             resolved_limit_bytes: budget.total_bytes(),
             resolved_limit_source: "test".to_owned(),
+            write_dirty_keys_dir: None,
+            dirty_keys_format: crate::dirty_keys::DirtyKeysFormat::Parquet,
+            jobs: 1,
+            per_table_memory_limit: None,
+            as_of: None,
             budget,
         };
 
@@ -2798,6 +2835,11 @@ key = ["id"]
             write_diff_dir: None,
             resolved_limit_bytes: budget.total_bytes(),
             resolved_limit_source: "test".to_owned(),
+            write_dirty_keys_dir: None,
+            dirty_keys_format: crate::dirty_keys::DirtyKeysFormat::Parquet,
+            jobs: 1,
+            per_table_memory_limit: None,
+            as_of: None,
             budget,
         };
 
@@ -2880,6 +2922,11 @@ contract = "contracts/ro.toml"
             write_diff_dir: None,
             resolved_limit_bytes: budget.total_bytes(),
             resolved_limit_source: "test".to_owned(),
+            write_dirty_keys_dir: None,
+            dirty_keys_format: crate::dirty_keys::DirtyKeysFormat::Parquet,
+            jobs: 1,
+            per_table_memory_limit: None,
+            as_of: None,
             budget,
         };
 
@@ -2955,6 +3002,11 @@ contract = "contracts/new_tbl.toml"
             write_diff_dir: None,
             resolved_limit_bytes: budget.total_bytes(),
             resolved_limit_source: "test".to_owned(),
+            write_dirty_keys_dir: None,
+            dirty_keys_format: crate::dirty_keys::DirtyKeysFormat::Parquet,
+            jobs: 1,
+            per_table_memory_limit: None,
+            as_of: None,
             budget,
         };
 

@@ -63,6 +63,21 @@ impl From<CliOnDupPolicy> for OnDupPolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliDirtyKeysFormat {
+    Parquet,
+    Ndjson,
+}
+
+impl From<CliDirtyKeysFormat> for lakediff_engine::dirty_keys::DirtyKeysFormat {
+    fn from(f: CliDirtyKeysFormat) -> Self {
+        match f {
+            CliDirtyKeysFormat::Parquet => Self::Parquet,
+            CliDirtyKeysFormat::Ndjson => Self::Ndjson,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum CliAttributionMode {
     Sampled,
     Exact,
@@ -100,7 +115,15 @@ pub(crate) enum Command {
     },
     /// Validate a dataset against a data contract and/or baseline drift profile.
     Check {
-        uri: String,
+        /// Dataset URI, or `@list.txt` naming an explicit file list (omit when using `--file`).
+        uri: Option<String>,
+        /// Explicit dataset file (repeatable); scans exactly these files, no directory globbing.
+        #[arg(long = "file", value_name = "PATH")]
+        files: Vec<String>,
+        /// Deterministic evaluation instant (RFC 3339, e.g. 2026-12-06T00:00:00Z) for
+        /// `max_age_days` / `forbid_future`; required by those rules (never wall-clock).
+        #[arg(long, value_name = "RFC3339")]
+        as_of: Option<String>,
         #[arg(long)]
         contract: Option<PathBuf>,
         #[arg(long)]
@@ -134,6 +157,39 @@ pub(crate) enum Command {
         fail_fast: bool,
         #[arg(long)]
         write_diff_dir: Option<PathBuf>,
+        /// Write one dirty-key export per keyed table into DIR (deterministic slugified names).
+        #[arg(long, value_name = "DIR")]
+        write_dirty_keys_dir: Option<PathBuf>,
+        /// Encoding for `--write-dirty-keys-dir` files.
+        #[arg(long, value_enum, default_value_t = CliDirtyKeysFormat::Parquet)]
+        dirty_keys_format: CliDirtyKeysFormat,
+        /// Concurrent table workers: an integer >= 1 or `auto` (default 1 = sequential).
+        #[arg(long, default_value = "1", value_name = "N|auto")]
+        jobs: String,
+        /// Fixed per-table memory budget; `jobs x this` must fit in `--memory-limit`.
+        #[arg(long, value_name = "SIZE")]
+        per_table_memory_limit: Option<String>,
+        /// Deterministic evaluation instant (RFC 3339) for contract freshness rules.
+        #[arg(long, value_name = "RFC3339")]
+        as_of: Option<String>,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Term)]
+        format: OutputFormat,
+        #[arg(long)]
+        report: Option<PathBuf>,
+    },
+    /// Canonical order-independent, duplicate-preserving multiset digest of a dataset.
+    Hash {
+        /// Dataset URI, or `@list.txt` naming an explicit file list (omit when using `--file`).
+        uri: Option<String>,
+        /// Explicit dataset file (repeatable).
+        #[arg(long = "file", value_name = "PATH")]
+        files: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        ignore_columns: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        select: Vec<String>,
+        #[arg(long, default_value = "256MiB")]
+        memory_limit: String,
         #[arg(long, value_enum, default_value_t = OutputFormat::Term)]
         format: OutputFormat,
         #[arg(long)]
@@ -174,8 +230,16 @@ pub(crate) enum Command {
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct DiffCliArgs {
-    pub(crate) left_uri: String,
+    /// Left dataset URI (or `@list.txt`); in `--against` mode this is the target dataset.
+    pub(crate) left_uri: Option<String>,
+    /// Right dataset URI (or `@list.txt`, or `@<snapshot>` shorthand for DuckLake/Delta).
     pub(crate) right_uri: Option<String>,
+    /// Explicit left file (repeatable); replaces the positional left URI.
+    #[arg(long = "left-file", value_name = "PATH")]
+    pub(crate) left_files: Vec<String>,
+    /// Explicit right file (repeatable); replaces the positional right URI.
+    #[arg(long = "right-file", value_name = "PATH")]
+    pub(crate) right_files: Vec<String>,
     #[arg(long)]
     pub(crate) against: Option<PathBuf>,
     #[arg(long, value_delimiter = ',')]
@@ -218,6 +282,12 @@ pub(crate) struct DiffCliArgs {
     pub(crate) rel_tol: Option<f64>,
     #[arg(long)]
     pub(crate) write_diff: Option<PathBuf>,
+    /// Stream every dirty primary key (added/removed/modified) to `.parquet` or `.ndjson`.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) write_dirty_keys: Option<PathBuf>,
+    /// Maximum distinct colliding key tuples reported per side (`--on-dup warn|match`).
+    #[arg(long, default_value_t = lakediff_engine::tier2_diff::DEFAULT_DUPLICATE_SAMPLE_LIMIT)]
+    pub(crate) duplicate_sample_limit: usize,
     #[arg(long)]
     pub(crate) keyless: bool,
     #[arg(long = "vector-col", value_delimiter = ',')]
@@ -334,7 +404,7 @@ mod tests {
 
         match cli.command {
             Command::Diff(args) => {
-                assert_eq!(args.left_uri, "left.parquet");
+                assert_eq!(args.left_uri.as_deref(), Some("left.parquet"));
                 assert_eq!(args.right_uri.as_deref(), Some("right.parquet"));
                 assert!(args.meta_only);
                 assert_eq!(args.schema_mode, CliSchemaMode::Strict);
@@ -380,7 +450,7 @@ mod tests {
                 format,
                 ..
             } => {
-                assert_eq!(uri, "./data");
+                assert_eq!(uri.as_deref(), Some("./data"));
                 assert_eq!(contract, Some(PathBuf::from("contract.toml")));
                 assert_eq!(baseline.as_deref(), Some("baseline.json"));
                 assert_eq!(save_profile, Some(PathBuf::from("next.json")));
@@ -427,7 +497,7 @@ mod tests {
 
         match cli.command {
             Command::Diff(args) => {
-                assert_eq!(args.left_uri, "right.parquet");
+                assert_eq!(args.left_uri.as_deref(), Some("right.parquet"));
                 assert!(args.right_uri.is_none());
                 assert_eq!(args.against, Some(PathBuf::from("base.snap")));
                 assert_eq!(normalize_keys(args.key).unwrap(), vec!["k1", "k2"]);
@@ -685,6 +755,7 @@ mod tests {
                 write_diff_dir,
                 format,
                 report,
+                ..
             } => {
                 assert_eq!(left_dir, "./left_dir");
                 assert_eq!(right_dir, "./right_dir");
@@ -729,6 +800,7 @@ mod tests {
                 write_diff_dir,
                 format,
                 report,
+                ..
             } => {
                 assert_eq!(left_dir, "s3://left");
                 assert_eq!(right_dir, "s3://right");
