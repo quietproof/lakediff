@@ -192,7 +192,7 @@ pub(crate) fn format_sample_cell(array: &dyn Array, row: usize, max_chars: usize
     format_arrow_cell_depth(array, row, 64, max_chars, 0, true)
 }
 
-fn format_truncated_str(s: &str, max_chars: usize) -> String {
+pub(crate) fn format_truncated_str(s: &str, max_chars: usize) -> String {
     if s.len() <= max_chars {
         return s.to_owned();
     }

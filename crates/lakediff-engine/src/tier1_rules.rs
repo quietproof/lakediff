@@ -37,7 +37,7 @@ use lakediff_core::{LakeDiffError, Result};
 use lakediff_source::FileMeta;
 use regex::{Regex, RegexSet};
 
-use crate::arrow_fmt::format_arrow_cell;
+use crate::arrow_fmt::{format_arrow_cell, format_truncated_str};
 use crate::report::{RuleResult, RuleViolationSample};
 use crate::tier1_check::{CellText, NumericBounds, check_numeric_bounds_inner, visit_str_values};
 
@@ -525,16 +525,7 @@ pub(crate) fn file_display_name(files: &[FileMeta], file_idx: u32) -> String {
 }
 
 fn cap_text(s: &str) -> String {
-    if s.len() <= MAX_SAMPLE_TEXT_BYTES {
-        return s.to_owned();
-    }
-    let mut cut = MAX_SAMPLE_TEXT_BYTES;
-    while cut > 0 && !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let mut out = s[..cut].to_owned();
-    out.push('…');
-    out
+    format_truncated_str(s, MAX_SAMPLE_TEXT_BYTES)
 }
 
 fn cell_text(array: &dyn Array, row: usize) -> String {
