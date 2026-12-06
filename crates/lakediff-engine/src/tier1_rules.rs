@@ -882,14 +882,23 @@ impl ConditionalState {
                 exclusive_max: None,
             };
             let mut fails = [0u64; 2];
+            // Rows arrive in ascending order within the batch and PosSamples keeps the smallest
+            // positions, so only the first MAX_POS_SAMPLES hits per bound can ever be kept.
             let mut hits: Vec<(usize, [bool; 2])> = Vec::new();
+            let mut kept = [0usize; 2];
             let mut row = 0usize;
             let ok = check_numeric_bounds_inner(filtered, &bounds, &mut |flags, count| {
                 if let Some(f) = flags {
                     let count_us = usize::try_from(count).unwrap_or(usize::MAX);
                     for k in 0..count_us.min(MAX_POS_SAMPLES) {
-                        if f[0] || f[1] {
-                            hits.push((row + k, [f[0], f[1]]));
+                        let want = [
+                            f[0] && kept[0] < MAX_POS_SAMPLES,
+                            f[1] && kept[1] < MAX_POS_SAMPLES,
+                        ];
+                        if want[0] || want[1] {
+                            hits.push((row + k, want));
+                            kept[0] += usize::from(want[0]);
+                            kept[1] += usize::from(want[1]);
                         }
                     }
                     if f[0] {
@@ -1400,24 +1409,47 @@ struct BatchSummary {
     last: Vec<Option<OwnedVal>>,
 }
 
+impl BatchSummary {
+    fn heap_bytes(&self) -> usize {
+        let val = |v: &Option<OwnedVal>| match v {
+            Some(OwnedVal::Str(s)) => s.len(),
+            Some(OwnedVal::Bytes(b)) => b.len(),
+            _ => 0,
+        };
+        std::mem::size_of::<Self>()
+            + self.first.iter().chain(&self.last).map(val).sum::<usize>()
+            + (self.first.len() + self.last.len()) * std::mem::size_of::<Option<OwnedVal>>()
+    }
+}
+
 /// Lexicographic non-decreasing order over the whole dataset in canonical order
 /// (`file_idx` asc, then row offset asc). Batches may arrive in any order: each batch records a
 /// boundary summary and internal inversions; summaries are sorted and stitched in `finish`.
 pub(crate) struct SortedByState {
     columns: Vec<String>,
     nulls_first: bool,
-    summaries: Vec<BatchSummary>,
+    /// Boundary summaries keyed by `(file_idx, first_off)`; row-contiguous neighbours are
+    /// stitched and coalesced eagerly, so in-order delivery keeps O(files + readers) entries.
+    summaries: std::collections::BTreeMap<(u32, u32), BatchSummary>,
+    retained_bytes: usize,
+    max_state_bytes: usize,
     inversions: u64,
     rows: u64,
     samples: PosSamples,
 }
 
 impl SortedByState {
-    pub(crate) fn new(columns: &[String], nulls_order: Option<NullsOrder>) -> Self {
+    pub(crate) fn new(
+        columns: &[String],
+        nulls_order: Option<NullsOrder>,
+        max_state_bytes: usize,
+    ) -> Self {
         Self {
             columns: columns.to_vec(),
             nulls_first: matches!(nulls_order, Some(NullsOrder::First)),
-            summaries: Vec::new(),
+            summaries: std::collections::BTreeMap::new(),
+            retained_bytes: 0,
+            max_state_bytes,
             inversions: 0,
             rows: 0,
             samples: PosSamples::default(),
@@ -1477,34 +1509,95 @@ impl SortedByState {
                 .map(|r| r(row).map(CmpRef::to_owned_val))
                 .collect()
         };
-        self.summaries.push(BatchSummary {
+        let summary = BatchSummary {
             file_idx: ctx.file_idx,
             first_off: ctx.origin.row_offset(0),
             last_off: ctx.origin.row_offset(n - 1),
             first: owned(0),
             last: owned(n - 1),
-        });
+        };
+        self.insert_summary(summary);
+        if self.retained_bytes > self.max_state_bytes {
+            return Err(LakeDiffError::BudgetExceeded(format!(
+                "sorted_by boundary state ({} bytes across {} out-of-order batch runs) exceeds its {} byte state budget",
+                self.retained_bytes,
+                self.summaries.len(),
+                self.max_state_bytes
+            )));
+        }
         Ok(())
     }
 
-    pub(crate) fn finish(mut self, files: &[FileMeta]) -> RuleResult {
-        self.summaries
-            .sort_by_key(|s| (s.file_idx, s.first_off, s.last_off));
-        let nulls_first = self.nulls_first;
-        for w in self.summaries.windows(2) {
-            let (prev, next) = (&w[0], &w[1]);
-            let mut ord = Some(Ordering::Equal);
-            for (a, b) in prev.last.iter().zip(&next.first) {
-                ord = cmp_nullable(
-                    a.as_ref().map(OwnedVal::as_ref),
-                    b.as_ref().map(OwnedVal::as_ref),
-                    nulls_first,
-                );
-                if ord != Some(Ordering::Equal) {
-                    break;
-                }
+    /// `true` when `prev`'s last row and `next`'s first row are out of order.
+    fn boundary_inverted(&self, prev: &BatchSummary, next: &BatchSummary) -> bool {
+        let mut ord = Some(Ordering::Equal);
+        for (a, b) in prev.last.iter().zip(&next.first) {
+            ord = cmp_nullable(
+                a.as_ref().map(OwnedVal::as_ref),
+                b.as_ref().map(OwnedVal::as_ref),
+                self.nulls_first,
+            );
+            if ord != Some(Ordering::Equal) {
+                break;
             }
-            if ord.is_none_or(|o| o == Ordering::Greater) {
+        }
+        ord.is_none_or(|o| o == Ordering::Greater)
+    }
+
+    /// Insert a batch summary, eagerly stitching it to row-contiguous neighbours in the same file
+    /// (no other batch can sit between them in canonical order) and coalescing the run.
+    fn insert_summary(&mut self, mut summary: BatchSummary) {
+        // Predecessor: same file, ends exactly one row before this batch starts.
+        let pred_key = self
+            .summaries
+            .range(..(summary.file_idx, summary.first_off))
+            .next_back()
+            .filter(|(_, p)| {
+                p.file_idx == summary.file_idx
+                    && p.last_off.checked_add(1) == Some(summary.first_off)
+            })
+            .map(|(k, _)| *k);
+        if let Some(key) = pred_key
+            && let Some(pred) = self.summaries.remove(&key)
+        {
+            self.retained_bytes = self.retained_bytes.saturating_sub(pred.heap_bytes());
+            if self.boundary_inverted(&pred, &summary) {
+                self.inversions += 1;
+                self.samples
+                    .offer((summary.file_idx, summary.first_off), None, || None);
+            }
+            summary.first_off = pred.first_off;
+            summary.first = pred.first;
+        }
+        // Successor: same file, starts exactly one row after this batch ends.
+        let succ_key = summary
+            .last_off
+            .checked_add(1)
+            .map(|next_off| (summary.file_idx, next_off))
+            .filter(|k| self.summaries.contains_key(k));
+        if let Some(key) = succ_key
+            && let Some(succ) = self.summaries.remove(&key)
+        {
+            self.retained_bytes = self.retained_bytes.saturating_sub(succ.heap_bytes());
+            if self.boundary_inverted(&summary, &succ) {
+                self.inversions += 1;
+                self.samples
+                    .offer((succ.file_idx, succ.first_off), None, || None);
+            }
+            summary.last_off = succ.last_off;
+            summary.last = succ.last;
+        }
+        self.retained_bytes = self.retained_bytes.saturating_add(summary.heap_bytes());
+        self.summaries
+            .insert((summary.file_idx, summary.first_off), summary);
+    }
+
+    pub(crate) fn finish(mut self, files: &[FileMeta]) -> RuleResult {
+        let summaries: Vec<BatchSummary> =
+            std::mem::take(&mut self.summaries).into_values().collect();
+        for w in summaries.windows(2) {
+            let (prev, next) = (&w[0], &w[1]);
+            if self.boundary_inverted(prev, next) {
                 self.inversions += 1;
                 self.samples
                     .offer((next.file_idx, next.first_off), None, || None);
@@ -1676,7 +1769,7 @@ mod tests {
         ];
         let mut baseline: Option<(u64, Vec<RuleViolationSample>)> = None;
         for perm in permutations(chunks.len()) {
-            let mut st = SortedByState::new(&["k".to_owned()], None);
+            let mut st = SortedByState::new(&["k".to_owned()], None, usize::MAX);
             for &i in &perm {
                 let (f, o, v) = &chunks[i];
                 feed(&mut st, *f, *o, v);
@@ -1698,7 +1791,7 @@ mod tests {
 
     #[test]
     fn sorted_by_nan_sorts_after_numbers_and_nulls_follow_nulls_order() {
-        let mut ok = SortedByState::new(&["k".to_owned()], None);
+        let mut ok = SortedByState::new(&["k".to_owned()], None, usize::MAX);
         feed(
             &mut ok,
             0,
@@ -1706,7 +1799,7 @@ mod tests {
             &[Some(1.0), Some(f64::NAN), Some(f64::NAN), None],
         );
         assert_eq!(ok.finish(&[]).failed_count, 0);
-        let mut bad = SortedByState::new(&["k".to_owned()], Some(NullsOrder::First));
+        let mut bad = SortedByState::new(&["k".to_owned()], Some(NullsOrder::First), usize::MAX);
         feed(&mut bad, 0, 0, &[Some(1.0), Some(f64::NAN), None]);
         assert_eq!(bad.finish(&[]).failed_count, 1);
     }
@@ -1726,7 +1819,7 @@ mod tests {
             batch: &b,
             names: &names,
         };
-        let mut st = SortedByState::new(&["k".to_owned()], None);
+        let mut st = SortedByState::new(&["k".to_owned()], None, usize::MAX);
         assert!(st.process(&ctx).is_err());
     }
 

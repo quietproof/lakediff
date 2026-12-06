@@ -1402,3 +1402,49 @@ async fn running_check_twice_is_byte_identical() {
         }
     }
 }
+
+#[tokio::test]
+async fn columns_missing_from_one_file_are_checked_as_null_not_skipped() {
+    // part-0 lacks `email` entirely; part-1 has it. Rules referencing `email` must treat part-0
+    // rows as null (schema-evolution semantics) instead of silently skipping them.
+    let dir = tempfile::tempdir().unwrap();
+    let part0 = batch(
+        vec![("id", DataType::Int64, false)],
+        vec![i64s(vec![Some(1), Some(1)])],
+    );
+    let part1 = batch(
+        vec![
+            ("id", DataType::Int64, false),
+            ("email", DataType::Utf8, true),
+        ],
+        vec![
+            i64s(vec![Some(2)]),
+            Arc::new(StringArray::from(vec![Some("x@y.com")])) as ArrayRef,
+        ],
+    );
+    write_parquet(&dir.path().join("part-0.parquet"), &part0, 16);
+    write_parquet(&dir.path().join("part-1.parquet"), &part1, 16);
+    let contract = r#"
+[table]
+primary_key = ["id", "email"]
+
+[columns.email]
+not_null = true
+
+[[conditional_rules]]
+name = "ids_need_email"
+when_column = "id"
+when_not_null = true
+target_column = "email"
+not_null = true
+"#;
+    let rep = run_check(dir.path(), contract).await;
+    let rule = |id: &str| rep.rules.iter().find(|r| r.rule_id == id).unwrap();
+    let pk = rule("contract.primary_key");
+    assert!(!pk.passed, "(1,null) appears twice across part-0");
+    assert_eq!(pk.duplicate_stats.as_ref().unwrap().duplicate_pk_rows, 1);
+    assert_eq!(rule("contract.not_null").failed_count, 2);
+    assert_eq!(rule("contract.conditional.not_null").failed_count, 2);
+    let key = serde_json::to_string(&pk.duplicate_key_samples).unwrap();
+    assert_eq!(key, r#"[{"key":{"id":1,"email":null},"count":2}]"#);
+}

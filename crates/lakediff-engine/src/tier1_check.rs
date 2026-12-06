@@ -1286,7 +1286,11 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
 
         if !c.table.sorted_by.is_empty() {
             if c.table.sorted_by.iter().all(|n| col_present(n)) {
-                sorted_rule = Some(SortedByState::new(&c.table.sorted_by, c.table.nulls_order));
+                sorted_rule = Some(SortedByState::new(
+                    &c.table.sorted_by,
+                    c.table.nulls_order,
+                    (opts.budget.state_limit() / 4).max(1024 * 1024),
+                ));
             } else {
                 for name in c.table.sorted_by.iter().filter(|n| !col_present(n)) {
                     push_missing(&mut missing_contract_cols, name);
@@ -1314,6 +1318,9 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
     };
 
     if !skip_scan {
+        // Columns present in the merged dataset schema but absent from an individual file are
+        // evaluated as all-null (schema-evolution semantics) instead of silently skipping rules.
+        let fill_fields = missing_fill_fields(&meta, projected_columns.as_deref());
         let mut scan_opts = ScanOptions::with_budget(Arc::clone(&opts.budget));
         scan_opts.projected_columns = projected_columns;
 
@@ -1322,34 +1329,44 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
             let indexed = batch_res?;
             let file_idx = indexed.file_idx;
             let row_offsets = indexed.row_offsets;
-            let batch = indexed.batch;
-            let num_rows = batch.num_rows() as u64;
+            let raw_batch = indexed.batch;
+            let num_rows = raw_batch.num_rows() as u64;
             scanned_rows += num_rows;
 
-            let schema = batch.schema();
-            let mut name_to_idx: HashMap<&str, usize> =
-                HashMap::with_capacity(schema.fields().len());
-            for (idx, field) in schema.fields().iter().enumerate() {
-                let is_first_for_name = name_to_idx.insert(field.name().as_str(), idx).is_none();
-                let col = batch.column(idx);
-                total_scanned_cells += num_rows;
-                total_scanned_nulls += col.null_count() as u64;
+            {
+                let raw_schema = raw_batch.schema();
+                let mut seen_names: HashSet<&str> =
+                    HashSet::with_capacity(raw_schema.fields().len());
+                for (idx, field) in raw_schema.fields().iter().enumerate() {
+                    let is_first_for_name = seen_names.insert(field.name().as_str());
+                    let col = raw_batch.column(idx);
+                    total_scanned_cells += num_rows;
+                    total_scanned_nulls += col.null_count() as u64;
 
-                if is_first_for_name {
-                    canonicalized_float_count = canonicalized_float_count
-                        .saturating_add(count_canonicalized_floats(col.as_ref()));
-                }
+                    if is_first_for_name {
+                        canonicalized_float_count = canonicalized_float_count
+                            .saturating_add(count_canonicalized_floats(col.as_ref()));
+                    }
 
-                if need_profile {
-                    let prof = profilers
-                        .entry(field.name().clone())
-                        .or_insert_with(|| ColumnProfiler::for_data_type(field.data_type()));
-                    prof.update_array(col.as_ref());
+                    if need_profile {
+                        let prof = profilers
+                            .entry(field.name().clone())
+                            .or_insert_with(|| ColumnProfiler::for_data_type(field.data_type()));
+                        prof.update_array(col.as_ref());
+                    }
                 }
             }
 
             if let Some(vs) = vec_state.as_mut() {
-                vs.observe_batch(&batch)?;
+                vs.observe_batch(&raw_batch)?;
+            }
+
+            let batch = null_fill_missing(raw_batch, &fill_fields)?;
+            let schema = batch.schema();
+            let mut name_to_idx: HashMap<&str, usize> =
+                HashMap::with_capacity(schema.fields().len());
+            for (idx, field) in schema.fields().iter().enumerate() {
+                name_to_idx.entry(field.name().as_str()).or_insert(idx);
             }
 
             for rule_state in &mut col_rules {
@@ -1835,6 +1852,14 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
             }
             DupSource::Tracker(tracker) => tracker.finish(sample_limit)?,
             DupSource::Reused(p) => {
+                // Fail closed if the reused counts were not computed over exactly the rows this
+                // check scanned (stale or mismatched precomputed input).
+                if !skip_scan && p.total_rows != total_rows {
+                    return Err(LakeDiffError::InvalidContract(format!(
+                        "precomputed duplicate counts cover {} rows but check scanned {total_rows}; refusing to reuse them",
+                        p.total_rows
+                    )));
+                }
                 reused = true;
                 reused_samples = p.samples;
                 DupSummary {
@@ -1933,7 +1958,7 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
         push_rule_result(&mut rules, &mut findings, res);
     }
     if !sample_requests.is_empty() {
-        collect_duplicate_samples(source, &opts.budget, &mut sample_requests).await?;
+        collect_duplicate_samples(source, &meta, &opts.budget, &mut sample_requests).await?;
         for req in sample_requests {
             let idx = req.rule_idx;
             rules[idx].duplicate_key_samples = req.into_samples();
@@ -2490,6 +2515,48 @@ impl SampleRequest {
     }
 }
 
+/// Merged-schema fields (restricted to `projected` when given) that a batch may lack.
+fn missing_fill_fields(
+    meta: &TableSnapshotMeta,
+    projected: Option<&[String]>,
+) -> Vec<(String, DataType)> {
+    let Some(schema) = meta.arrow_schema.as_deref() else {
+        return Vec::new();
+    };
+    schema
+        .fields()
+        .iter()
+        .filter(|f| projected.is_none_or(|cols| cols.iter().any(|c| c == f.name())))
+        .map(|f| (f.name().clone(), f.data_type().clone()))
+        .collect()
+}
+
+/// Append all-null columns (merged-schema type) for fields absent from this file's batch, so every
+/// rule sees schema-evolution null semantics instead of skipping the batch (fail closed).
+fn null_fill_missing(batch: RecordBatch, fields: &[(String, DataType)]) -> Result<RecordBatch> {
+    let schema = batch.schema();
+    let missing: Vec<&(String, DataType)> = fields
+        .iter()
+        .filter(|(name, _)| schema.index_of(name).is_err())
+        .collect();
+    if missing.is_empty() {
+        return Ok(batch);
+    }
+    let n = batch.num_rows();
+    let mut out_fields: Vec<arrow_schema::FieldRef> = schema.fields().iter().cloned().collect();
+    let mut columns: Vec<arrow_array::ArrayRef> = batch.columns().to_vec();
+    for (name, dt) in missing {
+        out_fields.push(Arc::new(arrow_schema::Field::new(name, dt.clone(), true)));
+        columns.push(arrow_array::new_null_array(dt, n));
+    }
+    RecordBatch::try_new_with_options(
+        Arc::new(Schema::new(out_fields)),
+        columns,
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(n)),
+    )
+    .map_err(|e| LakeDiffError::External(format!("failed to null-fill missing columns: {e}")))
+}
+
 /// Key-only rescan used to materialize colliding key values. Runs only on the duplicate path:
 /// projects just the key columns of the targets that need samples, hashes rows with the same
 /// `ColumnarHasher::hash_columns` call as the main pass, and keeps the first (smallest
@@ -2497,6 +2564,7 @@ impl SampleRequest {
 /// batch arrival order.
 async fn collect_duplicate_samples(
     source: &dyn LakeSource,
+    meta: &TableSnapshotMeta,
     budget: &Arc<MemoryBudget>,
     requests: &mut [SampleRequest],
 ) -> Result<()> {
@@ -2508,13 +2576,15 @@ async fn collect_duplicate_samples(
             }
         }
     }
+    let fill_fields = missing_fill_fields(meta, Some(&union));
     let mut scan_opts = ScanOptions::with_budget(Arc::clone(budget));
     scan_opts.projected_columns = Some(union);
     let mut rx = source.open_indexed_scan(scan_opts)?;
     let mut hasher = ColumnarHasher::new();
     while let Some(batch_res) = rx.recv().await {
         let indexed = batch_res?;
-        let batch = &indexed.batch;
+        let filled = null_fill_missing(indexed.batch.clone(), &fill_fields)?;
+        let batch = &filled;
         if batch.num_rows() == 0 {
             continue;
         }

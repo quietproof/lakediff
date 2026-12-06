@@ -31,8 +31,9 @@
 //!
 //! The per-row canonical hashes are 128-bit XXH3-based (non-cryptographic). The digest
 //! therefore detects accidental and pipeline-induced changes (reordering, re-encoding,
-//! dropped or duplicated rows, changed cells) with a birthday-bound collision risk of about
-//! 2^-64 per pair of distinct rows. It is NOT a defence against adversarially crafted
+//! dropped or duplicated rows, changed cells): two distinct rows collide with probability about
+//! 2^-128, so for `n` row hashes the dataset-wide accidental collision probability is about
+//! `n(n-1)/2^129` (birthday bound: ~2^64 rows). It is NOT a defence against adversarially crafted
 //! collisions: an attacker who can choose row contents can find XXH3-128 collisions. Only the
 //! multiset combiner itself (BLAKE3 expansion plus AdHash-2048) is cryptographic.
 //!
@@ -41,6 +42,15 @@
 //! `Int64` and `Decimal128` are hashed exactly (no `f64` rounding). All NaN bit patterns hash
 //! identically. `-0.0` is canonicalized to `0.0`, so they hash identically (counted in
 //! `canonicalized_float_count`). Dictionary-encoded and plain columns hash identically.
+//!
+//! # What counts as a type change
+//!
+//! The schema digest covers logical types (integer widths, decimal precision/scale, timestamp
+//! unit and timezone, nesting). Physical/writer-specific details are deliberately excluded so the
+//! same logical data written by different Parquet writers hashes identically: nullability flags,
+//! field metadata, list/map child field names (`item` vs `element`), map `keys_sorted`,
+//! dictionary/run-end encoding, `Utf8`/`LargeUtf8`/`Utf8View`, and top-level or nested struct
+//! field order.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -91,9 +101,16 @@ fn canonical_data_type(dt: &DataType) -> String {
         | DataType::LargeListView(c) => format!("List({})", canonical_type(c)),
         DataType::FixedSizeList(c, n) => format!("FixedSizeList({n}, {})", canonical_type(c)),
         DataType::Struct(fields) => {
-            let parts: Vec<String> = fields
+            // Name-sorted, matching the row hasher (which hashes struct children in name order),
+            // so nested field order is a physical-layout detail exactly like top-level order.
+            let mut parts: Vec<(String, String)> = fields
                 .iter()
-                .map(|f| format!("{}: {}", f.name(), canonical_type(f)))
+                .map(|f| (format!("{:?}", f.name()), canonical_type(f)))
+                .collect();
+            parts.sort();
+            let parts: Vec<String> = parts
+                .into_iter()
+                .map(|(name, ty)| format!("{name}: {ty}"))
                 .collect();
             format!("Struct({})", parts.join(", "))
         }
@@ -601,7 +618,10 @@ mod tests {
             Field::new("b", DataType::Int32, true),
             Field::new("a", DataType::Binary, false),
         ]));
-        assert_eq!(canonical_type(&f(st)), "Struct(b: Int32, a: Binary)");
+        assert_eq!(
+            canonical_type(&f(st)),
+            "Struct(\"a\": Binary, \"b\": Int32)"
+        );
         assert_eq!(
             canonical_type(&f(DataType::FixedSizeList(
                 Arc::new(Field::new("i", DataType::Int64, true)),
@@ -609,6 +629,35 @@ mod tests {
             ))),
             "FixedSizeList(3, Int64)"
         );
+    }
+
+    #[tokio::test]
+    async fn nested_struct_field_order_is_not_content() {
+        use arrow_array::{ArrayRef, StructArray};
+        use arrow_schema::Fields;
+        let mk = |swap: bool| {
+            let a: ArrayRef = Arc::new(Int64Array::from(vec![1_i64, 2]));
+            let b: ArrayRef = Arc::new(arrow_array::StringArray::from(vec!["x", "y"]));
+            let fa = Arc::new(Field::new("a", DataType::Int64, true));
+            let fb = Arc::new(Field::new("b", DataType::Utf8, true));
+            let parts: Vec<(Arc<Field>, ArrayRef)> = if swap {
+                vec![(fb, b), (fa, a)]
+            } else {
+                vec![(fa, a), (fb, b)]
+            };
+            let st = StructArray::from(parts);
+            let fields: Fields = st.fields().clone();
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "s",
+                DataType::Struct(fields),
+                true,
+            )]));
+            RecordBatch::try_new(schema, vec![Arc::new(st) as ArrayRef]).unwrap()
+        };
+        let ab = hash_batch(&mk(false)).await;
+        let ba = hash_batch(&mk(true)).await;
+        assert_eq!(ab.schema_digest, ba.schema_digest);
+        assert_eq!(ab.digest_blake3, ba.digest_blake3);
     }
 
     #[test]

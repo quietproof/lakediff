@@ -1050,4 +1050,143 @@ mod tests {
         .unwrap();
         assert_eq!(after_sub.spill_dir, Some(PathBuf::from("/tmp/sub-spill")));
     }
+
+    #[test]
+    fn parses_v07_flags_and_hash_subcommand() {
+        let diff = Cli::try_parse_from([
+            "lakediff",
+            "diff",
+            "--left-file",
+            "a.parquet",
+            "--left-file",
+            "b.parquet",
+            "--right-file",
+            "c.parquet",
+            "--key",
+            "id",
+            "--write-dirty-keys",
+            "dk.ndjson",
+            "--duplicate-sample-limit",
+            "3",
+        ])
+        .unwrap();
+        match diff.command {
+            Command::Diff(args) => {
+                assert!(args.left_uri.is_none() && args.right_uri.is_none());
+                assert_eq!(args.left_files, vec!["a.parquet", "b.parquet"]);
+                assert_eq!(args.right_files, vec!["c.parquet"]);
+                assert_eq!(args.write_dirty_keys, Some(PathBuf::from("dk.ndjson")));
+                assert_eq!(args.duplicate_sample_limit, 3);
+            }
+            _ => panic!("expected Diff"),
+        }
+        let default_diff = Cli::try_parse_from(["lakediff", "diff", "a", "b"]).unwrap();
+        match default_diff.command {
+            Command::Diff(args) => {
+                assert_eq!(args.duplicate_sample_limit, 10);
+                assert!(args.write_dirty_keys.is_none());
+            }
+            _ => panic!("expected Diff"),
+        }
+
+        let check = Cli::try_parse_from([
+            "lakediff",
+            "check",
+            "--file",
+            "a.parquet",
+            "--as-of",
+            "2026-12-06T00:00:00Z",
+        ])
+        .unwrap();
+        match check.command {
+            Command::Check {
+                uri, files, as_of, ..
+            } => {
+                assert!(uri.is_none());
+                assert_eq!(files, vec!["a.parquet"]);
+                assert_eq!(as_of.as_deref(), Some("2026-12-06T00:00:00Z"));
+            }
+            _ => panic!("expected Check"),
+        }
+
+        let suite = Cli::try_parse_from([
+            "lakediff",
+            "suite",
+            "l",
+            "r",
+            "--config",
+            "s.toml",
+            "--jobs",
+            "auto",
+            "--per-table-memory-limit",
+            "64MiB",
+            "--write-dirty-keys-dir",
+            "dk",
+            "--dirty-keys-format",
+            "ndjson",
+            "--as-of",
+            "2026-12-06T00:00:00Z",
+        ])
+        .unwrap();
+        match suite.command {
+            Command::Suite {
+                jobs,
+                per_table_memory_limit,
+                write_dirty_keys_dir,
+                dirty_keys_format,
+                as_of,
+                ..
+            } => {
+                assert_eq!(jobs, "auto");
+                assert_eq!(per_table_memory_limit.as_deref(), Some("64MiB"));
+                assert_eq!(write_dirty_keys_dir, Some(PathBuf::from("dk")));
+                assert_eq!(dirty_keys_format, CliDirtyKeysFormat::Ndjson);
+                assert!(as_of.is_some());
+            }
+            _ => panic!("expected Suite"),
+        }
+        let suite_default =
+            Cli::try_parse_from(["lakediff", "suite", "l", "r", "--config", "s.toml"]).unwrap();
+        match suite_default.command {
+            Command::Suite {
+                jobs,
+                dirty_keys_format,
+                ..
+            } => {
+                assert_eq!(jobs, "1");
+                assert_eq!(dirty_keys_format, CliDirtyKeysFormat::Parquet);
+            }
+            _ => panic!("expected Suite"),
+        }
+
+        let hash = Cli::try_parse_from([
+            "lakediff",
+            "hash",
+            "@files.txt",
+            "--ignore-columns",
+            "a,b",
+            "--select",
+            "c",
+            "--format",
+            "json",
+        ])
+        .unwrap();
+        match hash.command {
+            Command::Hash {
+                uri,
+                ignore_columns,
+                select,
+                memory_limit,
+                format,
+                ..
+            } => {
+                assert_eq!(uri.as_deref(), Some("@files.txt"));
+                assert_eq!(ignore_columns, vec!["a", "b"]);
+                assert_eq!(select, vec!["c"]);
+                assert_eq!(memory_limit, "256MiB");
+                assert_eq!(format, OutputFormat::Json);
+            }
+            _ => panic!("expected Hash"),
+        }
+    }
 }

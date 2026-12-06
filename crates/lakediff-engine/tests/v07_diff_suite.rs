@@ -549,3 +549,42 @@ async fn suite_jobs_give_each_table_its_own_budget() {
     }
     assert_eq!(rendered[0], rendered[1]);
 }
+
+#[tokio::test]
+async fn duplicate_samples_keep_key_values_when_duplicates_match_exactly() {
+    // Duplicate rows identical on BOTH sides are consumed as exact matches by the in-memory
+    // probe-skip path; samples must still carry key values and match the spill path.
+    let dir = tempfile::tempdir().unwrap();
+    let mut ids: Vec<i64> = (0..5_000).collect();
+    ids.extend([BIG, BIG, BIG, 7_000_000, 7_000_000]);
+    let vals: Vec<i64> = ids.iter().map(|i| i % 97).collect();
+    let left = dir.path().join("l.parquet");
+    let right = dir.path().join("r.parquet");
+    write_batch(&left, &id_val(&ids, &vals), Some(1024));
+    write_batch(&right, &id_val(&ids, &vals), Some(1024));
+    let l = open_source(left.to_str().unwrap()).await.unwrap();
+    let r = open_source(right.to_str().unwrap()).await.unwrap();
+    let mut rendered = Vec::new();
+    for (force_spill, budget) in [(false, 256), (true, 16)] {
+        let mut o = opts(budget);
+        o.force_spill = force_spill;
+        o.on_dup = OnDupPolicy::Match;
+        o.disable_content_pruning = true;
+        let rep = tier2_diff(Some(l.as_ref()), r.as_ref(), &o).await.unwrap();
+        for side in [
+            &rep.left_duplicate_pk_samples,
+            &rep.right_duplicate_pk_samples,
+        ] {
+            let json = serde_json::to_string(side).unwrap();
+            assert_eq!(
+                json,
+                format!(
+                    r#"[{{"key":{{"id":{BIG}}},"count":3}},{{"key":{{"id":7000000}},"count":2}}]"#
+                ),
+                "force_spill={force_spill}"
+            );
+        }
+        rendered.push(serde_json::to_string(&rep.right_duplicate_stats).unwrap());
+    }
+    assert_eq!(rendered[0], rendered[1]);
+}

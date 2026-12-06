@@ -752,8 +752,10 @@ def test_t5_12_suite_dirty_keys_dir(ctx: RunContext) -> None:
         return
     rep = parse_json_report(res.stdout)
     st = {t["name"]: t for t in rep["tables"]}
-    assert st["units/a"]["dirty_keys_path"] == str(dk_dir / "units_a.ndjson")
-    assert st["units_a"]["dirty_keys_path"] == str(dk_dir / "units_a-2.ndjson")
+    assert st["units/a"]["dirty_keys_path"] == str(dk_dir / "units_a.dirty_keys.ndjson")
+    assert st["units_a"]["dirty_keys_path"] == str(
+        dk_dir / "units_a-2.dirty_keys.ndjson"
+    )
     for name in ("units/a", "units_a"):
         n_lines = len(Path(st[name]["dirty_keys_path"]).read_text().splitlines())
         assert n_lines == st[name]["dirty_key_count"] == st[name]["modified"] > 0
@@ -762,8 +764,8 @@ def test_t5_12_suite_dirty_keys_dir(ctx: RunContext) -> None:
             st[name]["dirty_keys_path"] is None and st[name]["dirty_key_count"] is None
         )
     assert sorted(p.name for p in dk_dir.iterdir()) == [
-        "units_a-2.ndjson",
-        "units_a.ndjson",
+        "units_a-2.dirty_keys.ndjson",
+        "units_a.dirty_keys.ndjson",
     ]
 
 
@@ -1055,3 +1057,69 @@ def test_t5_17_suite_duplicate_reuse(ctx: RunContext) -> None:
     assert stats["duplicate_pk_rows"] == 2 and stats["participating_rows"] == 3
     assert rule["duplicate_key_samples"] == [{"key": {"id": BIG}, "count": 3}]
     assert rep["tables"][0]["check_report"]["unique_spill_triggered"] is False
+
+
+@REGISTRY.register(
+    "T5-18",
+    5,
+    "Suite",
+    "same --write-diff-dir/--write-dirty-keys-dir never clobber; renamed redact_samples column never leaks",
+)
+def test_t5_18_suite_outputs_and_renamed_redaction(ctx: RunContext) -> None:
+    left_dir = ctx.tmp_dir / "l"
+    right_dir = ctx.tmp_dir / "r"
+    ids = list(range(20))
+    write_parquet(
+        left_dir / "t" / "x.parquet",
+        pa.table(
+            {
+                "id": pa.array(ids, pa.int64()),
+                "ssn": pa.array([f"secret-left-{i}" for i in ids]),
+            }
+        ),
+    )
+    write_parquet(
+        right_dir / "t" / "x.parquet",
+        pa.table(
+            {
+                "id": pa.array(ids, pa.int64()),
+                "ssn_v2": pa.array([f"secret-right-{i}" for i in ids]),
+            }
+        ),
+    )
+    contract = ctx.tmp_dir / "c.toml"
+    contract.write_text(
+        '[columns.ssn_v2]\nforbid_regex = "^nomatch$"\nredact_samples = true\n',
+        encoding="utf-8",
+    )
+    cfg = ctx.tmp_dir / "suite.toml"
+    cfg.write_text(
+        f'[[tables]]\nname = "t"\npath = "t"\nkey = ["id"]\ncontract = "{contract}"\n'
+        '[tables.rename]\nssn_v2 = "ssn"\n',
+        encoding="utf-8",
+    )
+    out = ctx.tmp_dir / "out"
+    for fmt in ("json", "term", "markdown", "sarif"):
+        res = ctx.run_lakediff(
+            [
+                "suite",
+                str(left_dir),
+                str(right_dir),
+                "--config",
+                str(cfg),
+                "--write-diff-dir",
+                str(out),
+                "--write-dirty-keys-dir",
+                str(out),
+                "--format",
+                fmt,
+            ],
+            expected_exit=1,
+        )
+        if res.skipped:
+            return
+        assert "secret-" not in res.stdout, f"redacted values leaked in {fmt}"
+    diff_tbl = pq.read_table(out / "t.parquet")
+    dk_tbl = pq.read_table(out / "t.dirty_keys.parquet")
+    assert diff_tbl.num_rows == 20 and "_diff_kind" in diff_tbl.column_names
+    assert dk_tbl.num_rows == 20 and "change_kind" in dk_tbl.column_names

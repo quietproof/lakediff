@@ -523,6 +523,10 @@ pub struct TableContract {
 /// Default number of distinct colliding key tuples reported by duplicate-key rules.
 pub const DEFAULT_DUPLICATE_KEY_SAMPLE_LIMIT: usize = 10;
 
+/// Hard cap on `duplicate_key_sample_limit` / `--duplicate-sample-limit`: sample state is held in
+/// RAM, so it must stay bounded independently of the dataset.
+pub const MAX_DUPLICATE_KEY_SAMPLE_LIMIT: usize = 1_000;
+
 /// Null placement for `[table].sorted_by`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -942,6 +946,13 @@ impl Contract {
         let t = &self.table;
         validate_name_list("table.primary_key", &t.primary_key)?;
         validate_name_list("table.sorted_by", &t.sorted_by)?;
+        if let Some(limit) = t.duplicate_key_sample_limit
+            && limit > MAX_DUPLICATE_KEY_SAMPLE_LIMIT
+        {
+            return Err(LakeDiffError::InvalidContract(format!(
+                "table.duplicate_key_sample_limit ({limit}) must be <= {MAX_DUPLICATE_KEY_SAMPLE_LIMIT}"
+            )));
+        }
         if let Some(pct) = t.max_duplicate_key_pct {
             if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
                 return Err(LakeDiffError::InvalidContract(format!(

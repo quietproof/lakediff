@@ -685,6 +685,14 @@ fn run_tables_parallel(
     if let Some(err) = worker_error.lock().ok().and_then(|mut e| e.take()) {
         return Err(err);
     }
+    // Fail-fast: tables after the first non-clean one are cut from the report, so remove any
+    // dirty-key exports they produced to keep files and report consistent.
+    let cut = first_failure.load(AtomicOrdering::SeqCst);
+    if opts.fail_fast && cut != usize::MAX {
+        for path in dirty_paths.iter().skip(cut + 1).flatten() {
+            remove_stale_file(path)?;
+        }
+    }
     let mut out = Vec::with_capacity(table_count);
     for (idx, slot) in slots.into_iter().enumerate() {
         let res = slot.into_inner().map_err(|_| {
@@ -730,7 +738,9 @@ fn plan_dirty_key_paths(config: &SuiteConfig, opts: &SuiteRunOptions) -> Vec<Opt
         DirtyKeysFormat::Parquet => "parquet",
         DirtyKeysFormat::Ndjson => "ndjson",
     };
-    let mut used: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    // Case-insensitive uniqueness (macOS/Windows filesystems) over the FINAL names, so generated
+    // `-N` suffixes can never collide with another table's slug either.
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
     config
         .tables
         .iter()
@@ -749,12 +759,17 @@ fn plan_dirty_key_paths(config: &SuiteConfig, opts: &SuiteRunOptions) -> Vec<Opt
                 return None;
             }
             let slug = sanitize_table_filename(&resolve_table_name(table));
-            let n = used.entry(slug.clone()).or_insert(0);
-            *n += 1;
-            let file = if *n == 1 {
-                format!("{slug}.{ext}")
-            } else {
-                format!("{slug}-{n}.{ext}")
+            let mut n = 1usize;
+            let file = loop {
+                let candidate = if n == 1 {
+                    format!("{slug}.dirty_keys.{ext}")
+                } else {
+                    format!("{slug}-{n}.dirty_keys.{ext}")
+                };
+                if used.insert(candidate.to_ascii_lowercase()) {
+                    break candidate;
+                }
+                n += 1;
             };
             Some(dir.join(file))
         })
@@ -1016,10 +1031,50 @@ fn precomputed_from_diff(
     })
 }
 
+/// Canonical (diff-side) names of `redact_samples` columns: contract columns are right-side
+/// names, while diff reports use canonical (left) names for renamed columns.
+fn redacted_canonical_columns(
+    contract: &Contract,
+    renames: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for col in contract.redacted_columns() {
+        if let Some(left) = renames.get(&col)
+            && !out.contains(left)
+        {
+            out.push(left.clone());
+        }
+        if !out.contains(&col) {
+            out.push(col);
+        }
+    }
+    out
+}
+
+/// Drop every cell-value echo from a diff report (used when the table's contract could not be
+/// loaded, so `redact_samples` columns are unknown — fail closed on disclosure).
+fn strip_diff_cell_values(diff: &mut DiffReport) {
+    diff.samples.clear();
+    diff.transition_matrix.clear();
+    diff.segment_attribution.clear();
+    diff.left_duplicate_pk_samples.clear();
+    diff.right_duplicate_pk_samples.clear();
+    for d in &mut diff.column_attribution_details {
+        d.mean_delta = None;
+        d.max_abs_delta = None;
+    }
+}
+
 /// Mask cell values of `redact_samples` columns everywhere a diff report could echo them.
 fn redact_diff_report(diff: &mut DiffReport, columns: &[String]) {
     if columns.is_empty() {
         return;
+    }
+    for d in &mut diff.column_attribution_details {
+        if columns.iter().any(|c| c == &d.column) {
+            d.mean_delta = None;
+            d.max_abs_delta = None;
+        }
     }
     const MASK: &str = "<redacted>";
     let is_redacted = |c: &str| columns.iter().any(|r| r == c);
@@ -1080,6 +1135,19 @@ async fn run_single_table(
     dirty_keys_path: Option<&Path>,
 ) -> SingleTableOutcome {
     let table_name = resolve_table_name(table);
+    if let Some(path) = dirty_keys_path {
+        // Never leave a previous run's export behind when this run writes none (skipped,
+        // missing, errored, or schema-breaking tables report `dirty_keys_path = null`).
+        if let Err(err) = remove_stale_file(path) {
+            return error_table_outcome(
+                table_name,
+                String::new(),
+                String::new(),
+                err.to_string(),
+                None,
+            );
+        }
+    }
     let left_input = resolve_left_input(left_root, table);
     let right_input = resolve_right_input(right_root, table);
     let left_uri = left_input
@@ -1377,8 +1445,12 @@ async fn run_single_table(
 
         match tier2_diff(left_src.as_deref(), right_src.as_ref(), &diff_opts).await {
             Ok(mut rep) => {
-                if let Some(c) = loaded_contract {
-                    redact_diff_report(&mut rep, &c.redacted_columns());
+                match contract_load.as_ref() {
+                    Some(Ok(c)) => {
+                        redact_diff_report(&mut rep, &redacted_canonical_columns(c, &table.rename));
+                    }
+                    Some(Err(_)) => strip_diff_cell_values(&mut rep),
+                    None => {}
                 }
                 let outcome = rep.outcome;
                 extend_tagged_findings(&mut suite_findings, &table_name, &right_uri, &rep.findings);
@@ -1514,6 +1586,14 @@ async fn run_single_table(
     SingleTableOutcome {
         report,
         findings: suite_findings,
+    }
+}
+
+fn remove_stale_file(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(LakeDiffError::Io(err)),
     }
 }
 
@@ -3032,5 +3112,38 @@ contract = "contracts/new_tbl.toml"
         assert_eq!(report.tables[1].outcome, ExitOutcome::Finding);
         assert_eq!(report.tables[1].contract_passed, Some(false));
         assert!(report.tables[1].check_report.is_some());
+    }
+
+    #[test]
+    fn dirty_key_paths_are_collision_free_case_insensitively() {
+        let mut cfg = String::new();
+        for name in ["Orders", "orders", "a", "a", "a-2", "a/2"] {
+            cfg.push_str(&format!(
+                "[[tables]]\nname = \"{name}\"\npath = \"p\"\nkey = [\"id\"]\n\n"
+            ));
+        }
+        cfg.push_str("[[tables]]\nname = \"kl\"\npath = \"p\"\nkeyless = true\n");
+        let config = SuiteConfig::from_toml_str(&cfg).unwrap();
+        let mut opts = SuiteRunOptions::new(
+            PathBuf::from("suite.toml"),
+            Arc::new(MemoryBudget::new(64 * 1024 * 1024)),
+        );
+        opts.write_dirty_keys_dir = Some(PathBuf::from("out"));
+        let names: Vec<Option<String>> = plan_dirty_key_paths(&config, &opts)
+            .into_iter()
+            .map(|p| p.map(|p| p.file_name().unwrap().to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                Some("Orders.dirty_keys.parquet".to_owned()),
+                Some("orders-2.dirty_keys.parquet".to_owned()),
+                Some("a.dirty_keys.parquet".to_owned()),
+                Some("a-2.dirty_keys.parquet".to_owned()),
+                Some("a-2-2.dirty_keys.parquet".to_owned()),
+                Some("a_2.dirty_keys.parquet".to_owned()),
+                None,
+            ]
+        );
     }
 }

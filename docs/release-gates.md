@@ -35,8 +35,16 @@ lakediff suite left/ right/ --config suite.toml --write-dirty-keys-dir out/dirty
   `pk_hash` is rejected.
 * Reports: `DiffReport.dirty_keys_path` / `dirty_key_count`; `SuiteTableReport.dirty_keys_path` /
   `dirty_key_count` (`null` when no file was written).
-* Suite files are `<slug>.<ext>` in declaration order; slug collisions get `-2`, `-3`, ... suffixes.
-  Keyless, `meta_only`, right-only, and `write_dirty_keys = false` tables are skipped (`null`).
+* Suite files are `<slug>.dirty_keys.<ext>` in declaration order (so they never clash with
+  `--write-diff-dir` files, even in the same directory); case-insensitive slug collisions get
+  `-2`, `-3`, ... suffixes. Keyless, `meta_only`, right-only, and `write_dirty_keys = false`
+  tables are skipped (`null`). A previous run's file for a table is deleted at the start of the
+  table, so a table that writes nothing (skipped, missing, errored) never leaves stale keys.
+* Under `--on-dup warn|match` the export has one row per dirty *row*: a duplicated key can appear
+  more than once (e.g. one `modified` and one `added` copy).
+* `--write-dirty-keys` must differ from `--write-diff` / `--write-triage-pack`.
+* With `--min-cosine` only, vector columns are listed in `changed_columns` by exact value, even
+  when within the cosine tolerance.
 
 ## 2. Duplicate keys: ratchet, statistics, samples
 
@@ -56,6 +64,8 @@ Definitions (identical in `check` rule reports and `DiffReport.{left,right}_dupl
 * `distinct_duplicate_keys` — number of keys with `count ≥ 2`.
 * `observed_pct` — `duplicate_pk_rows / total_rows × 100`. The rule passes iff
   `duplicate_pk_rows == 0` (threshold `0.0`) or `observed_pct ≤ max_duplicate_key_pct`.
+
+`duplicate_key_sample_limit` is capped at 1000 (sample state is held in RAM).
 
 Samples (`duplicate_key_samples` on the rule, `left_/right_duplicate_pk_samples` on diffs) are
 `{"key": {"unit_id": 9007199254740993, "period": "2026-12-01"}, "count": 4}`, ordered by count
@@ -132,6 +142,15 @@ allow_either_null = true        # default true; false makes any null a violation
 | `contract.sorted_by` | `failed_count` = adjacent out-of-order row pairs |
 | `contract.primary_key` | see section 2 |
 
+Columns that exist in the dataset schema but are missing from an individual file (schema
+evolution across files) are evaluated as null for that file's rows — never skipped.
+Float values compared against decimal bounds or decimal columns are interpreted as their
+shortest round-trip decimal (`0.1_f64` equals `"0.1"`), not their exact binary expansion.
+`sorted_by` keeps one boundary summary per out-of-order run of batches (row-contiguous batches
+are stitched eagerly); if that state exceeds a quarter of the state budget the check fails closed.
+`skip_if_same_inputs` skips the contract unless `check_skipped = true` — enable it for tables
+whose contract must gate even unchanged inputs.
+
 `--as-of <RFC3339>` (on `check` and `suite`) is the only clock; using `max_age_days` or
 `forbid_future` without it exits `2` before any scan. With `redact_samples = true` the column's
 cell text never appears in JSON, term, Markdown, SARIF, or agent-brief output; in `suite`, diff
@@ -176,9 +195,12 @@ Construction: columns are sorted by name; each row gets the existing canonical 1
 expanded with keyed BLAKE3 XOF to 2048 bits and summed mod 2^2048 (AdHash); the digest is BLAKE3 over
 the format version, schema digest, row count, and accumulator. Permuting rows, changing row groups,
 compression, file splits, or physical column order leaves the digest unchanged; duplicating a row or
-changing any cell, null, or logical type changes it. Physical encodings (`Utf8` vs `LargeUtf8` vs
-`Utf8View`, dictionary vs plain) and nullability flags are not content and do not change it.
+changing any cell, null, or logical type changes it. Physical, writer-specific details are not
+content and do not change it: `Utf8` vs `LargeUtf8` vs `Utf8View`, dictionary/run-end encoding,
+nullability flags, field metadata, list/map child field names (`item` vs `element`), map
+`keys_sorted`, and nested struct field order.
 
-Security model: the per-row hashes are 128-bit XXH3-based (non-cryptographic), so the digest detects
-accidental and pipeline-induced changes (birthday bound ≈ 2^64 rows) but is not a defence against
+Security model: the per-row hashes are 128-bit XXH3-based (non-cryptographic). Two distinct rows
+collide with probability ≈ 2^-128 (dataset-wide ≈ n²/2^129, birthday bound ≈ 2^64 rows), so the
+digest detects accidental and pipeline-induced changes, but it is not a defence against
 adversarially crafted collisions.

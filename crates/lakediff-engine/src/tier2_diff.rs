@@ -234,7 +234,9 @@ pub const DEFAULT_DUPLICATE_SAMPLE_LIMIT: usize = 10;
 struct DupCandidate {
     pk_hash: u128,
     count: u64,
-    loc: Option<RowLoc>,
+    /// A row carrying this key, and whether it lives in the left (`true`) or right source. Any
+    /// row with the same canonical key hash has the same key values, so either side will do.
+    loc: Option<(RowLoc, bool)>,
 }
 
 /// Exact per-side duplicate accounting plus a bounded, deterministic top-N candidate list.
@@ -567,8 +569,11 @@ impl DiffAccumulator {
         right_total: usize,
         left_loc: Option<RowLoc>,
         right_loc: Option<RowLoc>,
+        hint: Option<(RowLoc, bool)>,
     ) -> Result<()> {
         if left_total > 1 || right_total > 1 {
+            let l = left_loc.map(|loc| (loc, true));
+            let r = right_loc.map(|loc| (loc, false));
             match self.on_dup {
                 OnDupPolicy::Error => {
                     return Err(LakeDiffError::InvalidContract(format!(
@@ -594,7 +599,7 @@ impl DiffAccumulator {
                             DupCandidate {
                                 pk_hash,
                                 count: left_total as u64,
-                                loc: left_loc,
+                                loc: l.or(r).or(hint),
                             },
                             self.dup_sample_limit,
                         );
@@ -604,7 +609,7 @@ impl DiffAccumulator {
                             DupCandidate {
                                 pk_hash,
                                 count: right_total as u64,
-                                loc: right_loc,
+                                loc: r.or(l).or(hint),
                             },
                             self.dup_sample_limit,
                         );
@@ -758,6 +763,23 @@ impl DiffAccumulator {
     }
 }
 
+/// Conservative "would these two output paths clobber each other?" check (canonical parent
+/// directory + case-insensitive file name, so it also holds on case-insensitive filesystems).
+fn same_output_target(a: &Path, b: &Path) -> bool {
+    let key = |p: &Path| -> Option<(PathBuf, String)> {
+        let parent = match p.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        let parent = std::fs::canonicalize(&parent).unwrap_or(parent);
+        Some((
+            parent,
+            p.file_name()?.to_string_lossy().to_ascii_lowercase(),
+        ))
+    };
+    a == b || matches!((key(a), key(b)), (Some(x), Some(y)) if x == y)
+}
+
 fn validate_tolerance_opts(opts: &DiffOptions) -> Result<Option<(f64, f64)>> {
     crate::suite::validate_optional_tolerance("float_abs_tol", opts.float_abs_tol)?;
     crate::suite::validate_optional_tolerance("float_rel_tol", opts.float_rel_tol)?;
@@ -773,6 +795,13 @@ fn validate_tolerance_opts(opts: &DiffOptions) -> Result<Option<(f64, f64)>> {
             "cannot specify both --key and --keyless".to_owned(),
         ));
     }
+    if opts.duplicate_sample_limit > lakediff_core::contract::MAX_DUPLICATE_KEY_SAMPLE_LIMIT {
+        return Err(LakeDiffError::InvalidContract(format!(
+            "--duplicate-sample-limit ({}) must be <= {}",
+            opts.duplicate_sample_limit,
+            lakediff_core::contract::MAX_DUPLICATE_KEY_SAMPLE_LIMIT
+        )));
+    }
     if opts.keyless && opts.write_dirty_keys.is_some() {
         return Err(LakeDiffError::InvalidContract(
             "--write-dirty-keys requires a keyed diff and cannot be combined with --keyless"
@@ -781,6 +810,19 @@ fn validate_tolerance_opts(opts: &DiffOptions) -> Result<Option<(f64, f64)>> {
     }
     if let Some(path) = &opts.write_dirty_keys {
         crate::dirty_keys::DirtyKeysFormat::from_path(path)?;
+        for (flag, other) in [
+            ("--write-diff", opts.write_diff.as_deref()),
+            ("--write-triage-pack", opts.write_triage_pack.as_deref()),
+        ] {
+            if let Some(other) = other
+                && same_output_target(path, other)
+            {
+                return Err(LakeDiffError::InvalidContract(format!(
+                    "--write-dirty-keys and {flag} must point at different files (`{}`)",
+                    path.display()
+                )));
+            }
+        }
     }
     if opts.keyless && opts.against_snap.is_some() {
         return Err(LakeDiffError::InvalidContract(
@@ -943,6 +985,15 @@ pub async fn tier2_diff(
     opts: &DiffOptions,
 ) -> Result<DiffReport> {
     let tol = validate_tolerance_opts(opts)?;
+    if let Some(path) = &opts.write_dirty_keys {
+        // Remove a previous run's export so an early return (e.g. breaking schema) can never
+        // leave stale keys that look current.
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(LakeDiffError::Io(err)),
+        }
+    }
     if let Some(snap_path) = opts.against_snap.as_deref() {
         return diff_against_snap(snap_path, right, opts).await;
     }
@@ -1556,16 +1607,16 @@ pub async fn tier2_diff(
     };
     let left_dup_samples = hydrate_dup_samples(
         Some(left),
+        Some(right),
         &plan,
-        true,
         &acc.left_dup_side.top,
         &opts.budget,
     )
     .await?;
     let right_dup_samples = hydrate_dup_samples(
+        Some(left),
         Some(right),
         &plan,
-        false,
         &acc.right_dup_side.top,
         &opts.budget,
     )
@@ -2199,12 +2250,18 @@ async fn diff_against_snap(
         Some((p, rows)) => (Some(p), Some(rows)),
         None => (None, None),
     };
-    let left_dup_samples =
-        hydrate_dup_samples(None, &plan, true, &acc.left_dup_side.top, &opts.budget).await?;
-    let right_dup_samples = hydrate_dup_samples(
+    let left_dup_samples = hydrate_dup_samples(
+        None,
         Some(right),
         &plan,
-        false,
+        &acc.left_dup_side.top,
+        &opts.budget,
+    )
+    .await?;
+    let right_dup_samples = hydrate_dup_samples(
+        None,
+        Some(right),
+        &plan,
         &acc.right_dup_side.top,
         &opts.budget,
     )
@@ -3276,7 +3333,7 @@ fn merge_bucket_external_kway(
                 }
             }
 
-            acc.record_dup(pk, left_count, right_count, first_l_loc, first_r_loc)?;
+            acc.record_dup(pk, left_count, right_count, first_l_loc, first_r_loc, None)?;
             drain_unmatched_loc_queues(acc, pk, unmatched_l, unmatched_r)?;
         } else if has_l {
             let mut left_count = 0usize;
@@ -3289,7 +3346,7 @@ fn merge_bucket_external_kway(
                 l_queue.push(lr.loc)?;
                 next_l = left_merger.pop_next_by(cmp_inflight_record)?;
             }
-            acc.record_dup(pk, left_count, 0, first_l_loc, None)?;
+            acc.record_dup(pk, left_count, 0, first_l_loc, None, None)?;
             let mut l_iter = l_queue.into_reader()?;
             while let Some(loc) = l_iter.next_loc()? {
                 acc.offer_removed_loc(pk, loc)?;
@@ -3305,7 +3362,7 @@ fn merge_bucket_external_kway(
                 r_queue.push(rr.loc)?;
                 next_r = right_merger.pop_next_by(cmp_inflight_record)?;
             }
-            acc.record_dup(pk, 0, right_count, None, first_r_loc)?;
+            acc.record_dup(pk, 0, right_count, None, first_r_loc, None)?;
             let mut r_iter = r_queue.into_reader()?;
             while let Some(loc) = r_iter.next_loc()? {
                 acc.offer_added(pk, loc)?;
@@ -3610,13 +3667,22 @@ fn merge_build_with_probe_pending(
                 }
                 let m_total = b_end - bi;
                 let n_total = m_total - b_rem.len();
-                emit_oriented_group(pk_b, m_total, n_total, &b_rem, &[], left_is_build, acc)?;
+                emit_oriented_group(
+                    pk_b,
+                    m_total,
+                    n_total,
+                    &b_rem,
+                    &[],
+                    left_is_build,
+                    Some(build_slice[bi].loc),
+                    acc,
+                )?;
                 bi = b_end;
             }
             Ordering::Greater => {
                 let p_end = pk_group_end(probe_pending, pi, pk_p);
                 let p_grp = &probe_pending[pi..p_end];
-                emit_oriented_group(pk_p, 0, p_grp.len(), &[], p_grp, left_is_build, acc)?;
+                emit_oriented_group(pk_p, 0, p_grp.len(), &[], p_grp, left_is_build, None, acc)?;
                 pi = p_end;
             }
             Ordering::Equal => {
@@ -3632,7 +3698,16 @@ fn merge_build_with_probe_pending(
                 let visited_count = m_total - b_rem.len();
                 let p_grp = &probe_pending[pi..p_end];
                 let n_total = visited_count + p_grp.len();
-                emit_oriented_group(pk_b, m_total, n_total, &b_rem, p_grp, left_is_build, acc)?;
+                emit_oriented_group(
+                    pk_b,
+                    m_total,
+                    n_total,
+                    &b_rem,
+                    p_grp,
+                    left_is_build,
+                    Some(build_slice[bi].loc),
+                    acc,
+                )?;
                 bi = b_end;
                 pi = p_end;
             }
@@ -3650,7 +3725,16 @@ fn merge_build_with_probe_pending(
         }
         let m_total = b_end - bi;
         let n_total = m_total - b_rem.len();
-        emit_oriented_group(pk_b, m_total, n_total, &b_rem, &[], left_is_build, acc)?;
+        emit_oriented_group(
+            pk_b,
+            m_total,
+            n_total,
+            &b_rem,
+            &[],
+            left_is_build,
+            Some(build_slice[bi].loc),
+            acc,
+        )?;
         bi = b_end;
     }
 
@@ -3658,13 +3742,14 @@ fn merge_build_with_probe_pending(
         let pk_p = probe_pending[pi].pk_hash;
         let p_end = pk_group_end(probe_pending, pi, pk_p);
         let p_grp = &probe_pending[pi..p_end];
-        emit_oriented_group(pk_p, 0, p_grp.len(), &[], p_grp, left_is_build, acc)?;
+        emit_oriented_group(pk_p, 0, p_grp.len(), &[], p_grp, left_is_build, None, acc)?;
         pi = p_end;
     }
 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_oriented_group(
     pk_hash: u128,
     build_total: usize,
@@ -3672,12 +3757,30 @@ fn emit_oriented_group(
     build_rem: &[InFlightRecord],
     probe_rem: &[InFlightRecord],
     left_is_build: bool,
+    build_hint: Option<RowLoc>,
     acc: &mut DiffAccumulator,
 ) -> Result<()> {
+    let hint = build_hint.map(|loc| (loc, left_is_build));
     if left_is_build {
-        process_pk_group(acc, pk_hash, build_total, probe_total, build_rem, probe_rem)
+        process_pk_group_hinted(
+            acc,
+            pk_hash,
+            build_total,
+            probe_total,
+            build_rem,
+            probe_rem,
+            hint,
+        )
     } else {
-        process_pk_group(acc, pk_hash, probe_total, build_total, probe_rem, build_rem)
+        process_pk_group_hinted(
+            acc,
+            pk_hash,
+            probe_total,
+            build_total,
+            probe_rem,
+            build_rem,
+            hint,
+        )
     }
 }
 
@@ -3767,12 +3870,35 @@ fn process_pk_group(
     left_grp: &[InFlightRecord],
     right_grp: &[InFlightRecord],
 ) -> Result<()> {
+    process_pk_group_hinted(
+        acc,
+        pk_hash,
+        left_total,
+        right_total,
+        left_grp,
+        right_grp,
+        None,
+    )
+}
+
+/// `process_pk_group` plus a fallback key-row location (`hint`) for duplicate samples when the
+/// caller already removed exact matches from the groups (in-memory probe-skip path).
+fn process_pk_group_hinted(
+    acc: &mut DiffAccumulator,
+    pk_hash: u128,
+    left_total: usize,
+    right_total: usize,
+    left_grp: &[InFlightRecord],
+    right_grp: &[InFlightRecord],
+    hint: Option<(RowLoc, bool)>,
+) -> Result<()> {
     acc.record_dup(
         pk_hash,
         left_total,
         right_total,
         left_grp.first().map(|r| r.loc),
         right_grp.first().map(|r| r.loc),
+        hint,
     )?;
 
     if left_grp.len() == 1 && right_grp.len() == 1 {
@@ -3998,6 +4124,7 @@ fn process_snap_group(
         right_grp.len(),
         None,
         right_grp.first().map(|r| r.loc),
+        None,
     )?;
 
     if snap_grp.len() == 1 && right_grp.len() == 1 {
@@ -5559,42 +5686,63 @@ fn dup_stats(
 
 /// Materialize exact key tuples for the bounded top-N duplicate candidates of one side.
 ///
-/// Candidates without a row location (snapshot baselines) or without a source are reported
-/// hash-only (`key = {}`, `pk_hash = Some(..)`).
+/// Each candidate carries a row location from either source (same canonical key ⇒ same key
+/// values). Candidates without any location (snapshot baselines) are reported hash-only
+/// (`key = {}`, `pk_hash = Some(..)`).
 async fn hydrate_dup_samples(
-    source: Option<&dyn LakeSource>,
+    left: Option<&dyn LakeSource>,
+    right: Option<&dyn LakeSource>,
     plan: &SchemaAlignmentPlan,
-    use_left: bool,
     cands: &[DupCandidate],
     budget: &MemoryBudget,
 ) -> Result<Vec<DuplicateKeySample>> {
     if cands.is_empty() {
         return Ok(Vec::new());
     }
-    let locs: Vec<RowLoc> = cands.iter().filter_map(|c| c.loc).collect();
-    let mut key_fields: Vec<String> = Vec::with_capacity(plan.key_columns.len());
-    for k in &plan.key_columns {
-        let src = if use_left { &k.left } else { &k.right };
-        if let ColumnAlignSource::Present { field_name, .. } = src
-            && !key_fields.contains(field_name)
+    let key_fields = |use_left: bool| -> Vec<String> {
+        let mut out: Vec<String> = Vec::with_capacity(plan.key_columns.len());
+        for k in &plan.key_columns {
+            let src = if use_left { &k.left } else { &k.right };
+            if let ColumnAlignSource::Present { field_name, .. } = src
+                && !out.contains(field_name)
+            {
+                out.push(field_name.clone());
+            }
+        }
+        out
+    };
+    let mut side_batches: [Vec<HydratedBatch>; 2] = [Vec::new(), Vec::new()];
+    for (slot, (use_left, source)) in [(true, left), (false, right)].into_iter().enumerate() {
+        let locs: Vec<RowLoc> = cands
+            .iter()
+            .filter_map(|c| c.loc.filter(|(_, from_left)| *from_left == use_left))
+            .map(|(loc, _)| loc)
+            .collect();
+        if let Some(src) = source
+            && !locs.is_empty()
         {
-            key_fields.push(field_name.clone());
+            side_batches[slot] = src
+                .hydrate_rows_with_budget(
+                    &build_hydration_requests(&locs),
+                    &key_fields(use_left),
+                    budget,
+                )
+                .await?;
         }
     }
-    let batches = match source {
-        Some(src) if !locs.is_empty() => {
-            src.hydrate_rows_with_budget(&build_hydration_requests(&locs), &key_fields, budget)
-                .await?
-        }
-        _ => Vec::new(),
-    };
-    let idx = index_hydrated(&batches);
+    let side_idx = [
+        index_hydrated(&side_batches[0]),
+        index_hydrated(&side_batches[1]),
+    ];
     let mut out = Vec::with_capacity(cands.len());
     for cand in cands {
-        let hit = cand
-            .loc
-            .and_then(|loc| idx.get(&(loc.file_idx, loc.row_offset)).copied());
-        let Some((b_idx, r_idx)) = hit else {
+        let hit = cand.loc.and_then(|(loc, from_left)| {
+            let slot = usize::from(!from_left);
+            side_idx[slot]
+                .get(&(loc.file_idx, loc.row_offset))
+                .map(|&(b, r)| (slot, from_left, b, r))
+        });
+        let Some((slot, from_left, b_idx, r_idx)) = hit else {
             out.push(DuplicateKeySample {
                 key: OrderedJsonMap::default(),
                 count: cand.count,
@@ -5602,10 +5750,10 @@ async fn hydrate_dup_samples(
             });
             continue;
         };
-        let batch = &batches[b_idx].batch;
+        let batch = &side_batches[slot][b_idx].batch;
         let mut key = Vec::with_capacity(plan.key_columns.len());
         for k in &plan.key_columns {
-            let src = if use_left { &k.left } else { &k.right };
+            let src = if from_left { &k.left } else { &k.right };
             let value = match src {
                 ColumnAlignSource::Present { field_name, .. } => batch
                     .column_by_name(field_name)

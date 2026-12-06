@@ -226,7 +226,9 @@ impl LocalParquetSource {
                     reason: "listed path is not a regular file".to_owned(),
                 });
             }
-            sorted.push(f.clone());
+            // Canonicalize so `dir/a.parquet`, `/abs/dir/a.parquet`, and symlinks to the same
+            // file are recognised as one file (duplicates are an error, never double-scanned).
+            sorted.push(std::fs::canonicalize(f)?);
         }
         sorted.sort();
         if let Some(w) = sorted.windows(2).find(|w| w[0] == w[1]) {
