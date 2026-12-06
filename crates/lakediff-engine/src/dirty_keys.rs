@@ -84,7 +84,7 @@ impl DirtyKeysFormat {
 
 enum Sink {
     Parquet {
-        writer: ArrowWriter<BufWriter<File>>,
+        writer: Box<ArrowWriter<BufWriter<File>>>,
         schema: SchemaRef,
         buffered_rows: usize,
     },
@@ -160,7 +160,7 @@ impl DirtyKeysWriter {
                     ArrowWriter::try_new(BufWriter::new(file), Arc::clone(&schema), Some(props))
                         .map_err(|e| LakeDiffError::Parquet(e.to_string()))?;
                 Sink::Parquet {
-                    writer,
+                    writer: Box::new(writer),
                     schema,
                     buffered_rows: 0,
                 }

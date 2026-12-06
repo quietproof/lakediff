@@ -390,7 +390,7 @@ async fn suite_jobs_parallel_is_byte_identical_and_declaration_ordered() {
             .unwrap();
         let names: Vec<&str> = rep.tables.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["a", "b", "c", "d", "e", "gone"]);
-        assert_eq!(rep.tables[5].status, SuiteTableStatus::MissingRight);
+        assert_eq!(rep.tables[5].status, SuiteTableStatus::MissingLeft);
         assert!(
             rep.failures
                 .iter()
