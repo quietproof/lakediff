@@ -1,6 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## 0.7.1
+
+Safety and fail-closed release after an adversarial review of 0.7.0. Fixes data-loss paths where an output flag could delete or truncate an input, rules and readers that could report clean on data they could not see, and gates releases on the full CI suite. Behaviour changes are marked below; no CLI flags, TOML keys or JSON fields were removed.
 
 - **Fix:** `suite --write-diff-dir` now names diff outputs with the same case-insensitive collision-free planner as dirty-key exports (`<slug>.parquet`, then `<slug>-2.parquet`, ...), so tables like `Orders` and `orders` no longer overwrite each other's diff file. Names are unchanged for suites without collisions.
 - **Fix:** phase-2 attribution (including the float-tolerance verdict) now fails closed with an error (exit 2) when a modified-pair candidate's row cannot be re-read, matching `--write-diff`. Previously such pairs were silently left out of the tolerance verdict, column attribution, samples, and exports while still counted as modified.
