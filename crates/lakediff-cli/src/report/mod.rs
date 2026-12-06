@@ -373,3 +373,114 @@ mod tests {
         assert_eq!(payload.default_uri(), "s3://bucket/v2");
     }
 }
+
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use std::collections::BTreeMap;
+
+    use lakediff_core::schema::{SchemaDiff, SchemaMode};
+    use lakediff_engine::report::{
+        AttributionMode, CheckReport, DiffReport, ExitOutcome, SuiteTableReport, SuiteTableStatus,
+    };
+
+    pub(crate) fn base_diff_report() -> DiffReport {
+        DiffReport {
+            left_uri: "left.parquet".to_owned(),
+            right_uri: "right.parquet".to_owned(),
+            against_snap: None,
+            key_columns: vec!["id".to_owned()],
+            schema_mode: SchemaMode::Evolve,
+            left_files: 1,
+            right_files: 1,
+            left_rows: 100,
+            right_rows: 100,
+            added: 0,
+            removed: 0,
+            modified: 0,
+            within_tolerance_rows: 0,
+            exported_diff_path: None,
+            exported_diff_rows: 0,
+            pruned_files: 0,
+            pruned_row_groups: 0,
+            pruned_rows: 0,
+            scan_path: "path_a".to_owned(),
+            memory_limit_resolved_bytes: 256 * 1024 * 1024,
+            memory_limit_source: "default".to_owned(),
+            spill_triggered: false,
+            l2_spill_triggered: false,
+            duplicate_pk_count: 0,
+            left_duplicate_pk_count: 0,
+            right_duplicate_pk_count: 0,
+            left_duplicate_pk_samples: Vec::new(),
+            right_duplicate_pk_samples: Vec::new(),
+            left_duplicate_stats: None,
+            right_duplicate_stats: None,
+            canonicalized_float_count: 0,
+            baseline_hash_only: false,
+            schema_diff: SchemaDiff::default(),
+            attribution_mode: AttributionMode::Exact,
+            column_attribution: BTreeMap::new(),
+            column_attribution_details: Vec::new(),
+            segment_attribution: Vec::new(),
+            samples: Vec::new(),
+            metadata_diff: Vec::new(),
+            pruning_disabled_reason: None,
+            expect_results: Vec::new(),
+            shapley_attributions: Vec::new(),
+            transition_matrix: Vec::new(),
+            keyless: false,
+            iblt_fast_path: false,
+            page_skip: None,
+            vector_diff: Vec::new(),
+            triage_pack_path: None,
+            triage_pack_rows: 0,
+            dirty_keys_path: None,
+            dirty_key_count: None,
+            findings: Vec::new(),
+            outcome: ExitOutcome::Clean,
+        }
+    }
+
+    pub(crate) fn base_suite_table() -> SuiteTableReport {
+        SuiteTableReport {
+            name: "users".to_owned(),
+            left_uri: "v1/users".to_owned(),
+            right_uri: "v2/users".to_owned(),
+            status: SuiteTableStatus::Clean,
+            outcome: ExitOutcome::Clean,
+            added: 0,
+            removed: 0,
+            modified: 0,
+            within_tolerance_rows: 0,
+            pruned_files: 0,
+            pruned_row_groups: 0,
+            contract_passed: Some(true),
+            top_changed_columns: vec![],
+            error: None,
+            diff_report: None,
+            check_report: None,
+            dirty_keys_path: None,
+            dirty_key_count: None,
+        }
+    }
+
+    pub(crate) fn base_check_report() -> CheckReport {
+        CheckReport {
+            uri: "data.parquet".to_owned(),
+            baseline_uri: None,
+            contract_path: None,
+            total_files: 1,
+            total_rows: 10,
+            unique_spill_triggered: false,
+            canonicalized_float_count: 0,
+            memory_limit_resolved_bytes: 0,
+            memory_limit_source: String::new(),
+            rules: vec![],
+            drift: BTreeMap::new(),
+            vector_drift: Vec::new(),
+            stitching_drift: Vec::new(),
+            findings: vec![],
+            outcome: ExitOutcome::Finding,
+        }
+    }
+}
