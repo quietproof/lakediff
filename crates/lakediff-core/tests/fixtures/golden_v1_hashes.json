@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "scenarios": [
+    {
+      "name": "primitives_and_temporal",
+      "pk_hashes": [
+        "cfcd61e9c286a9a16191b3a87cffeb66",
+        "d2a3571b778e08a3fbf8c8b9c23426b0",
+        "a4a3b873371bbe61ca165a4585760b21",
+        "d55a80522d7395b2fa3b51505a35451a"
+      ],
+      "val_hashes": [
+        "aff970a73ce0034b",
+        "ab4debf48636a16d",
+        "5175f047da543979",
+        "81eb7fe44d48db35"
+      ],
+      "canonicalized_float_count": 8
+    },
+    {
+      "name": "nested_and_encoded",
+      "pk_hashes": [
+        "ffe1042c4c3ab49035e07614f6590fa5",
+        "e5827dbcf748ceabc7ead8a2a008f267",
+        "60142acc84c4addb64983e4aad3c4bed",
+        "707094563deb6460398467a9c208c507"
+      ],
+      "val_hashes": [
+        "b71e934d2dcd711d",
+        "56fb194484f97947",
+        "479542086a87ed7f",
+        "baeb1f1f6948e22f"
+      ],
+      "canonicalized_float_count": 13
+    },
+    {
+      "name": "default_scalars_mix",
+      "pk_hashes": [
+        "00e78d0d1727d30c0845036e7f98e5c2",
+        "f5290c93445ba0de70010fa76c7018c9",
+        "20ed6434163f31dd2b5e2687e4093638"
+      ],
+      "val_hashes": [
+        "ffbe4511e68b038e",
+        "106e8898427681d5",
+        "6d789c8b4eab1d20"
+      ],
+      "canonicalized_float_count": 21
+    },
+    {
+      "name": "decimal_mixed_scales",
+      "pk_hashes": [
+        "c1fc0f1b5569f12f2fce462329dc0602",
+        "419838ca23ba5663637cdfedf6bcfa89",
+        "989539eb26a8bbf21123a64fd13600c2",
+        "d00b4c0a4b45d97c0d627eb896009460"
+      ],
+      "val_hashes": [
+        "9f9d0ed46c2990e6",
+        "ca219aa576b068b0",
+        "76ffb8d854f004a6",
+        "dbda018ea132e1ba"
+      ],
+      "canonicalized_float_count": 0
+    }
+  ]
+}

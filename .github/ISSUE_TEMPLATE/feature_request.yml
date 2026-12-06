@@ -1,0 +1,17 @@
+name: Feature Request
+description: Suggest support for a lakehouse format, output target, or verification check
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Use case
+      description: What workflow or CI gate are you trying to automate?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed CLI or contract behavior
+      description: Expected flags, schema rules, or output format.

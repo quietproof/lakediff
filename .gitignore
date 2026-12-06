@@ -1,0 +1,12 @@
+target/
+.DS_Store
+*.snap
+benches/fixtures/
+.pytest_cache/
+__pycache__/
+.agents/
+research/
+PLAN.md
+PLAN_V2.md
+PLAN_V4_V5.md
+lakediff PLAN Rev 3 — Critical Review.md

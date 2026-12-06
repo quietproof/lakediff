@@ -1,0 +1,48 @@
+{
+  "left_uri": "crates/lakediff-engine/tests/fixtures/golden_v1.snap",
+  "right_uri": "crates/lakediff-engine/tests/fixtures/golden_v1_input.parquet",
+  "against_snap": "crates/lakediff-engine/tests/fixtures/golden_v1.snap",
+  "key_columns": [
+    "id"
+  ],
+  "schema_mode": "Evolve",
+  "left_files": 0,
+  "right_files": 1,
+  "left_rows": 16,
+  "right_rows": 16,
+  "added": 0,
+  "removed": 0,
+  "modified": 0,
+  "pruned_files": 0,
+  "pruned_rows": 0,
+  "spill_triggered": false,
+  "l2_spill_triggered": false,
+  "duplicate_pk_count": 0,
+  "canonicalized_float_count": 9,
+  "baseline_hash_only": true,
+  "schema_diff": {
+    "added": [],
+    "removed": [],
+    "changed": [],
+    "shared_columns": [
+      "bin",
+      "dec",
+      "dt",
+      "f32",
+      "f64",
+      "flag",
+      "id",
+      "kv",
+      "meta",
+      "tags",
+      "ts_naive",
+      "ts_utc",
+      "txt"
+    ]
+  },
+  "attribution_mode": "exact",
+  "column_attribution": {},
+  "samples": [],
+  "findings": [],
+  "outcome": "clean"
+}

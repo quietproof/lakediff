@@ -1,0 +1,43 @@
+name: lakediff Data Gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  data-gate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run contract & drift check (SARIF + Step Summary)
+        run: |
+          lakediff check data/current.parquet \
+            --contract examples/contract.toml \
+            --baseline data/baseline.profile.json \
+            --format sarif \
+            --report lakediff.sarif
+
+          lakediff diff data/baseline.parquet data/current.parquet \
+            --key order_id \
+            --max-diff 0.5% \
+            --shapley \
+            --format markdown >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run multi-table release suite (Agent Brief)
+        if: hashFiles('suite.toml') != ''
+        run: |
+          lakediff suite releases/previous releases/current \
+            --config suite.toml \
+            --format agent-brief \
+            --report suite.agent-brief.json
+
+      - name: Upload SARIF report
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: lakediff.sarif

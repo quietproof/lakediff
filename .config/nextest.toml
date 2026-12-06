@@ -1,0 +1,6 @@
+[test-groups.heavy-io]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'test(/(spill|benchmark_smoke|large_|duckdb_oracle)/)'
+test-group = "heavy-io"

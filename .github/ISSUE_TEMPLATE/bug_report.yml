@@ -1,0 +1,24 @@
+name: Bug Report
+description: Report incorrect diff counts, crashes, OOMs, or contract/drift bugs
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Command run, expected behavior, actual output, and exit code (`0`, `1`, or `2`).
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: lakediff version
+      placeholder: "e.g. lakediff 0.5.0"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Parquet/DuckLake writer details (PyArrow, DuckDB, Spark, Polars) or small script to reproduce.

@@ -1,0 +1,353 @@
+pub(crate) mod agent_brief;
+pub(crate) mod json;
+pub(crate) mod markdown;
+pub(crate) mod sarif;
+pub(crate) mod term;
+
+use lakediff_core::Result;
+use lakediff_core::drift::DriftStatus;
+use lakediff_core::shapley::{ShapleyMetric, SliceAttributionResult};
+use lakediff_engine::report::{
+    CheckReport, DiffReport, ExitOutcome, Finding, InspectReport, MetaDiffReport,
+    MetadataDiffEntry, RuleResult, SnapshotReport, SuiteReport, TransitionPair, VectorDiffSummary,
+    VectorDriftReport,
+};
+use lakediff_engine::{InitReport, InitTableSuggestion};
+
+use crate::cli::OutputFormat;
+
+/// Unified report payload produced by any `lakediff` subcommand.
+#[derive(Debug, Clone)]
+pub(crate) enum ReportPayload {
+    Inspect(InspectReport),
+    MetaDiff(MetaDiffReport),
+    Diff(Box<DiffReport>),
+    Check(CheckReport),
+    Snapshot(SnapshotReport),
+    Suite(Box<SuiteReport>),
+    Init(Box<InitReport>),
+}
+
+impl ReportPayload {
+    pub(crate) fn outcome(&self) -> ExitOutcome {
+        match self {
+            Self::Inspect(r) => r.outcome,
+            Self::MetaDiff(r) => r.outcome,
+            Self::Diff(r) => r.outcome,
+            Self::Check(r) => r.outcome,
+            Self::Snapshot(r) => r.outcome,
+            Self::Suite(r) => r.outcome,
+            Self::Init(r) => r.outcome,
+        }
+    }
+
+    pub(crate) fn findings(&self) -> &[Finding] {
+        match self {
+            Self::Inspect(r) => &r.findings,
+            Self::MetaDiff(r) => &r.findings,
+            Self::Diff(r) => &r.findings,
+            Self::Check(r) => &r.findings,
+            Self::Snapshot(r) => &r.findings,
+            Self::Suite(r) => &r.findings,
+            Self::Init(r) => &r.findings,
+        }
+    }
+
+    pub(crate) fn default_uri(&self) -> &str {
+        match self {
+            Self::Inspect(r) => &r.uri,
+            Self::MetaDiff(r) => &r.right_uri,
+            Self::Diff(r) => &r.right_uri,
+            Self::Check(r) => &r.uri,
+            Self::Snapshot(r) => &r.source_uri,
+            Self::Suite(r) => &r.right_root,
+            Self::Init(r) => &r.target_uri,
+        }
+    }
+}
+
+/// Sanitize untrusted strings for terminal and Markdown display by stripping ANSI
+/// escape sequences (CSI/OSC) and escaping control characters.
+pub(crate) fn sanitize_display(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.peek().copied() {
+                // CSI sequence: ESC [ <params> <intermediates> <final>
+                Some('[') => {
+                    chars.next();
+                    while let Some(&next) = chars.peek() {
+                        chars.next();
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                        if !(' '..='?').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                // OSC sequence: ESC ] ... (BEL | ST)
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' || next == '\u{009C}' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // Bare ESC
+                _ => out.push_str("\\x1b"),
+            },
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{{{:04X}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Render a [`ReportPayload`] into the requested [`OutputFormat`].
+pub(crate) fn render(payload: &ReportPayload, format: OutputFormat) -> Result<String> {
+    match format {
+        OutputFormat::Term => Ok(term::render(payload)),
+        OutputFormat::Json => json::render(payload),
+        OutputFormat::Markdown => Ok(markdown::render(payload)),
+        OutputFormat::Sarif => sarif::render(payload),
+        OutputFormat::AgentBrief => agent_brief::render(payload),
+    }
+}
+
+pub(super) fn fmt_yes_no(v: bool) -> &'static str {
+    if v { "yes" } else { "no" }
+}
+
+pub(super) fn fmt_opt_f64(v: Option<f64>) -> String {
+    v.map_or_else(|| "-".to_owned(), |n| format!("{n:.4}"))
+}
+
+pub(super) fn fmt_shapley_metric(metric: ShapleyMetric) -> &'static str {
+    match metric {
+        ShapleyMetric::Count => "count",
+        ShapleyMetric::Sum => "sum",
+        ShapleyMetric::Avg => "avg",
+        ShapleyMetric::PopVariance => "pop_variance",
+    }
+}
+
+pub(super) fn vector_drift_rows(
+    entries: &[VectorDriftReport],
+    fmt_status: fn(DriftStatus) -> &'static str,
+) -> Vec<Vec<String>> {
+    entries
+        .iter()
+        .map(|v| {
+            let (metric, estimate, bounds) = match &v.sw2 {
+                Some(sw2) => (
+                    sw2.metric_name.clone(),
+                    format!("{:.6}", sw2.estimate),
+                    format!("[{:.6}, {:.6}]", sw2.lower_bound, sw2.upper_bound),
+                ),
+                None => ("-".to_owned(), "-".to_owned(), "-".to_owned()),
+            };
+            vec![
+                v.column.clone(),
+                fmt_status(v.status).to_owned(),
+                v.dim.map_or_else(|| "-".to_owned(), |d| d.to_string()),
+                metric,
+                estimate,
+                bounds,
+                v.reason.as_deref().unwrap_or("-").to_owned(),
+            ]
+        })
+        .collect()
+}
+
+pub(super) fn vector_diff_rows(entries: &[VectorDiffSummary]) -> Vec<Vec<String>> {
+    entries
+        .iter()
+        .map(|v| {
+            let sw2_str = match &v.sw2 {
+                Some(sw2) => format!(
+                    "{}: {:.6} [{:.6}, {:.6}]",
+                    sw2.metric_name, sw2.estimate, sw2.lower_bound, sw2.upper_bound
+                ),
+                None => "-".to_owned(),
+            };
+            vec![
+                v.column.clone(),
+                v.matched_pairs.to_string(),
+                v.within_tolerance_pairs.to_string(),
+                v.drifted_pairs.to_string(),
+                format!("{:.6}", v.mean_cosine_distance),
+                format!("{:.6}", v.max_cosine_distance),
+                format!("{:.6}", v.max_norm_rel_delta),
+                sw2_str,
+            ]
+        })
+        .collect()
+}
+
+pub(super) fn init_table_rows(tables: &[InitTableSuggestion]) -> Vec<Vec<String>> {
+    tables
+        .iter()
+        .map(|t| {
+            vec![
+                t.name.clone(),
+                t.path.clone(),
+                t.row_count.to_string(),
+                fmt_yes_no(t.keyless).to_owned(),
+                if t.key_columns.is_empty() {
+                    "-".to_owned()
+                } else {
+                    t.key_columns.join(", ")
+                },
+                if t.vector_columns.is_empty() {
+                    "-".to_owned()
+                } else {
+                    t.vector_columns.join(", ")
+                },
+                if t.suspected_binary_vector_columns.is_empty() {
+                    "-".to_owned()
+                } else {
+                    t.suspected_binary_vector_columns.join(", ")
+                },
+                t.contract_path.as_deref().unwrap_or("-").to_owned(),
+            ]
+        })
+        .collect()
+}
+
+pub(super) fn metadata_diff_rows(entries: &[MetadataDiffEntry]) -> Vec<Vec<String>> {
+    entries
+        .iter()
+        .map(|e| {
+            vec![
+                e.key.clone(),
+                if e.left_values.is_empty() {
+                    "-".to_owned()
+                } else {
+                    e.left_values.join(", ")
+                },
+                if e.right_values.is_empty() {
+                    "-".to_owned()
+                } else {
+                    e.right_values.join(", ")
+                },
+            ]
+        })
+        .collect()
+}
+
+pub(super) fn expect_result_rows(results: &[RuleResult]) -> Vec<Vec<String>> {
+    results
+        .iter()
+        .map(|r| {
+            vec![
+                r.rule_id.clone(),
+                r.column.as_deref().unwrap_or("-").to_owned(),
+                if r.passed { "PASS" } else { "FAIL" }.to_owned(),
+                r.failed_count.to_string(),
+                r.message.clone(),
+            ]
+        })
+        .collect()
+}
+
+pub(super) fn shapley_slice_rows(slices: &[SliceAttributionResult]) -> Vec<Vec<String>> {
+    slices
+        .iter()
+        .map(|s| {
+            vec![
+                s.slice_key.clone(),
+                format!("{:.4}", s.contribution),
+                s.left_count.to_string(),
+                s.right_count.to_string(),
+                fmt_opt_f64(s.rate_effect),
+                fmt_opt_f64(s.mix_effect),
+            ]
+        })
+        .collect()
+}
+
+pub(super) fn transition_pair_rows(pairs: &[TransitionPair]) -> Vec<Vec<String>> {
+    pairs
+        .iter()
+        .map(|p| {
+            vec![
+                p.from_val.clone(),
+                p.to_val.clone(),
+                p.count.to_string(),
+                format!("{:.2}%", p.pct_of_modified),
+            ]
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[cfg_attr(test, allow(clippy::unwrap_used))]
+mod tests {
+    use lakediff_engine::report::{ExitOutcome, Finding, Severity, SuiteReport};
+
+    use super::{ReportPayload, sanitize_display};
+
+    #[test]
+    fn sanitize_display_strips_ansi_and_escapes_controls() {
+        assert_eq!(sanitize_display("\x1b[31mred\x1b[0m"), "red");
+        assert_eq!(
+            sanitize_display("\x1b]8;;https://evil.test\x07link\x1b]8;;\x07"),
+            "link"
+        );
+        assert_eq!(sanitize_display("\x1b]0;title\x1b\\body"), "body");
+        assert_eq!(sanitize_display("bare\x1besc"), "bare\\x1besc");
+        assert_eq!(sanitize_display("a\nb\rc\td\0e"), "a\\nb\\rc\\td\\0e");
+        assert_eq!(
+            sanitize_display("c0\x01c1\u{0085}"),
+            "c0\\u{0001}c1\\u{0085}"
+        );
+        assert_eq!(sanitize_display("café 🚀"), "café 🚀");
+    }
+
+    #[test]
+    fn report_payload_suite_accessors_match_report() {
+        let suite = SuiteReport {
+            left_root: "s3://bucket/v1".to_owned(),
+            right_root: "s3://bucket/v2".to_owned(),
+            config_path: "suite.toml".to_owned(),
+            tables_total: 1,
+            tables_clean: 0,
+            tables_with_findings: 1,
+            tables_errored: 0,
+            total_added: 2,
+            total_removed: 0,
+            total_modified: 1,
+            total_within_tolerance: 3,
+            tables: vec![],
+            findings: vec![Finding {
+                rule_id: "diff.row_changes".to_owned(),
+                severity: Severity::Warning,
+                column: None,
+                message: "changes found".to_owned(),
+                location: Some("s3://bucket/v2/orders".to_owned()),
+            }],
+            outcome: ExitOutcome::Finding,
+            memory_limit_resolved_bytes: 0,
+            memory_limit_source: String::new(),
+        };
+        let payload = ReportPayload::Suite(Box::new(suite));
+        assert_eq!(payload.outcome(), ExitOutcome::Finding);
+        assert_eq!(payload.findings().len(), 1);
+        assert_eq!(payload.default_uri(), "s3://bucket/v2");
+    }
+}

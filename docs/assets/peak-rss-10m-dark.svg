@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="290" viewBox="0 0 820 290" role="img" aria-label="Peak RSS on 10M x 15 Parquet diff (log scale)">
+  <rect x="0.5" y="0.5" width="819" height="289" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="24" y="34" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="16" font-weight="600" fill="#e6edf3">Peak Memory (RSS) on 10M x 15 Parquet Diff (lower is better, log scale)</text>
+  <text x="24" y="54" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" fill="#8b949e">5-run median/report · MacBook Pro Apple M5 Pro (64 GB RAM) · /usr/bin/time -l maximum resident set size</text>
+  <line x1="272.6" y1="72" x2="272.6" y2="246" stroke="#21262d" stroke-width="1"/>
+  <text x="272.6" y="264" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#8b949e">32 MiB</text>
+  <line x1="353.1" y1="72" x2="353.1" y2="246" stroke="#3fb950" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <text x="353.1" y="264" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#3fb950">128 MiB</text>
+  <line x1="433.7" y1="72" x2="433.7" y2="246" stroke="#21262d" stroke-width="1"/>
+  <text x="433.7" y="264" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#8b949e">512 MiB</text>
+  <line x1="514.2" y1="72" x2="514.2" y2="246" stroke="#21262d" stroke-width="1"/>
+  <text x="514.2" y="264" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#8b949e">2 GiB</text>
+  <line x1="594.7" y1="72" x2="594.7" y2="246" stroke="#21262d" stroke-width="1"/>
+  <text x="594.7" y="264" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#8b949e">8 GiB</text>
+  <text x="359.1" y="82" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#3fb950">CI cap: 128 MiB</text>
+  <text x="193" y="109" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="500" fill="#e6edf3">lakediff (128 MiB limit)</text>
+  <rect x="205" y="94" width="125.9" height="22" rx="4" fill="#2f81f7"/>
+  <text x="338.9" y="109" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5" font-weight="500" fill="#e6edf3">87.31 MiB (PASS · 1.96 s)</text>
+  <text x="193" y="147" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="500" fill="#e6edf3">DuckDB (128 MB, 4T)</text>
+  <rect x="205" y="132" width="182.6" height="22" rx="4" fill="#f85149"/>
+  <text x="395.6" y="147" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5" font-weight="500" fill="#e6edf3">231.89 MiB (OOM / FAIL)</text>
+  <text x="193" y="185" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="500" fill="#e6edf3">DuckDB (default)</text>
+  <rect x="205" y="170" width="326.9" height="22" rx="4" fill="#484f58"/>
+  <text x="539.9" y="185" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5" font-weight="500" fill="#8b949e">2.71 GiB (PASS · 0.36 s)</text>
+  <text x="193" y="223" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="500" fill="#e6edf3">PyArrow (in-memory)</text>
+  <rect x="205" y="208" width="397.3" height="22" rx="4" fill="#484f58"/>
+  <text x="610.3" y="223" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5" font-weight="500" fill="#8b949e">9.11 GiB (PASS · 1.26 s)</text>
+</svg>

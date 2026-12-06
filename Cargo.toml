@@ -1,0 +1,76 @@
+[workspace]
+members = [
+  "crates/lakediff-core",
+  "crates/lakediff-source",
+  "crates/lakediff-engine",
+  "crates/lakediff-cli",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.5.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+rust-version = "1.85"
+description = "Bounded-memory CLI for Parquet, DuckLake, and embedding dataset verification"
+repository = "https://github.com/quietproof/lakediff"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unwrap_used = "deny"
+print_stdout = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[workspace.dependencies]
+lakediff-core = { path = "crates/lakediff-core", version = "0.5.0" }
+lakediff-source = { path = "crates/lakediff-source", version = "0.5.0" }
+lakediff-engine = { path = "crates/lakediff-engine", version = "0.5.0" }
+
+arrow-array = "60.2.0"
+arrow-buffer = "60.2.0"
+arrow-schema = "60.2.0"
+parquet = { version = "60.2.0", features = ["arrow", "async"] }
+object_store = { version = "0.14.2", features = [
+  "aws",
+  "gcp",
+  "azure",
+  "http",
+] }
+
+twox-hash = { version = "2.1.5", features = ["xxhash3_128", "xxhash3_64"] }
+datasketches = { version = "0.7.0", features = ["kll", "cpc"] }
+crc32fast = "1.5.6"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+roaring = "0.12.0"
+
+clap = { version = "4.6.10", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+regex = "1"
+bytes = "1"
+thiserror = "2"
+tokio = { version = "1", features = [
+  "rt-multi-thread",
+  "macros",
+  "sync",
+  "fs",
+] }
+futures = "0.3"
+
+proptest = "1"
+tempfile = "3"
+divan = "0.1.21"

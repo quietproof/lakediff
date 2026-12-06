@@ -1,0 +1,34 @@
+# Changelog
+
+## 0.5.0
+
+- Added streaming vector diff (`--vector-col`, `--min-cosine`, `--norm-tol`) for `f16le`, `f32le`, `f64le` binary embeddings and Arrow float lists.
+- Added `sw2_64_rademacher` Sliced Wasserstein distribution drift with triangle-inequality bounds and 6-bit SimHash cross-modal stitching (`cJSD`, `MI_corr`).
+- Added `--write-triage-pack` exporting bounded `.jsonl` and ZSTD `.parquet` triage packs with canonical PK hashes.
+- Added `--keyless` multiset diff using an 80 KiB checksummed IBLT fast path with automatic exact radix-spill fallback.
+- Added byte-exact Parquet `OffsetIndex` page skipping, built-in `Sbbf` Bloom probing, and canonical Parquet `VARIANT` hashing across unshredded and shredded layouts.
+- Added Shewchuk exact floating-point expansion sums (`ExactFloatSum`) for permutation-invariant Shapley and `max_sum_delta_pct` checks.
+- Fixed MCP suite path traversal validation, `agent-brief` DuckDB shell quoting, ODCS YAML 1.2 alias-bomb bounds, and 128 MiB Peak RSS concurrency caps.
+
+## 0.4.0
+
+- Raised default `--memory-limit` to `256MiB` while preserving the `128MiB` CI RSS gate.
+- Added `--select` column allowlist and `--expect` diff-time assertions (`forbid_changes_on`, `max_val_to_null_pct`, `max_sum_delta_pct`, `key_multiplicity_max`).
+- Added zero-dependency ODCS v3.2 YAML parser and `lakediff import-odcs` command.
+- Added `lakediff init` directory/table/PK scaffolder.
+- Added exact midpoint slice decomposition (`--shapley`), Top-25 transition matrix, Tier-0 `key_value_metadata` diff, `page_rss_hazard`, `--format agent-brief` (<= 4096 bytes), and dual-era `lakediff mcp` server.
+
+## 0.3.0
+
+- Added multi-table `lakediff suite` runner.
+- Added streaming ZSTD `--write-diff` Parquet export.
+- Added `--float-tol` and `--rel-tol` floating-point tolerance modes.
+
+## 0.2.0
+
+- Added column-major hashing, Path B one-column streaming projection, and 4-gate content-verified short-circuiting.
+- Added `--memory-limit auto` and hybrid `Magic -> CRC -> Version` `.snap` decoding.
+
+## 0.1.0
+
+- Initial release with Tier 0 metadata inspection, Tier 1 contracts and KLL/CPC drift, Tier 2 out-of-core 128-bit PK diff, `LKDFSNAP` baselines, SQLite DuckLake 1.0/1.1 support, and SARIF 2.1.0 output.

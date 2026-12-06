@@ -1,0 +1,28 @@
+[package]
+name = "lakediff-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "lakediff"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+lakediff-core.workspace = true
+lakediff-source.workspace = true
+lakediff-engine.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
