@@ -443,6 +443,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn equal_size_multisets_differing_only_in_multiplicity() {
+        // A sum that let equal rows cancel (XOR) would map both {a,a,b} and {b,c,c} to {b}; the
+        // mixed-in row count cannot tell them apart because both have three rows.
+        let aab = hash_batch(&rows(&[(1, "a"), (1, "a"), (2, "b")])).await;
+        let bcc = hash_batch(&rows(&[(2, "b"), (3, "c"), (3, "c")])).await;
+        assert_eq!(aab.row_count, bcc.row_count);
+        assert_ne!(aab.digest_blake3, bcc.digest_blake3);
+    }
+
+    #[tokio::test]
     async fn cell_null_type_and_rename_sensitivity() {
         let base = hash_batch(&rows(&[(1, "a"), (2, "b")])).await;
         let changed = hash_batch(&rows(&[(1, "a"), (2, "c")])).await;
