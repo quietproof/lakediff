@@ -501,7 +501,7 @@ pub async fn run_suite(
         Some(bytes) => Arc::new(MemoryBudget::new(bytes)),
         None => Arc::clone(&budget),
     };
-    let dirty_paths = plan_dirty_key_paths(config, opts);
+    let output_paths = plan_output_paths(config, opts);
 
     let results: Vec<Option<SingleTableOutcome>> = if workers <= 1 {
         let mut out = Vec::with_capacity(table_count);
@@ -513,7 +513,7 @@ pub async fn run_suite(
                 table,
                 opts,
                 &table_budget,
-                dirty_paths[idx].as_deref(),
+                &output_paths[idx],
             )
             .await;
             let stop = opts.fail_fast && res.report.outcome != ExitOutcome::Clean;
@@ -530,7 +530,7 @@ pub async fn run_suite(
             config,
             opts,
             &table_budget,
-            &dirty_paths,
+            &output_paths,
             workers,
         )?
     };
@@ -609,7 +609,7 @@ fn run_tables_parallel(
     config: &SuiteConfig,
     opts: &SuiteRunOptions,
     table_budget: &Arc<MemoryBudget>,
-    dirty_paths: &[Option<PathBuf>],
+    output_paths: &[TableOutputPaths],
     workers: usize,
 ) -> Result<Vec<Option<SingleTableOutcome>>> {
     use std::sync::Mutex;
@@ -661,7 +661,7 @@ fn run_tables_parallel(
                             table,
                             opts,
                             &own_budget,
-                            dirty_paths[idx].as_deref(),
+                            &output_paths[idx],
                         ));
                         if res.report.outcome != ExitOutcome::Clean {
                             first_failure.fetch_min(idx, AtomicOrdering::SeqCst);
@@ -689,7 +689,11 @@ fn run_tables_parallel(
     // dirty-key exports they produced to keep files and report consistent.
     let cut = first_failure.load(AtomicOrdering::SeqCst);
     if opts.fail_fast && cut != usize::MAX {
-        for path in dirty_paths.iter().skip(cut + 1).flatten() {
+        for path in output_paths
+            .iter()
+            .skip(cut + 1)
+            .filter_map(|p| p.dirty_keys.as_ref())
+        {
             remove_stale_file(path)?;
         }
     }
@@ -728,15 +732,50 @@ fn prevalidate_as_of_requirements(config: &SuiteConfig, config_path: &Path) -> R
     Ok(())
 }
 
-/// Deterministic, collision-free dirty-key export paths in declaration order
-/// (`<slug>.<ext>`, then `<slug>-2.<ext>`, ...). `None` when the table cannot produce keys.
+/// Per-table export paths, planned once for the whole suite so no two tables share a file.
+#[derive(Clone, Default)]
+struct TableOutputPaths {
+    diff: Option<PathBuf>,
+    dirty_keys: Option<PathBuf>,
+}
+
+fn plan_output_paths(config: &SuiteConfig, opts: &SuiteRunOptions) -> Vec<TableOutputPaths> {
+    let diff = plan_unique_paths(config, opts.write_diff_dir.as_deref(), "parquet", |table| {
+        !table.meta_only
+    });
+    plan_dirty_key_paths(config, opts)
+        .into_iter()
+        .zip(diff)
+        .map(|(dirty_keys, diff)| TableOutputPaths { diff, dirty_keys })
+        .collect()
+}
+
+/// Dirty-key export paths; `None` when the table cannot produce keys.
 fn plan_dirty_key_paths(config: &SuiteConfig, opts: &SuiteRunOptions) -> Vec<Option<PathBuf>> {
-    let Some(dir) = &opts.write_dirty_keys_dir else {
-        return vec![None; config.tables.len()];
-    };
     let ext = match opts.dirty_keys_format {
-        DirtyKeysFormat::Parquet => "parquet",
-        DirtyKeysFormat::Ndjson => "ndjson",
+        DirtyKeysFormat::Parquet => "dirty_keys.parquet",
+        DirtyKeysFormat::Ndjson => "dirty_keys.ndjson",
+    };
+    plan_unique_paths(config, opts.write_dirty_keys_dir.as_deref(), ext, |table| {
+        let keyless = table.keyless.or(config.defaults.keyless).unwrap_or(false);
+        let enabled = table
+            .write_dirty_keys
+            .or(config.defaults.write_dirty_keys)
+            .unwrap_or(true);
+        enabled && !keyless && !table.meta_only && !is_right_only(table) && !table.key.is_empty()
+    })
+}
+
+/// Deterministic, collision-free paths `<dir>/<slug>.<ext>` (then `<slug>-2.<ext>`, ...) in
+/// declaration order for the tables `writes` accepts; `None` for the rest or without a `dir`.
+fn plan_unique_paths(
+    config: &SuiteConfig,
+    dir: Option<&Path>,
+    ext: &str,
+    writes: impl Fn(&SuiteTableConfig) -> bool,
+) -> Vec<Option<PathBuf>> {
+    let Some(dir) = dir else {
+        return vec![None; config.tables.len()];
     };
     // Case-insensitive uniqueness (macOS/Windows filesystems) over the FINAL names, so generated
     // `-N` suffixes can never collide with another table's slug either.
@@ -745,26 +784,16 @@ fn plan_dirty_key_paths(config: &SuiteConfig, opts: &SuiteRunOptions) -> Vec<Opt
         .tables
         .iter()
         .map(|table| {
-            let keyless = table.keyless.or(config.defaults.keyless).unwrap_or(false);
-            let enabled = table
-                .write_dirty_keys
-                .or(config.defaults.write_dirty_keys)
-                .unwrap_or(true);
-            if !enabled
-                || keyless
-                || table.meta_only
-                || is_right_only(table)
-                || table.key.is_empty()
-            {
+            if !writes(table) {
                 return None;
             }
             let slug = sanitize_table_filename(&resolve_table_name(table));
             let mut n = 1usize;
             let file = loop {
                 let candidate = if n == 1 {
-                    format!("{slug}.dirty_keys.{ext}")
+                    format!("{slug}.{ext}")
                 } else {
-                    format!("{slug}-{n}.dirty_keys.{ext}")
+                    format!("{slug}-{n}.{ext}")
                 };
                 if used.insert(candidate.to_ascii_lowercase()) {
                     break candidate;
@@ -1132,10 +1161,10 @@ async fn run_single_table(
     table: &SuiteTableConfig,
     opts: &SuiteRunOptions,
     budget: &Arc<MemoryBudget>,
-    dirty_keys_path: Option<&Path>,
+    output_paths: &TableOutputPaths,
 ) -> SingleTableOutcome {
     let table_name = resolve_table_name(table);
-    if let Some(path) = dirty_keys_path {
+    if let Some(path) = &output_paths.dirty_keys {
         // Never leave a previous run's export behind when this run writes none (skipped,
         // missing, errored, or schema-breaking tables report `dirty_keys_path = null`).
         if let Err(err) = remove_stale_file(path) {
@@ -1423,11 +1452,10 @@ async fn run_single_table(
         diff_opts.shapley = shapley;
         diff_opts.float_abs_tol = float_abs_tol;
         diff_opts.float_rel_tol = float_rel_tol;
-        diff_opts.write_diff = opts
-            .write_diff_dir
-            .as_ref()
-            .map(|dir| dir.join(format!("{}.parquet", sanitize_table_filename(&table_name))));
-        diff_opts.write_dirty_keys = dirty_keys_path.map(Path::to_path_buf);
+        diff_opts.write_diff.clone_from(&output_paths.diff);
+        diff_opts
+            .write_dirty_keys
+            .clone_from(&output_paths.dirty_keys);
         diff_opts.on_dup = on_dup;
         diff_opts.sample_limit = sample_limit;
         diff_opts.attribution_samples = attribution_samples;
@@ -3145,5 +3173,77 @@ contract = "contracts/new_tbl.toml"
                 None,
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn diff_dir_outputs_never_collide_case_insensitively() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left_root = tmp.path().join("left");
+        let right_root = tmp.path().join("right");
+        let diff_dir = tmp.path().join("diffs");
+        // `Orders` adds id 3; `orders` adds ids 10 and 11. Same slug modulo case.
+        write_parquet_table(&left_root.join("t1"), "p.parquet", &[1, 2], &["a", "b"]);
+        write_parquet_table(
+            &right_root.join("t1"),
+            "p.parquet",
+            &[1, 2, 3],
+            &["a", "b", "c"],
+        );
+        write_parquet_table(&left_root.join("t2"), "p.parquet", &[1], &["a"]);
+        write_parquet_table(
+            &right_root.join("t2"),
+            "p.parquet",
+            &[1, 10, 11],
+            &["a", "x", "y"],
+        );
+        let config = SuiteConfig::from_toml_str(
+            "[[tables]]\nname = \"Orders\"\npath = \"t1\"\nkey = [\"id\"]\n\n\
+             [[tables]]\nname = \"orders\"\npath = \"t2\"\nkey = [\"id\"]\n",
+        )
+        .unwrap();
+        let mut opts = SuiteRunOptions::new(
+            tmp.path().join("suite.toml"),
+            Arc::new(MemoryBudget::new(64 * 1024 * 1024)),
+        );
+        opts.write_diff_dir = Some(diff_dir.clone());
+        let report = run_suite(
+            left_root.to_str().unwrap(),
+            right_root.to_str().unwrap(),
+            &config,
+            &opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.tables_with_findings, 2);
+
+        let read_ids = |name: &str| -> Vec<i64> {
+            let file = File::open(diff_dir.join(name)).unwrap();
+            let reader =
+                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+                    .unwrap()
+                    .build()
+                    .unwrap();
+            let mut ids = Vec::new();
+            for batch in reader {
+                let batch = batch.unwrap();
+                let col = batch
+                    .column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                ids.extend(col.iter().flatten());
+            }
+            ids.sort_unstable();
+            ids
+        };
+        let mut files: Vec<String> = std::fs::read_dir(&diff_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        files.sort();
+        assert_eq!(files, vec!["Orders.parquet", "orders-2.parquet"]);
+        assert_eq!(read_ids("Orders.parquet"), vec![3]);
+        assert_eq!(read_ids("orders-2.parquet"), vec![10, 11]);
     }
 }

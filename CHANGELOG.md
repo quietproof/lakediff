@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- **Fix:** `suite --write-diff-dir` now names diff outputs with the same case-insensitive collision-free planner as dirty-key exports (`<slug>.parquet`, then `<slug>-2.parquet`, ...), so tables like `Orders` and `orders` no longer overwrite each other's diff file. Names are unchanged for suites without collisions.
+
 ## 0.7.0
 
 Release-gate features for manifest-pinned lakehouses (see [docs/release-gates.md](docs/release-gates.md)). All v0.6.1 flags, TOML keys, JSON fields, and exit codes are unchanged; new JSON fields are additive.
