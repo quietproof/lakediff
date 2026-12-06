@@ -892,7 +892,8 @@ fn hash_scalar_128_counted(
     }
 }
 
-fn contains_float(dt: &DataType) -> bool {
+/// Whether `dt` is or nests a floating-point type.
+pub fn contains_float(dt: &DataType) -> bool {
     match dt {
         DataType::Float16 | DataType::Float32 | DataType::Float64 => true,
         DataType::Dictionary(_, val_dt) => contains_float(val_dt),

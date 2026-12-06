@@ -27,7 +27,7 @@ use lakediff_core::drift::{
     CategoricalColumnProfiler, ColumnProfile, DriftStatus, NumericColumnProfiler, TableProfile,
     compute_ndv_drift, compute_numeric_drift,
 };
-use lakediff_core::hasher::ColumnarHasher;
+use lakediff_core::hasher::{ColumnarHasher, contains_float};
 use lakediff_core::spill::{BUCKET_BUFFER_BYTES, NUM_BUCKETS, U128SpillWriter};
 use lakediff_core::temporal::AsOf;
 use lakediff_core::vector_drift::{
@@ -619,22 +619,6 @@ fn is_numeric_type(dt: &DataType) -> bool {
     }
 }
 
-fn contains_float_type(dt: &DataType) -> bool {
-    match dt {
-        DataType::Float16 | DataType::Float32 | DataType::Float64 => true,
-        DataType::Dictionary(_, v) => contains_float_type(v.as_ref()),
-        DataType::RunEndEncoded(_, f)
-        | DataType::List(f)
-        | DataType::LargeList(f)
-        | DataType::ListView(f)
-        | DataType::LargeListView(f)
-        | DataType::FixedSizeList(f, _) => contains_float_type(f.data_type()),
-        DataType::Struct(fields) => fields.iter().any(|f| contains_float_type(f.data_type())),
-        DataType::Map(entry, _) => contains_float_type(entry.data_type()),
-        _ => false,
-    }
-}
-
 fn all_files_have_footer_stats(meta: &TableSnapshotMeta) -> bool {
     meta.files.iter().all(|f| {
         if f.num_rows == 0 {
@@ -1106,7 +1090,7 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
         let float_cols: Vec<String> = schema
             .fields()
             .iter()
-            .filter(|f| contains_float_type(f.data_type()))
+            .filter(|f| contains_float(f.data_type()))
             .map(|f| f.name().clone())
             .collect();
         if float_cols.is_empty() {
@@ -1501,25 +1485,15 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
     }
 
     for missing_col in missing_contract_cols {
-        let msg = format!("contract column `{missing_col}` not found in dataset");
-        rules.push(RuleResult {
-            duplicate_stats: None,
-            duplicate_key_samples: Vec::new(),
-            violation_samples: Vec::new(),
-            redacted: false,
-            rule_id: "contract.missing_column".to_owned(),
-            column: Some(missing_col.clone()),
-            passed: false,
-            failed_count: 1,
-            message: msg.clone(),
-        });
-        findings.push(Finding {
-            rule_id: "contract.missing_column".to_owned(),
-            severity: Severity::Error,
-            column: Some(missing_col),
-            message: msg,
-            location: None,
-        });
+        push_rule_and_finding(
+            &mut rules,
+            &mut findings,
+            "contract.missing_column",
+            Some(missing_col.clone()),
+            false,
+            1,
+            format!("contract column `{missing_col}` not found in dataset"),
+        );
     }
 
     // Evaluate table rules.
@@ -2112,22 +2086,6 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
     })
 }
 
-fn contains_float(dt: &DataType) -> bool {
-    match dt {
-        DataType::Float16 | DataType::Float32 | DataType::Float64 => true,
-        DataType::Dictionary(_, val_dt) => contains_float(val_dt),
-        DataType::RunEndEncoded(_, val_field) => contains_float(val_field.data_type()),
-        DataType::List(field)
-        | DataType::LargeList(field)
-        | DataType::ListView(field)
-        | DataType::LargeListView(field)
-        | DataType::FixedSizeList(field, _) => contains_float(field.data_type()),
-        DataType::Struct(fields) => fields.iter().any(|f| contains_float(f.data_type())),
-        DataType::Map(entries_field, _) => contains_float(entries_field.data_type()),
-        _ => false,
-    }
-}
-
 fn count_canonicalized_floats(array: &dyn Array) -> u64 {
     if array.is_empty() || array.null_count() == array.len() || !contains_float(array.data_type()) {
         return 0;
@@ -2664,26 +2622,8 @@ fn push_rule_and_finding(
     failed_count: u64,
     message: String,
 ) {
-    rules.push(RuleResult {
-        duplicate_stats: None,
-        duplicate_key_samples: Vec::new(),
-        violation_samples: Vec::new(),
-        redacted: false,
-        rule_id: rule_id.to_owned(),
-        column: column.clone(),
-        passed,
-        failed_count,
-        message: message.clone(),
-    });
-    if !passed {
-        findings.push(Finding {
-            rule_id: rule_id.to_owned(),
-            severity: Severity::Error,
-            column,
-            message,
-            location: None,
-        });
-    }
+    let res = RuleResult::new(rule_id, column, passed, failed_count, message);
+    push_rule_result(rules, findings, res);
 }
 
 fn evaluate_column_drift(
