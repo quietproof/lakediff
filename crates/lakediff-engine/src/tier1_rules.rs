@@ -11,7 +11,6 @@
 //! Cell text only ever reaches `RuleViolationSample.value`, and only when the relevant column does
 //! not set `redact_samples`; messages carry counts, column names, rule names and indices only.
 
-use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 
@@ -40,7 +39,7 @@ use regex::{Regex, RegexSet};
 
 use crate::arrow_fmt::format_arrow_cell;
 use crate::report::{RuleResult, RuleViolationSample};
-use crate::tier1_check::{NumericBounds, check_numeric_bounds_inner, visit_str_values};
+use crate::tier1_check::{CellText, NumericBounds, check_numeric_bounds_inner, visit_str_values};
 
 /// Maximum positional violation samples retained per rule.
 pub(crate) const MAX_POS_SAMPLES: usize = 5;
@@ -554,49 +553,46 @@ fn cell_text(array: &dyn Array, row: usize) -> String {
     cap_text(&format_arrow_cell(array, row, usize::MAX, usize::MAX))
 }
 
-/// Exact display strings per row (`format_arrow_cell` with no truncation); strings are borrowed.
-pub(crate) fn exact_strings(array: &dyn Array, mut f: impl FnMut(usize, Option<Cow<'_, str>>)) {
-    match array.data_type() {
-        DataType::Utf8 => {
-            if let Some(a) = array.as_any().downcast_ref::<StringArray>() {
-                for i in 0..a.len() {
-                    f(i, (!a.is_null(i)).then(|| Cow::Borrowed(a.value(i))));
-                }
-                return;
-            }
-        }
-        DataType::LargeUtf8 => {
-            if let Some(a) = array.as_any().downcast_ref::<LargeStringArray>() {
-                for i in 0..a.len() {
-                    f(i, (!a.is_null(i)).then(|| Cow::Borrowed(a.value(i))));
-                }
-                return;
-            }
-        }
-        DataType::Utf8View => {
-            if let Some(a) = array.as_any().downcast_ref::<StringViewArray>() {
-                for i in 0..a.len() {
-                    f(i, (!a.is_null(i)).then(|| Cow::Borrowed(a.value(i))));
-                }
-                return;
-            }
-        }
-        _ => {}
+/// The logical value type behind dictionary and run-end encodings.
+fn value_type(dt: &DataType) -> &DataType {
+    match dt {
+        DataType::Dictionary(_, v) => value_type(v),
+        DataType::RunEndEncoded(_, f) => value_type(f.data_type()),
+        other => other,
     }
-    for i in 0..array.len() {
-        if array.is_null(i) {
-            f(i, None);
-        } else {
-            f(
-                i,
-                Some(Cow::Owned(format_arrow_cell(
-                    array,
-                    i,
-                    usize::MAX,
-                    usize::MAX,
-                ))),
-            );
-        }
+}
+
+/// Text rules cannot see inside raw bytes; refuse rather than report the hex rendering as clean.
+fn reject_binary_text_rule(dt: &DataType, what: &str) -> Result<()> {
+    if matches!(
+        value_type(dt),
+        DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::FixedSizeBinary(_)
+    ) {
+        return Err(LakeDiffError::InvalidContract(format!(
+            "{what}: binary column ({dt}) cannot be matched as text"
+        )));
+    }
+    Ok(())
+}
+
+fn literal_fits(lit: &ScalarLiteral, dt: &DataType) -> bool {
+    let numeric = dt.is_numeric();
+    match lit {
+        ScalarLiteral::Bool(_) => matches!(dt, DataType::Boolean),
+        ScalarLiteral::Int(_) | ScalarLiteral::Float(_) => numeric,
+        ScalarLiteral::Str(_) => !numeric && !matches!(dt, DataType::Boolean),
+    }
+}
+
+/// `1.50` → `1.5`, `1.00` → `1`: decimal display text in the same form as a TOML number.
+fn trim_decimal_zeros(s: &str) -> &str {
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        s
     }
 }
 
@@ -620,7 +616,7 @@ fn visit_forbid(
     samples: &mut PosSamples,
 ) {
     let mut row = 0usize;
-    visit_str_values(array, |opt| {
+    visit_str_values(array, CellText::Exact, |opt| {
         let r = row;
         row += 1;
         if let Some(s) = opt
@@ -673,7 +669,11 @@ impl ForbidRegexState {
         &self.column
     }
 
-    pub(crate) fn process(&mut self, ctx: &BatchCtx<'_>, array: &dyn Array) {
+    pub(crate) fn process(&mut self, ctx: &BatchCtx<'_>, array: &dyn Array) -> Result<()> {
+        reject_binary_text_rule(
+            array.data_type(),
+            &format!("forbid_regex on `{}`", self.column),
+        )?;
         self.scanned += array.len() as u64;
         let pos_of = |r: usize| ctx.pos(r);
         visit_forbid(
@@ -684,6 +684,7 @@ impl ForbidRegexState {
             &mut self.count,
             &mut self.samples,
         );
+        Ok(())
     }
 
     pub(crate) fn finish(self, files: &[FileMeta]) -> RuleResult {
@@ -757,6 +758,7 @@ pub(crate) struct ConditionalState {
     redact: bool,
     matched_rows: u64,
     non_numeric: bool,
+    types_checked: bool,
     slots: Vec<PredSlot>,
 }
 
@@ -819,6 +821,7 @@ impl ConditionalState {
             redact: target_redacted,
             matched_rows: 0,
             non_numeric: false,
+            types_checked: false,
             slots: kinds
                 .into_iter()
                 .map(|kind| PredSlot {
@@ -830,6 +833,34 @@ impl ConditionalState {
         })
     }
 
+    /// Fail closed on literals that can never equal a `when_column` value, and on text
+    /// predicates over binary targets, instead of silently matching nothing.
+    fn check_types(&self, when_dt: &DataType, target_dt: &DataType) -> Result<()> {
+        let rule = &self.rule;
+        let literals = rule.when_eq.iter().chain(rule.when_in.iter().flatten());
+        for lit in literals {
+            if !literal_fits(lit, value_type(when_dt)) {
+                return Err(LakeDiffError::InvalidContract(format!(
+                    "conditional rule `{}`: literal {} can never equal `{}` ({when_dt}); \
+                     quote text, temporal and nested values, leave numbers and booleans bare",
+                    rule.name,
+                    lit.canonical_string(),
+                    rule.when_column,
+                )));
+            }
+        }
+        if rule.forbid_regex.is_some() || rule.regex.is_some() {
+            reject_binary_text_rule(
+                target_dt,
+                &format!(
+                    "conditional rule `{}` regex on `{}`",
+                    rule.name, rule.target_column
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn process(&mut self, ctx: &BatchCtx<'_>) -> Result<()> {
         let (Some(when), Some(target)) = (
             ctx.flat_col(&self.rule.when_column)?,
@@ -837,16 +868,36 @@ impl ConditionalState {
         ) else {
             return Ok(());
         };
+        if !self.types_checked {
+            self.check_types(when.data_type(), target.data_type())?;
+            self.types_checked = true;
+        }
         let n = ctx.num_rows();
         let mut sel: Vec<usize> = Vec::new();
         match &self.when_set {
-            Some(set) => exact_strings(when.as_ref(), |i, s| {
-                if let Some(s) = s
-                    && set.contains(s.as_ref())
-                {
-                    sel.push(i);
-                }
-            }),
+            Some(set) => {
+                let decimal = matches!(
+                    value_type(when.data_type()),
+                    DataType::Decimal32(..)
+                        | DataType::Decimal64(..)
+                        | DataType::Decimal128(..)
+                        | DataType::Decimal256(..)
+                );
+                let mut i = 0usize;
+                visit_str_values(when.as_ref(), CellText::Exact, |s| {
+                    if let Some(s) = s {
+                        let s = if decimal {
+                            trim_decimal_zeros(&s)
+                        } else {
+                            s.as_ref()
+                        };
+                        if set.contains(s) {
+                            sel.push(i);
+                        }
+                    }
+                    i += 1;
+                });
+            }
             None => {
                 for i in 0..n {
                     if when.is_valid(i) {
@@ -949,7 +1000,7 @@ impl ConditionalState {
                 }
                 PredKind::ForbidBlank => {
                     let mut j = 0usize;
-                    visit_str_values(filtered, |opt| {
+                    visit_str_values(filtered, CellText::Exact, |opt| {
                         let r = j;
                         j += 1;
                         if let Some(s) = opt
@@ -976,7 +1027,7 @@ impl ConditionalState {
                 PredKind::Regex => {
                     if let Some(re) = &self.regex {
                         let mut j = 0usize;
-                        visit_str_values(filtered, |opt| {
+                        visit_str_values(filtered, CellText::Exact, |opt| {
                             let r = j;
                             j += 1;
                             if let Some(s) = opt
@@ -992,7 +1043,7 @@ impl ConditionalState {
                 PredKind::AllowedValues => {
                     if let Some(set) = &self.allowed {
                         let mut j = 0usize;
-                        visit_str_values(filtered, |opt| {
+                        visit_str_values(filtered, CellText::Exact, |opt| {
                             let r = j;
                             j += 1;
                             if let Some(s) = opt

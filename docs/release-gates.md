@@ -135,10 +135,10 @@ allow_either_null = true        # default true; false makes any null a violation
 
 | rule_id | notes |
 |---|---|
-| `contract.forbid_regex` | one count per offending row; `violation_samples` (≤ 5, smallest `(file,row)`) carry `pattern_index` and, unless redacted, `value` |
-| `contract.conditional.<predicate>` | one result per configured predicate; message names the rule |
+| `contract.forbid_regex` | one count per offending row; `violation_samples` (≤ 5, smallest `(file,row)`) carry `pattern_index` and, unless redacted, `value`. Patterns see each cell's full display text (ISO 8601 for dates/timestamps, nested values untruncated); a binary column is rejected (exit 2) |
+| `contract.conditional.<predicate>` | one result per configured predicate; message names the rule. `when_eq`/`when_in` literals must fit the column: numbers for numeric/decimal columns (`1` matches `1.00`), booleans for boolean, quoted text for text/temporal/nested; a mismatch is rejected (exit 2) instead of matching nothing |
 | `contract.column_comparison` | exact: integers as `i128`, decimals rescaled in `i256`, Date/Timestamp as epoch ns (naive = UTC wall clock); NaN fails; incompatible types fail |
-| `contract.max_age_days`, `contract.forbid_future`, `contract.min_date`, `contract.max_date` | temporal columns only (`contract.temporal_type` otherwise); no non-null values ⇒ freshness fails |
+| `contract.max_age_days`, `contract.forbid_future`, `contract.min_date`, `contract.max_date` | temporal columns only (`contract.temporal_type` otherwise); no non-null values ⇒ `max_age_days` fails (freshness is unknown), while the three bounds pass (no value is out of bounds; add `not_null` to require values) |
 | `contract.sorted_by` | `failed_count` = adjacent out-of-order row pairs |
 | `contract.primary_key` | see section 2 |
 

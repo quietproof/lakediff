@@ -461,7 +461,7 @@ impl ColumnRuleState {
             let mut blank_fail = 0u64;
             let mut forbid_fail = 0u64;
             let mut regex_fail = 0u64;
-            visit_str_values(array, |opt_s| {
+            visit_str_values(array, CellText::Exact, |opt_s| {
                 if let Some(s) = opt_s {
                     if let Some(set) = allowed
                         && !set.contains(s.as_ref())
@@ -579,7 +579,7 @@ impl ColumnProfiler {
                     }
                 }
                 _ => {
-                    visit_str_values(array, |opt_s| match opt_s {
+                    visit_str_values(array, CellText::Compact, |opt_s| match opt_s {
                         Some(s) => prof.update_str(s.as_ref()),
                         None => prof.inc_null(),
                     });
@@ -832,7 +832,7 @@ impl VectorAndStitchingState {
         for tab_col in &self.stitch_tab_cols {
             if let Ok(idx) = schema.index_of(tab_col) {
                 let mut vals = Vec::with_capacity(batch.num_rows());
-                visit_str_values(batch.column(idx).as_ref(), |opt_s| {
+                visit_str_values(batch.column(idx).as_ref(), CellText::Compact, |opt_s| {
                     vals.push(opt_s.map(|s| s.into_owned()));
                 });
                 tab_values.push((tab_col.clone(), vals));
@@ -984,6 +984,12 @@ async fn profile_source(
 
 /// Tier 1 single-pass contract validation, exact spill-backed uniqueness, and distribution drift check.
 pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<CheckReport> {
+    if let Some(save_path) = &opts.save_profile {
+        lakediff_core::output::ensure_output_outside_inputs(
+            save_path,
+            &source.local_input_paths(),
+        )?;
+    }
     let (contract, odcs_diagnostics) = match &opts.contract_path {
         Some(path) => {
             let (c, diags) =
@@ -1402,7 +1408,7 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
             };
             for st in &mut forbid_rules {
                 if let Some(array) = ctx.raw_col(st.column()) {
-                    st.process(&ctx, array.as_ref());
+                    st.process(&ctx, array.as_ref())?;
                 }
             }
             for st in &mut fresh_rules {
@@ -1474,7 +1480,10 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
         let json = serde_json::to_string_pretty(profile).map_err(|err| {
             LakeDiffError::External(format!("failed to serialize table profile: {err}"))
         })?;
-        std::fs::write(save_path, json)?;
+        let (staged, mut file) = lakediff_core::output::StagedFile::create(save_path)?;
+        std::io::Write::write_all(&mut file, json.as_bytes())?;
+        drop(file);
+        staged.commit()?;
     }
 
     let mut rules: Vec<RuleResult> = Vec::new();
@@ -3452,11 +3461,30 @@ fn visit_ree_f64<R: RunEndIndexType>(array: &dyn Array, f: &mut dyn FnMut(Option
     true
 }
 
-pub(crate) fn visit_str_values(array: &dyn Array, mut f: impl FnMut(Option<Cow<'_, str>>)) {
-    visit_str_values_inner(array, &mut f);
+/// How a non-text cell becomes text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CellText {
+    /// Rule evaluation: the full display text (ISO 8601 temporals, nested values untruncated), so
+    /// no value can hide from a text rule.
+    Exact,
+    /// Profile sketch tokens and stitch tabs: the frozen v0.6 encoding (raw temporal integers,
+    /// nested values capped at 256 items / 4096 chars) so saved `--baseline` profiles still match.
+    Compact,
 }
 
-fn visit_str_values_inner(array: &dyn Array, f: &mut dyn FnMut(Option<Cow<'_, str>>)) {
+pub(crate) fn visit_str_values(
+    array: &dyn Array,
+    mode: CellText,
+    mut f: impl FnMut(Option<Cow<'_, str>>),
+) {
+    visit_str_values_inner(array, mode, &mut f);
+}
+
+fn visit_str_values_inner(
+    array: &dyn Array,
+    mode: CellText,
+    f: &mut dyn FnMut(Option<Cow<'_, str>>),
+) {
     match array.data_type() {
         DataType::Utf8 => {
             if let Some(arr) = array.as_any().downcast_ref::<StringArray>() {
@@ -3523,38 +3551,42 @@ fn visit_str_values_inner(array: &dyn Array, f: &mut dyn FnMut(Option<Cow<'_, st
         }
         DataType::Float32 => visit_display::<Float32Type>(array, f),
         DataType::Float64 => visit_display::<Float64Type>(array, f),
-        DataType::Date32 => visit_display::<Date32Type>(array, f),
-        DataType::Date64 => visit_display::<Date64Type>(array, f),
-        DataType::Timestamp(unit, _) => match unit {
+        DataType::Date32 if mode == CellText::Compact => visit_display::<Date32Type>(array, f),
+        DataType::Date64 if mode == CellText::Compact => visit_display::<Date64Type>(array, f),
+        DataType::Timestamp(unit, _) if mode == CellText::Compact => match unit {
             TimeUnit::Second => visit_display::<TimestampSecondType>(array, f),
             TimeUnit::Millisecond => visit_display::<TimestampMillisecondType>(array, f),
             TimeUnit::Microsecond => visit_display::<TimestampMicrosecondType>(array, f),
             TimeUnit::Nanosecond => visit_display::<TimestampNanosecondType>(array, f),
         },
         DataType::Dictionary(key_dt, _) => match key_dt.as_ref() {
-            DataType::Int8 => visit_dict_str::<Int8Type>(array, f),
-            DataType::Int16 => visit_dict_str::<Int16Type>(array, f),
-            DataType::Int32 => visit_dict_str::<Int32Type>(array, f),
-            DataType::Int64 => visit_dict_str::<Int64Type>(array, f),
-            DataType::UInt8 => visit_dict_str::<UInt8Type>(array, f),
-            DataType::UInt16 => visit_dict_str::<UInt16Type>(array, f),
-            DataType::UInt32 => visit_dict_str::<UInt32Type>(array, f),
-            DataType::UInt64 => visit_dict_str::<UInt64Type>(array, f),
+            DataType::Int8 => visit_dict_str::<Int8Type>(array, mode, f),
+            DataType::Int16 => visit_dict_str::<Int16Type>(array, mode, f),
+            DataType::Int32 => visit_dict_str::<Int32Type>(array, mode, f),
+            DataType::Int64 => visit_dict_str::<Int64Type>(array, mode, f),
+            DataType::UInt8 => visit_dict_str::<UInt8Type>(array, mode, f),
+            DataType::UInt16 => visit_dict_str::<UInt16Type>(array, mode, f),
+            DataType::UInt32 => visit_dict_str::<UInt32Type>(array, mode, f),
+            DataType::UInt64 => visit_dict_str::<UInt64Type>(array, mode, f),
             _ => {}
         },
         DataType::RunEndEncoded(re_field, _) => match re_field.data_type() {
-            DataType::Int16 => visit_ree_str::<Int16Type>(array, f),
-            DataType::Int32 => visit_ree_str::<Int32Type>(array, f),
-            DataType::Int64 => visit_ree_str::<Int64Type>(array, f),
+            DataType::Int16 => visit_ree_str::<Int16Type>(array, mode, f),
+            DataType::Int32 => visit_ree_str::<Int32Type>(array, mode, f),
+            DataType::Int64 => visit_ree_str::<Int64Type>(array, mode, f),
             _ => {}
         },
         _ => {
+            let (max_items, max_chars) = match mode {
+                CellText::Exact => (usize::MAX, usize::MAX),
+                CellText::Compact => (256, 4096),
+            };
             for i in 0..array.len() {
                 if array.is_null(i) {
                     f(None);
                 } else {
                     f(Some(Cow::Owned(crate::arrow_fmt::format_arrow_cell(
-                        array, i, 256, 4096,
+                        array, i, max_items, max_chars,
                     ))));
                 }
             }
@@ -3584,13 +3616,14 @@ fn visit_display<T: arrow_array::types::ArrowPrimitiveType>(
 
 fn visit_dict_str<K: ArrowDictionaryKeyType>(
     array: &dyn Array,
+    mode: CellText,
     f: &mut dyn FnMut(Option<Cow<'_, str>>),
 ) {
     let Some(dict) = array.as_any().downcast_ref::<DictionaryArray<K>>() else {
         return;
     };
     let mut dict_vals: Vec<Option<String>> = Vec::with_capacity(dict.values().len());
-    visit_str_values_inner(dict.values().as_ref(), &mut |v| {
+    visit_str_values_inner(dict.values().as_ref(), mode, &mut |v| {
         dict_vals.push(v.map(Cow::into_owned));
     });
     let keys = dict.keys();
@@ -3607,12 +3640,16 @@ fn visit_dict_str<K: ArrowDictionaryKeyType>(
     }
 }
 
-fn visit_ree_str<R: RunEndIndexType>(array: &dyn Array, f: &mut dyn FnMut(Option<Cow<'_, str>>)) {
+fn visit_ree_str<R: RunEndIndexType>(
+    array: &dyn Array,
+    mode: CellText,
+    f: &mut dyn FnMut(Option<Cow<'_, str>>),
+) {
     let Some(run) = array.as_any().downcast_ref::<RunArray<R>>() else {
         return;
     };
     let mut run_vals: Vec<Option<String>> = Vec::with_capacity(run.values().len());
-    visit_str_values_inner(run.values().as_ref(), &mut |v| {
+    visit_str_values_inner(run.values().as_ref(), mode, &mut |v| {
         run_vals.push(v.map(Cow::into_owned));
     });
     let run_ends = run.run_ends();

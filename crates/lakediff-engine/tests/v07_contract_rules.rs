@@ -1448,3 +1448,155 @@ not_null = true
     let key = serde_json::to_string(&pk.duplicate_key_samples).unwrap();
     assert_eq!(key, r#"[{"key":{"id":1,"email":null},"count":2}]"#);
 }
+
+fn rules_for_column<'a>(report: &'a CheckReport, id: &str, column: &str) -> &'a RuleResult {
+    report
+        .rules
+        .iter()
+        .find(|r| r.rule_id == id && r.column.as_deref() == Some(column))
+        .unwrap_or_else(|| panic!("no {id} result for `{column}` in {:#?}", report.rules))
+}
+
+#[tokio::test]
+async fn forbid_regex_sees_full_nested_text_and_iso_dates() {
+    use arrow_array::builder::{ListBuilder, StringBuilder};
+    use arrow_array::{Array, StructArray};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nested.parquet");
+    let mut lists = ListBuilder::new(StringBuilder::new());
+    for _ in 0..300 {
+        lists.values().append_value("ok");
+    }
+    lists.values().append_value("SECRET");
+    lists.append(true);
+    let long_list: ArrayRef = Arc::new(lists.finish());
+    let inner: ArrayRef = utf8(vec![Some(&format!("{}SECRET", "x".repeat(5_000)))]);
+    let struct_long: ArrayRef = Arc::new(StructArray::from(vec![(
+        Arc::new(Field::new("s", DataType::Utf8, true)),
+        inner,
+    )]));
+    let day: ArrayRef = Arc::new(Date32Array::from(vec![Some(
+        i32::try_from(lakediff_core::temporal::days_from_civil(2026, 1, 1)).unwrap(),
+    )]));
+    let b = batch(
+        vec![
+            ("long_list", long_list.data_type().clone(), true),
+            ("struct_long", struct_long.data_type().clone(), true),
+            ("day", DataType::Date32, true),
+        ],
+        vec![long_list, struct_long, day],
+    );
+    write_parquet(&path, &b, 8);
+    let report = run_check(
+        &path,
+        "[columns.long_list]\nforbid_regex = 'SECRET'\n\
+         [columns.struct_long]\nforbid_regex = 'SECRET'\n\
+         [columns.day]\nforbid_regex = '^2026-01-01$'\n",
+    )
+    .await;
+    for col in ["long_list", "struct_long", "day"] {
+        let r = rules_for_column(&report, "contract.forbid_regex", col);
+        assert!(!r.passed, "{col}: {}", r.message);
+        assert_eq!(r.failed_count, 1, "{col}");
+    }
+}
+
+#[tokio::test]
+async fn forbid_regex_on_binary_column_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bin.parquet");
+    let blob: ArrayRef = Arc::new(arrow_array::BinaryArray::from(vec![Some(
+        b"SECRET".as_slice(),
+    )]));
+    let b = batch(vec![("blob", DataType::Binary, true)], vec![blob]);
+    write_parquet(&path, &b, 8);
+    let err = run_check_full(
+        &path,
+        "[columns.blob]\nforbid_regex = 'SECRET'\n",
+        Some(AS_OF),
+        Arc::new(MemoryBudget::default()),
+        None,
+    )
+    .await
+    .expect_err("forbid_regex cannot inspect binary bytes as text");
+    assert!(
+        matches!(&err, LakeDiffError::InvalidContract(m) if m.contains("blob")),
+        "{err:?}"
+    );
+}
+
+fn decimal_when_dataset(dir: &Path) -> PathBuf {
+    let path = dir.join("dec.parquet");
+    let amount: ArrayRef = Arc::new(
+        Decimal128Array::from(vec![Some(100_i128), Some(150), Some(200), Some(-150)])
+            .with_precision_and_scale(10, 2)
+            .unwrap(),
+    );
+    let b = batch(
+        vec![
+            ("amount", DataType::Decimal128(10, 2), true),
+            ("ratio", DataType::Float64, true),
+            ("target", DataType::Utf8, true),
+        ],
+        vec![
+            amount,
+            Arc::new(Float64Array::from(vec![
+                Some(1.0),
+                Some(1.5),
+                Some(2.0),
+                Some(-1.5),
+            ])),
+            utf8(vec![Some("a"), Some("b"), Some("c"), Some("d")]),
+        ],
+    );
+    write_parquet(&path, &b, 8);
+    path
+}
+
+#[tokio::test]
+async fn conditional_when_eq_matches_decimal_values_numerically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = decimal_when_dataset(dir.path());
+    for (literal, expected) in [("1", 1), ("1.5", 1), ("-1.5", 1), ("[1, 2.0]", 2)] {
+        let key = if literal.starts_with('[') {
+            "when_in"
+        } else {
+            "when_eq"
+        };
+        let contract = format!(
+            "[[conditional_rules]]\nname = 'r'\nwhen_column = 'amount'\n{key} = {literal}\n\
+             target_column = 'target'\nmust_be_null = true\n"
+        );
+        let report = run_check(&path, &contract).await;
+        let r = rule_named(&report, "contract.conditional.must_be_null", "r");
+        assert_eq!(r.failed_count, expected, "{key} = {literal}: {}", r.message);
+    }
+}
+
+#[tokio::test]
+async fn conditional_literal_of_the_wrong_type_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = decimal_when_dataset(dir.path());
+    for (when_column, literal) in [("ratio", "'1.0'"), ("amount", "'1.50'"), ("target", "1")] {
+        let contract = format!(
+            "[[conditional_rules]]\nname = 'r'\nwhen_column = '{when_column}'\nwhen_eq = {literal}\n\
+             target_column = 'target'\nmust_be_null = true\n"
+        );
+        let err = run_check_full(
+            &path,
+            &contract,
+            Some(AS_OF),
+            Arc::new(MemoryBudget::default()),
+            None,
+        )
+        .await
+        .expect_err(
+            "a literal that can never equal the column type must not silently match nothing",
+        );
+        assert!(
+            matches!(&err, LakeDiffError::InvalidContract(m) if m.contains("`r`")),
+            "{when_column} = {literal}: {err:?}"
+        );
+    }
+}
