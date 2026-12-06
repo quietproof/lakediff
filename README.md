@@ -123,6 +123,26 @@ lakediff suite data/v1 data/v2 --config suite.toml --write-diff-dir out/diffs --
 lakediff mcp --allow-root data/
 ```
 
+### Release gates (v0.7.0)
+
+```bash
+# Stream every added/removed/modified primary key (exact native key types) for incremental packers
+lakediff diff old/unit_42 new/unit_42 --key unit_id,period --write-dirty-keys out/unit_42.parquet
+
+# Parallel, manifest-pinned suite with dirty keys, deterministic freshness, and LKDFSNAP baselines
+lakediff suite releases/v41 releases/v42 --config suite.toml --jobs auto \
+  --per-table-memory-limit 64MiB --write-dirty-keys-dir out/dirty --as-of 2026-12-06T00:00:00Z
+
+# Canonical order-independent, duplicate-preserving dataset digest
+lakediff hash @manifests/unit_42.files.txt --format json
+```
+
+`suite.toml` tables accept `left_files` / `right_files`, `left_snapshot`, `skip_if_same_inputs`, and
+`write_dirty_keys`; contracts accept `primary_key` + `max_duplicate_key_pct`, `forbid_regex` +
+`redact_samples`, `[[conditional_rules]]`, `[[column_comparisons]]`, `max_age_days`,
+`forbid_future`, `min_date` / `max_date`, and `sorted_by`. See
+[docs/release-gates.md](docs/release-gates.md) for exact semantics and JSON fields.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -133,8 +153,8 @@ lakediff mcp --allow-root data/
 
 ## Scope
 
-- **Supported in `0.5.0`:** Local and remote Apache Parquet (`file`, `s3`, `r2`, `gs`, `az`, `http`), SQLite-backed DuckLake `1.0` and `1.1` (inlined tables and deletes, `partial_max`, `initial_default`, `mapping_id`, bare and `PFA1` Puffin deletion vectors), Tier 0/1/2 diffs, `.snap` baselines, TOML and ODCS v3.2 contracts, `KLL`/`CPC`/`SW2` drift, `triage-pack`, `suite`, `init`, `mcp`, and `term`/`json`/`markdown`/`agent-brief`/`sarif` outputs.
-- **Deferred:** Native `.ducklake` (`DUCK` magic) and `postgres://` DuckLake backends return `Unsupported`. Apache Iceberg and Delta Lake manifest readers are planned after `0.5.0`.
+- **Supported in `0.7.0`:** Local and remote Apache Parquet (`file`, `s3`, `r2`, `gs`, `az`, `http`, explicit file lists), Delta Lake (`delta://`), SQLite-backed DuckLake `1.0` and `1.1` (inlined tables and deletes, `partial_max`, `initial_default`, `mapping_id`, bare and `PFA1` Puffin deletion vectors), Tier 0/1/2 diffs, dirty-key export, `.snap` baselines, TOML and ODCS v3.2 contracts, `KLL`/`CPC`/`SW2` drift, `triage-pack`, `suite` (`--jobs`), `hash`, `init`, `mcp`, and `term`/`json`/`markdown`/`agent-brief`/`sarif` outputs.
+- **Deferred:** Native `.ducklake` (`DUCK` magic) and `postgres://` DuckLake backends return `Unsupported`. Apache Iceberg is not supported. Out of scope for `0.7.0`: WKB geometry semantic diffs, keyed IBLT, `posix_fadvise`, implicit Hive snapshot discovery, and new Shapley cause heuristics.
 
 ## Contributing
 

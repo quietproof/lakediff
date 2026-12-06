@@ -651,13 +651,16 @@ fn run_tables_parallel(
                             continue;
                         }
                         let table = &config.tables[idx];
+                        // A fresh budget per table: MemoryBudget reservations are shared atomic
+                        // counters, so concurrent tables must never draw from one pool.
+                        let own_budget = Arc::new(MemoryBudget::new(table_budget.total_bytes()));
                         let res = runtime.block_on(run_single_table(
                             left_root,
                             right_root,
                             config,
                             table,
                             opts,
-                            table_budget,
+                            &own_budget,
                             dirty_paths[idx].as_deref(),
                         ));
                         if res.report.outcome != ExitOutcome::Clean {

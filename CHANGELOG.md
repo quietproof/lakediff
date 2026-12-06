@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.0
+
+Release-gate features for manifest-pinned lakehouses (see [docs/release-gates.md](docs/release-gates.md)). All v0.6.1 flags, TOML keys, JSON fields, and exit codes are unchanged; new JSON fields are additive.
+
+- **Streaming dirty-key export:** `diff --write-dirty-keys <PATH>` (`.parquet` ZSTD or `.ndjson`) and `suite --write-dirty-keys-dir <DIR>` (`--dirty-keys-format`, per-table `write_dirty_keys`) stream every `added`/`removed`/`modified` primary key with native key types (exact Int64 > 2^53 and Decimal128(38, 18)), `change_kind`, and per-row `changed_columns` (tolerance-aware), from the diff's spillable location queues in bounded memory. Reported as `dirty_keys_path` / `dirty_key_count` on `DiffReport` and `SuiteTableReport`. Fails fast with `--keyless` / `--meta-only`.
+- **Duplicate-key ratchet:** `[table].primary_key`, `max_duplicate_key_pct` (also on `composite_unique` groups), and `duplicate_key_sample_limit`. Every duplicate rule now carries exact `duplicate_stats` (excess `duplicate_pk_rows` = `right_duplicate_pk_count`, `participating_rows`, `distinct_duplicate_keys`, `observed_pct`) and top-N `duplicate_key_samples` (`{"key": {...}, "count": N}`); diffs report `left_/right_duplicate_pk_samples` and `left_/right_duplicate_stats`. `suite` reuses the keyed diff's duplicate pass when the key matches and no rows were pruned.
+- **Explicit file lists:** `left_files` / `right_files` in `suite.toml`; `diff --left-file/--right-file`, `check --file`, `hash --file`, and `@list.txt` dataset specs. Listed files are verified, de-duplicated, and nothing else in the folder is scanned. `lakediff mcp` rejects `@list` URIs.
+- **Identical-input fast skip:** `skip_if_same_inputs` (identical canonical file sets or caller `left_sha256 == right_sha256`) emits `status = "skipped_identical"` without reading Parquet; `check_skipped = true` still runs the contract. `SuiteReport.tables_skipped`.
+- **Single-pass contract rules:** `forbid_regex` + `redact_samples` (counts and row locations only; redacted columns are also masked in suite diff samples), `[[conditional_rules]]`, exact `[[column_comparisons]]` (i128 / i256 decimal rescale / epoch-ns temporal), freshness `max_age_days` / `forbid_future` (require `--as-of <RFC3339>` on `check` and `suite`; exit 2 without it, never wall-clock), `min_date` / `max_date`, and `[table].sorted_by` + `nulls_order`. Rule results gain positional `violation_samples` and a `redacted` flag.
+- **Parallel suites:** `suite --jobs <N|auto>` with `--per-table-memory-limit` (or `--memory-limit / workers`, 64 MiB floor); output order is always `suite.toml` declaration order and byte-identical to `--jobs 1` for a fixed per-table budget. `--fail-fast` keeps sequential semantics.
+- **Snapshot baselines in suites:** `left_snapshot = "unit.lkdfsnap"` diffs the right dataset against an `LKDFSNAP` baseline (removed dirty keys are hash-only).
+- **`lakediff hash`:** canonical order-independent, duplicate-preserving multiset digest (`lkdf-multiset-v1`: canonical 128-bit row hashes → keyed BLAKE3 XOF → 2048-bit AdHash → BLAKE3), invariant to row order, row groups, compression, file splits, and physical column order. JSON: `format_version`, `digest_blake3`, `schema_digest`, `row_count`, `columns`, `files_hashed`.
+- **Suite failure summary:** top-level `failures: [{table, kind, rule_id, message}]` in declaration order.
+- **Dependencies:** added `blake3 = 1.8.7` (pure Rust) and direct `arrow-select`; `--as-of` uses an in-tree strict RFC 3339 parser. `deny.toml` ignores the informational `chrono` unmaintained notice (RUSTSEC-2026-0543), which is pulled in transitively by arrow/parquet/object_store/delta_kernel.
+
 ## 0.6.1
 
 - Wired baseline row-count (`BaselineInput::RowCount`, zero extra RSS/scan) and full drift/schema baseline (`BaselineInput::Source`) into `lakediff suite` contract checks so `max_row_count_drop_pct`, `max_psi`, `max_w1_sigma`, and `max_ndv_change_pct` evaluate properly against the left source.

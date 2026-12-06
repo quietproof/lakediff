@@ -502,3 +502,50 @@ fn suite_config_validation_for_v07_fields() {
         SuiteConfig::from_toml_str(cfg).unwrap_or_else(|e| panic!("should accept:\n{cfg}\n{e}"));
     }
 }
+
+#[tokio::test]
+async fn suite_jobs_give_each_table_its_own_budget() {
+    // 4 tables x 150k rows: each fits the in-memory probe of a 16 MiB per-table budget on its own,
+    // but four tables drawing from ONE shared 16 MiB pool would be forced to spill.
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("left");
+    let right = dir.path().join("right");
+    let ids: Vec<i64> = (0..150_000).collect();
+    let rv: Vec<i64> = ids
+        .iter()
+        .map(|x| if x % 1000 == 0 { x + 1 } else { *x })
+        .collect();
+    let mut body = String::new();
+    for name in ["a", "b", "c", "d"] {
+        write_batch(
+            &left.join(name).join("p.parquet"),
+            &id_val(&ids, &ids),
+            Some(16_384),
+        );
+        write_batch(
+            &right.join(name).join("p.parquet"),
+            &id_val(&ids, &rv),
+            Some(16_384),
+        );
+        body.push_str(&format!("[[tables]]\nname = \"{name}\"\npath = \"{name}\"\nkey = [\"id\"]\nmax_diff = \"100%\"\n\n"));
+    }
+    let cfg_path = dir.path().join("suite.toml");
+    fs::write(&cfg_path, &body).unwrap();
+    let cfg = SuiteConfig::from_file(&cfg_path).unwrap();
+    let mut rendered = Vec::new();
+    for jobs in [1usize, 4] {
+        let mut o = suite_opts(&cfg_path, 64);
+        o.jobs = jobs;
+        o.per_table_memory_limit = Some(16 * 1024 * 1024);
+        let rep = run_suite(left.to_str().unwrap(), right.to_str().unwrap(), &cfg, &o)
+            .await
+            .unwrap();
+        for t in &rep.tables {
+            let d = t.diff_report.as_ref().unwrap();
+            assert_eq!(d.modified, 150, "jobs={jobs}");
+            assert!(!d.spill_triggered, "jobs={jobs} table {} spilled", t.name);
+        }
+        rendered.push(serde_json::to_string(&rep).unwrap());
+    }
+    assert_eq!(rendered[0], rendered[1]);
+}
