@@ -99,8 +99,10 @@ check_skipped = true            # still evaluate `contract` on skipped tables
   its DuckLake/Delta snapshot-shorthand meaning when the left URI is DuckLake/Delta. `lakediff mcp`
   rejects `@list` URIs (they would bypass `--allow-root` containment).
 * Skipped tables report `status = "skipped_identical"`, outcome `clean`, no Parquet is read, and
-  `SuiteReport.tables_skipped` counts them. Identity = equal caller hashes, or equal canonicalized
-  local file sets.
+  `SuiteReport.tables_skipped` counts them. Identity = equal caller hashes, or like-for-like
+  local inputs: the same canonical directory, or the same canonical file list with no repeats. A
+  directory and a list of its files are different datasets (the directory adds Hive partition
+  columns), so they are never skipped as identical.
 
 ## 4. Contract rules evaluated in the single streaming pass
 
@@ -204,3 +206,18 @@ Security model: the per-row hashes are 128-bit XXH3-based (non-cryptographic). T
 collide with probability ≈ 2^-128 (dataset-wide ≈ n²/2^129, birthday bound ≈ 2^64 rows), so the
 digest detects accidental and pipeline-induced changes, but it is not a defence against
 adversarially crafted collisions.
+
+## 7. Output files
+
+Applies to `--write-diff`, `--write-dirty-keys`, `--write-triage-pack`, `check --save-profile`,
+`snapshot` outputs, and suite `--write-diff-dir` / `--write-dirty-keys-dir`.
+
+* An output path that is an input file, or lies inside an input directory (in a suite: of any
+  table), is refused with exit 2 before anything is created, truncated, or deleted. Paths are
+  compared after resolving symlinks, `.`/`..`, and not-yet-existing parents.
+* Every export is written to a hidden `.<name>.<pid>.<n>.partial` sibling and renamed into place
+  only when complete, so a killed or failed run never leaves a truncated file that looks finished.
+* Outputs always match the report: a single `diff` removes its previous outputs before running; a
+  suite removes every planned output once before any table runs, and after a `--fail-fast` cut it
+  removes the outputs of tables cut from the report. Files in the output directories that the
+  suite did not plan (other tables, other names) are never touched.
