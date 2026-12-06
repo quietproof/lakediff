@@ -502,6 +502,13 @@ pub async fn run_suite(
         None => Arc::clone(&budget),
     };
     let output_paths = plan_output_paths(config, opts);
+    reset_outputs(
+        config,
+        left_root,
+        right_root,
+        &opts.config_path,
+        &output_paths,
+    )?;
 
     let results: Vec<Option<SingleTableOutcome>> = if workers <= 1 {
         let mut out = Vec::with_capacity(table_count);
@@ -576,6 +583,14 @@ pub async fn run_suite(
         if stop {
             break;
         }
+    }
+    // Fail-fast cuts the report after the first non-clean table; its files go with it.
+    for path in output_paths
+        .iter()
+        .skip(tables.len())
+        .flat_map(TableOutputPaths::files)
+    {
+        remove_stale_file(path)?;
     }
 
     Ok(SuiteReport {
@@ -685,18 +700,6 @@ fn run_tables_parallel(
     if let Some(err) = worker_error.lock().ok().and_then(|mut e| e.take()) {
         return Err(err);
     }
-    // Fail-fast: tables after the first non-clean one are cut from the report, so remove any
-    // dirty-key exports they produced to keep files and report consistent.
-    let cut = first_failure.load(AtomicOrdering::SeqCst);
-    if opts.fail_fast && cut != usize::MAX {
-        for path in output_paths
-            .iter()
-            .skip(cut + 1)
-            .filter_map(|p| p.dirty_keys.as_ref())
-        {
-            remove_stale_file(path)?;
-        }
-    }
     let mut out = Vec::with_capacity(table_count);
     for (idx, slot) in slots.into_iter().enumerate() {
         let res = slot.into_inner().map_err(|_| {
@@ -737,6 +740,38 @@ fn prevalidate_as_of_requirements(config: &SuiteConfig, config_path: &Path) -> R
 struct TableOutputPaths {
     diff: Option<PathBuf>,
     dirty_keys: Option<PathBuf>,
+}
+
+impl TableOutputPaths {
+    fn files(&self) -> impl Iterator<Item = &PathBuf> {
+        self.diff.iter().chain(&self.dirty_keys)
+    }
+}
+
+/// Refuse any planned output that would overwrite or land inside an input of ANY table, then
+/// remove every planned output, so files on disk only ever come from this run.
+fn reset_outputs(
+    config: &SuiteConfig,
+    left_root: &str,
+    right_root: &str,
+    config_path: &Path,
+    output_paths: &[TableOutputPaths],
+) -> Result<()> {
+    let mut inputs = vec![config_path.to_path_buf()];
+    for table in &config.tables {
+        if let Some(left) = resolve_left_input(left_root, table) {
+            inputs.extend(left.local_paths());
+        }
+        inputs.extend(resolve_right_input(right_root, table).local_paths());
+    }
+    let planned = || output_paths.iter().flat_map(TableOutputPaths::files);
+    for path in planned() {
+        lakediff_core::output::ensure_output_outside_inputs(path, &inputs)?;
+    }
+    for path in planned() {
+        remove_stale_file(path)?;
+    }
+    Ok(())
 }
 
 fn plan_output_paths(config: &SuiteConfig, opts: &SuiteRunOptions) -> Vec<TableOutputPaths> {
@@ -896,32 +931,18 @@ impl SideInput {
         }
     }
 
-    /// Canonical local file set (for `skip_if_same_inputs`); `None` when not resolvable locally.
-    fn canonical_local_files(&self) -> Option<Vec<PathBuf>> {
-        let paths: Vec<PathBuf> = match self {
-            Self::Snapshot(_) => return None,
-            Self::Uri(u) => match SourceUri::parse(u).ok()? {
-                SourceUri::LocalPath(p) => lakediff_source::resolve_local_parquet_files(&p).ok()?,
-                _ => return None,
-            },
-            Self::Files { files, .. } => {
-                let mut out = Vec::with_capacity(files.len());
-                for f in files {
-                    match SourceUri::parse(f).ok()? {
-                        SourceUri::LocalPath(p) => out.push(p),
-                        _ => return None,
-                    }
-                }
-                out
-            }
+    /// Local files and directories this side reads (remote URIs contribute nothing).
+    fn local_paths(&self) -> Vec<PathBuf> {
+        let uris: Vec<&String> = match self {
+            Self::Uri(u) | Self::Snapshot(u) => vec![u],
+            Self::Files { files, .. } => files.iter().collect(),
         };
-        let mut canon = Vec::with_capacity(paths.len());
-        for p in paths {
-            canon.push(std::fs::canonicalize(p).ok()?);
-        }
-        canon.sort();
-        canon.dedup();
-        Some(canon)
+        uris.into_iter()
+            .filter_map(|u| match SourceUri::parse(u) {
+                Ok(SourceUri::LocalPath(p)) => Some(p),
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -1164,19 +1185,6 @@ async fn run_single_table(
     output_paths: &TableOutputPaths,
 ) -> SingleTableOutcome {
     let table_name = resolve_table_name(table);
-    if let Some(path) = &output_paths.dirty_keys {
-        // Never leave a previous run's export behind when this run writes none (skipped,
-        // missing, errored, or schema-breaking tables report `dirty_keys_path = null`).
-        if let Err(err) = remove_stale_file(path) {
-            return error_table_outcome(
-                table_name,
-                String::new(),
-                String::new(),
-                err.to_string(),
-                None,
-            );
-        }
-    }
     let left_input = resolve_left_input(left_root, table);
     let right_input = resolve_right_input(right_root, table);
     let left_uri = left_input
@@ -1654,10 +1662,32 @@ fn inputs_identical(table: &SuiteTableConfig, left: &SideInput, right: &SideInpu
     if let (Some(l), Some(r)) = (&table.left_sha256, &table.right_sha256) {
         return l.trim().eq_ignore_ascii_case(r.trim());
     }
-    match (left.canonical_local_files(), right.canonical_local_files()) {
-        (Some(l), Some(r)) => !l.is_empty() && l == r,
-        _ => false,
-    }
+    // Only like-for-like specs can be the same dataset: a directory adds Hive partition columns
+    // that the same files listed explicitly do not have.
+    let canonical = |side: &SideInput| -> Option<Vec<PathBuf>> {
+        let local = side.local_paths();
+        let expected = match side {
+            SideInput::Uri(_) => 1,
+            SideInput::Files { files, .. } => files.len(),
+            SideInput::Snapshot(_) => return None,
+        };
+        if local.len() != expected {
+            return None;
+        }
+        let mut canon = local
+            .iter()
+            .map(std::fs::canonicalize)
+            .collect::<std::io::Result<Vec<_>>>()
+            .ok()?;
+        canon.sort();
+        // A repeated file is a config error; leave it to the normal open path to report.
+        if canon.is_empty() || canon.windows(2).any(|w| w[0] == w[1]) {
+            return None;
+        }
+        Some(canon)
+    };
+    std::mem::discriminant(left) == std::mem::discriminant(right)
+        && matches!((canonical(left), canonical(right)), (Some(l), Some(r)) if l == r)
 }
 
 /// Contract-only evaluation of the right side (right-only, missing-left, or skipped tables).

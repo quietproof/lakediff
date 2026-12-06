@@ -977,6 +977,36 @@ async fn stream_exports(
     Ok(out)
 }
 
+/// Refuse outputs over or inside an input, then remove a previous run's outputs so an early
+/// return (e.g. a breaking schema) can never leave stale files that look current.
+fn prepare_outputs(
+    opts: &DiffOptions,
+    left: Option<&dyn LakeSource>,
+    right: &dyn LakeSource,
+) -> Result<()> {
+    let mut inputs = right.local_input_paths();
+    if let Some(left) = left {
+        inputs.extend(left.local_input_paths());
+    }
+    inputs.extend(opts.against_snap.clone());
+    let outputs = [
+        &opts.write_diff,
+        &opts.write_dirty_keys,
+        &opts.write_triage_pack,
+    ];
+    for out in outputs.into_iter().flatten() {
+        lakediff_core::output::ensure_output_outside_inputs(out, &inputs)?;
+    }
+    for out in outputs.into_iter().flatten() {
+        match std::fs::remove_file(out) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(LakeDiffError::Io(err)),
+        }
+    }
+    Ok(())
+}
+
 /// Execute a Tier 2 primary-key diff between two [`LakeSource`]s or between a `.snap` baseline
 /// (`opts.against_snap`) and `right`.
 pub async fn tier2_diff(
@@ -985,15 +1015,7 @@ pub async fn tier2_diff(
     opts: &DiffOptions,
 ) -> Result<DiffReport> {
     let tol = validate_tolerance_opts(opts)?;
-    if let Some(path) = &opts.write_dirty_keys {
-        // Remove a previous run's export so an early return (e.g. breaking schema) can never
-        // leave stale keys that look current.
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(LakeDiffError::Io(err)),
-        }
-    }
+    prepare_outputs(opts, left, right)?;
     if let Some(snap_path) = opts.against_snap.as_deref() {
         return diff_against_snap(snap_path, right, opts).await;
     }

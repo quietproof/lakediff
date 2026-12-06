@@ -35,6 +35,7 @@ use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, new_null_array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use lakediff_core::hasher::ColumnarHasher;
+use lakediff_core::output::StagedFile;
 use lakediff_core::schema::{ColumnAlignSource, SchemaAlignmentPlan};
 use lakediff_core::spill::RowLoc;
 use lakediff_core::{LakeDiffError, MemoryBudget, Result};
@@ -94,6 +95,7 @@ enum Sink {
 /// Streaming dirty-key writer (bounded memory; see module docs for the schema).
 pub struct DirtyKeysWriter {
     sink: Sink,
+    staged: StagedFile,
     keys: Vec<ExportColPlan>,
     values: Vec<ExportColPlan>,
     left_key_proj: Vec<String>,
@@ -137,7 +139,7 @@ impl DirtyKeysWriter {
         {
             fs::create_dir_all(parent)?;
         }
-        let file = File::create(path)?;
+        let (staged, file) = StagedFile::create(path)?;
         let sink = match format {
             DirtyKeysFormat::Parquet => {
                 let mut fields = Vec::with_capacity(keys.len() + 3);
@@ -174,6 +176,7 @@ impl DirtyKeysWriter {
             .max(1);
         Ok(Self {
             sink,
+            staged,
             keys,
             values,
             left_key_proj,
@@ -335,6 +338,7 @@ impl DirtyKeysWriter {
                     .sync_all()?;
             }
         }
+        self.staged.commit()?;
         Ok(self.rows)
     }
 

@@ -1,12 +1,13 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Float64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
+use lakediff_core::output::StagedFile;
 use lakediff_core::{LakeDiffError, Result};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
@@ -239,7 +240,7 @@ fn write_parquet(path: &Path, records: &[TriageRecord]) -> Result<u64> {
     )
     .map_err(|e| LakeDiffError::Parquet(e.to_string()))?;
 
-    let file = File::create(path)?;
+    let (staged, file) = StagedFile::create(path)?;
     let props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(Default::default()))
         .build();
@@ -252,12 +253,12 @@ fn write_parquet(path: &Path, records: &[TriageRecord]) -> Result<u64> {
     writer
         .close()
         .map_err(|e| LakeDiffError::Parquet(e.to_string()))?;
-
+    staged.commit()?;
     Ok(records.len() as u64)
 }
 
 fn write_jsonl(path: &Path, records: &[TriageRecord]) -> Result<u64> {
-    let file = File::create(path)?;
+    let (staged, file) = StagedFile::create(path)?;
     let mut writer = BufWriter::new(file);
     for record in records {
         serde_json::to_writer(&mut writer, record).map_err(|e| {
@@ -266,6 +267,8 @@ fn write_jsonl(path: &Path, records: &[TriageRecord]) -> Result<u64> {
         writer.write_all(b"\n")?;
     }
     writer.flush()?;
+    drop(writer);
+    staged.commit()?;
     Ok(records.len() as u64)
 }
 
@@ -390,7 +393,7 @@ mod tests {
         let written = write_triage_pack(&path, &records).expect("write jsonl");
         assert_eq!(written, 2);
 
-        let file = File::open(&path).expect("open jsonl");
+        let file = std::fs::File::open(&path).expect("open jsonl");
         let lines: Vec<String> = BufReader::new(file)
             .lines()
             .map(|l| l.expect("line"))
@@ -425,7 +428,7 @@ mod tests {
         let written = write_triage_pack(&path, &records).expect("write parquet");
         assert_eq!(written, 2);
 
-        let file = File::open(&path).expect("open parquet");
+        let file = std::fs::File::open(&path).expect("open parquet");
         let builder = ParquetRecordBatchReaderBuilder::try_new(file).expect("parquet builder");
         let metadata = builder.metadata().clone();
         assert_eq!(metadata.file_metadata().num_rows(), 2);

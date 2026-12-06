@@ -32,6 +32,7 @@ use arrow_buffer::{ArrowNativeType, NullBufferBuilder, OffsetBuffer, ScalarBuffe
 use arrow_schema::{DataType, Field, Fields, IntervalUnit, Schema, SchemaRef, TimeUnit};
 use lakediff_core::canonical::TzKind;
 use lakediff_core::hasher::{ColumnHashSpec, ColumnInput, ColumnarHasher, DefaultScalar};
+use lakediff_core::output::StagedFile;
 use lakediff_core::schema::{AlignedColumn, ColumnAlignSource, SchemaAlignmentPlan};
 use lakediff_core::spill::RowLoc;
 use lakediff_core::{LakeDiffError, MemoryBudget, Result};
@@ -73,6 +74,7 @@ pub(crate) struct ExportColPlan {
 /// Streaming Parquet diff writer outputting bounded chunks with ZSTD compression.
 pub struct DiffParquetWriter {
     writer: ArrowWriter<BufWriter<File>>,
+    staged: StagedFile,
     output_schema: SchemaRef,
     keys: Vec<ExportColPlan>,
     values: Vec<ExportColPlan>,
@@ -127,7 +129,7 @@ impl DiffParquetWriter {
         }
 
         let output_schema = Arc::new(Schema::new(fields));
-        let file = File::create(output_path)?;
+        let (staged, file) = StagedFile::create(output_path)?;
         let props = WriterProperties::builder()
             .set_compression(Compression::ZSTD(Default::default()))
             .build();
@@ -148,6 +150,7 @@ impl DiffParquetWriter {
 
         Ok(Self {
             writer,
+            staged,
             output_schema,
             keys,
             values,
@@ -219,6 +222,7 @@ impl DiffParquetWriter {
         self.writer
             .close()
             .map_err(|e| LakeDiffError::Parquet(e.to_string()))?;
+        self.staged.commit()?;
         Ok(total)
     }
 

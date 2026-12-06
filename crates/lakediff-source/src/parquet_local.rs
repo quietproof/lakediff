@@ -281,6 +281,10 @@ impl LakeSource for LocalParquetSource {
         &self.uri_display
     }
 
+    fn local_input_paths(&self) -> Vec<PathBuf> {
+        self.root_dir.iter().chain(&self.files).cloned().collect()
+    }
+
     fn snapshot_meta(
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<TableSnapshotMeta>> + Send + '_>> {

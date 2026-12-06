@@ -40,6 +40,10 @@ pub async fn write_snapshot(
     source: &dyn LakeSource,
     opts: &SnapshotOptions,
 ) -> Result<SnapshotReport> {
+    lakediff_core::output::ensure_output_outside_inputs(
+        &opts.output_path,
+        &source.local_input_paths(),
+    )?;
     let meta = source.snapshot_meta().await?;
     let is_ducklake_row_id = source
         .ducklake_diff_metadata()

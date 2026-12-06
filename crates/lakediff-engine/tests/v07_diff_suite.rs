@@ -588,3 +588,327 @@ async fn duplicate_samples_keep_key_values_when_duplicates_match_exactly() {
     }
     assert_eq!(rendered[0], rendered[1]);
 }
+
+#[tokio::test]
+async fn skip_if_same_inputs_never_hides_a_duplicate_file_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (left, right) = build_suite_tree(dir.path());
+    let shared = left.join("b").join("p.parquet");
+    let cfg_path = dir.path().join("suite.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[[tables]]\nname = \"dup\"\nkey = [\"id\"]\nskip_if_same_inputs = true\n\
+             left_files = ['{shared}', '{dot}']\nright_files = ['{shared}']\n",
+            shared = shared.display(),
+            dot = left.join("b").join(".").join("p.parquet").display(),
+        ),
+    )
+    .unwrap();
+    let cfg = SuiteConfig::from_file(&cfg_path).unwrap();
+    let rep = run_suite(
+        left.to_str().unwrap(),
+        right.to_str().unwrap(),
+        &cfg,
+        &suite_opts(&cfg_path, 256),
+    )
+    .await
+    .unwrap();
+    let t = &rep.tables[0];
+    assert_eq!(t.status, SuiteTableStatus::Error, "{t:?}");
+    assert!(
+        t.error.as_deref().unwrap_or("").contains("more than once"),
+        "{:?}",
+        t.error
+    );
+    assert_eq!(rep.tables_skipped, 0);
+}
+
+fn id_note(ids: &[i64], notes: &[&str], dictionary: bool) -> RecordBatch {
+    let note: Arc<dyn Array> = if dictionary {
+        Arc::new(
+            notes
+                .iter()
+                .copied()
+                .collect::<arrow_array::DictionaryArray<arrow_array::types::Int32Type>>(),
+        )
+    } else {
+        Arc::new(StringArray::from(notes.to_vec()))
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("note", note.data_type().clone(), false),
+    ]));
+    RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(ids.to_vec())), note]).unwrap()
+}
+
+#[tokio::test]
+async fn directory_mixing_dictionary_and_plain_strings_reads_as_one_table() {
+    use lakediff_engine::multiset_hash::{HashOptions, hash_dataset};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mixed = dir.path().join("mixed");
+    let plain = dir.path().join("plain");
+    write_batch(
+        &mixed.join("part-0.parquet"),
+        &id_note(&[1, 2, 3], &["a", "b", "a"], true),
+        None,
+    );
+    write_batch(
+        &mixed.join("part-1.parquet"),
+        &id_note(&[4, 5], &["c", "z"], false),
+        None,
+    );
+    write_batch(
+        &plain.join("part-0.parquet"),
+        &id_note(&[1, 2, 3], &["a", "b", "a"], false),
+        None,
+    );
+    write_batch(
+        &plain.join("part-1.parquet"),
+        &id_note(&[4, 5], &["c", "d"], false),
+        None,
+    );
+
+    let hash = |p: PathBuf| async move {
+        let src = open_source(p.to_str().unwrap()).await.unwrap();
+        let o = HashOptions {
+            budget: Arc::new(MemoryBudget::default()),
+            ignore_columns: Vec::new(),
+            select_columns: vec!["note".to_owned()],
+        };
+        hash_dataset(src.as_ref(), &o).await.unwrap()
+    };
+    let (h_mixed, h_plain) = (hash(mixed.clone()).await, hash(plain.clone()).await);
+    assert_eq!(h_mixed.row_count, 5);
+    assert_eq!(h_mixed.schema_digest, h_plain.schema_digest);
+    assert_ne!(
+        h_mixed.digest_blake3, h_plain.digest_blake3,
+        "`z` vs `d` must change the digest"
+    );
+
+    let out = dir.path().join("dk.ndjson");
+    let mut o = opts(64);
+    o.key_columns = vec!["note".to_owned(), "id".to_owned()];
+    o.write_dirty_keys = Some(out.clone());
+    let l = open_source(plain.to_str().unwrap()).await.unwrap();
+    let r = open_source(mixed.to_str().unwrap()).await.unwrap();
+    let rep = tier2_diff(Some(l.as_ref()), r.as_ref(), &o).await.unwrap();
+    assert_eq!((rep.added, rep.removed, rep.modified), (1, 1, 0));
+    let mut lines: Vec<String> = fs::read_to_string(&out)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    lines.sort();
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines[0].contains(r#""note":"d""#) && lines[0].contains("removed"),
+        "{lines:?}"
+    );
+    assert!(
+        lines[1].contains(r#""note":"z""#) && lines[1].contains("added"),
+        "{lines:?}"
+    );
+}
+
+fn dir_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .map(|rd| {
+            rd.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn diff_outputs_pointing_at_inputs_are_refused_and_inputs_survive() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("l.parquet");
+    let right = dir.path().join("right");
+    write_batch(&left, &id_val(&[1, 2, 3], &[1, 2, 3]), None);
+    write_batch(
+        &right.join("part-0.parquet"),
+        &id_val(&[1, 2], &[1, 9]),
+        None,
+    );
+    write_batch(&right.join("part-1.parquet"), &id_val(&[4], &[4]), None);
+    let snapshot = |p: &Path| fs::read(p).unwrap();
+    let before = (
+        snapshot(&left),
+        snapshot(&right.join("part-0.parquet")),
+        snapshot(&right.join("part-1.parquet")),
+    );
+    for target in [
+        left.clone(),
+        right.join("part-1.parquet"),
+        right.join("new.parquet"),
+    ] {
+        for dirty in [true, false] {
+            let mut o = opts(64);
+            if dirty {
+                o.write_dirty_keys = Some(target.clone());
+            } else {
+                o.write_diff = Some(target.clone());
+            }
+            let l = open_source(left.to_str().unwrap()).await.unwrap();
+            let r = open_source(right.to_str().unwrap()).await.unwrap();
+            let err = tier2_diff(Some(l.as_ref()), r.as_ref(), &o)
+                .await
+                .expect_err("an output over or inside an input must be refused");
+            assert!(
+                matches!(&err, LakeDiffError::InvalidContract(m) if m.contains("input")),
+                "{target:?} dirty={dirty}: {err:?}"
+            );
+        }
+    }
+    let after = (
+        snapshot(&left),
+        snapshot(&right.join("part-0.parquet")),
+        snapshot(&right.join("part-1.parquet")),
+    );
+    assert!(before == after, "input bytes changed");
+    assert_eq!(dir_names(&right), vec!["part-0.parquet", "part-1.parquet"]);
+}
+
+#[tokio::test]
+async fn suite_refuses_an_output_dir_that_would_overwrite_another_tables_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let (left, right) = build_suite_tree(dir.path());
+    write_batch(&right.join("t.parquet"), &id_val(&[1], &[1]), None);
+    write_batch(&left.join("t.parquet"), &id_val(&[1], &[1]), None);
+    let before = fs::read(right.join("t.parquet")).unwrap();
+    let cfg_path = dir.path().join("suite.toml");
+    fs::write(
+        &cfg_path,
+        "[[tables]]\nname = \"t\"\npath = \"a\"\nkey = [\"id\"]\n\n\
+         [[tables]]\nname = \"single\"\npath = \"t.parquet\"\nkey = [\"id\"]\n",
+    )
+    .unwrap();
+    let cfg = SuiteConfig::from_file(&cfg_path).unwrap();
+    let mut o = suite_opts(&cfg_path, 256);
+    o.write_diff_dir = Some(right.clone());
+    let err = run_suite(left.to_str().unwrap(), right.to_str().unwrap(), &cfg, &o)
+        .await
+        .expect_err("diff output right/t.parquet is table `single`'s input");
+    assert!(matches!(err, LakeDiffError::InvalidContract(_)), "{err:?}");
+    assert_eq!(fs::read(right.join("t.parquet")).unwrap(), before);
+}
+
+#[tokio::test]
+async fn suite_output_files_always_match_the_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let (left, right) = build_suite_tree(dir.path());
+    // `dup` errors (duplicate keys under the default on_dup = error).
+    write_batch(
+        &left.join("dup").join("p.parquet"),
+        &id_val(&[1, 1], &[1, 2]),
+        None,
+    );
+    write_batch(
+        &right.join("dup").join("p.parquet"),
+        &id_val(&[1, 1], &[1, 2]),
+        None,
+    );
+    let cfg_path = dir.path().join("suite.toml");
+    let tables = |names: &[(&str, &str)]| {
+        names
+            .iter()
+            .map(|(name, path)| {
+                format!("[[tables]]\nname = \"{name}\"\npath = \"{path}\"\nkey = [\"id\"]\nmax_diff = \"100%\"\n\n")
+            })
+            .collect::<String>()
+    };
+    let out_diff = dir.path().join("diffs");
+    let out_keys = dir.path().join("keys");
+    let run = |fail_fast: bool, jobs: usize, body: String| {
+        let (cfg_path, left, right, out_diff, out_keys) = (
+            cfg_path.clone(),
+            left.clone(),
+            right.clone(),
+            out_diff.clone(),
+            out_keys.clone(),
+        );
+        async move {
+            fs::write(&cfg_path, body).unwrap();
+            let cfg = SuiteConfig::from_file(&cfg_path).unwrap();
+            let mut o = suite_opts(&cfg_path, 256);
+            o.write_diff_dir = Some(out_diff);
+            o.write_dirty_keys_dir = Some(out_keys);
+            o.fail_fast = fail_fast;
+            o.jobs = jobs;
+            run_suite(left.to_str().unwrap(), right.to_str().unwrap(), &cfg, &o)
+                .await
+                .unwrap()
+        }
+    };
+    let full = tables(&[("clean", "b"), ("dup", "dup"), ("x", "a"), ("y", "c")]);
+    for jobs in [1usize, 4] {
+        let first = run(false, jobs, full.clone()).await;
+        assert_eq!(first.tables.len(), 4);
+        assert_eq!(
+            dir_names(&out_diff),
+            vec!["clean.parquet", "x.parquet", "y.parquet"]
+        );
+        let cut = run(true, jobs, full.clone()).await;
+        let reported: Vec<&str> = cut.tables.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(reported, vec!["clean", "dup"], "jobs={jobs}");
+        assert_eq!(dir_names(&out_diff), vec!["clean.parquet"], "jobs={jobs}");
+        assert_eq!(
+            dir_names(&out_keys),
+            vec!["clean.dirty_keys.parquet"],
+            "jobs={jobs}"
+        );
+    }
+    // A table that is skipped as identical keeps no diff file from an earlier run.
+    let first = run(false, 1, tables(&[("x", "a")])).await;
+    assert_eq!(first.tables[0].modified, 12);
+    let shared = right.join("a").join("p.parquet");
+    let skipped = run(
+        false,
+        1,
+        format!(
+            "[[tables]]\nname = \"x\"\nkey = [\"id\"]\nskip_if_same_inputs = true\n\
+             left_files = ['{p}']\nright_files = ['{p}']\n",
+            p = shared.display()
+        ),
+    )
+    .await;
+    assert_eq!(skipped.tables[0].status, SuiteTableStatus::SkippedIdentical);
+    assert!(
+        out_diff.join("clean.parquet").exists(),
+        "files of other tables are left alone"
+    );
+    assert!(!out_diff.join("x.parquet").exists());
+    assert!(!out_keys.join("x.dirty_keys.parquet").exists());
+}
+
+#[tokio::test]
+async fn skip_if_same_inputs_does_not_equate_a_hive_directory_with_its_file_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("orders");
+    let file = data.join("region=eu").join("p.parquet");
+    write_batch(&file, &id_val(&[1, 2], &[1, 2]), None);
+    let cfg_path = dir.path().join("suite.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[[tables]]\nname = \"orders\"\nleft_path = \"orders\"\nkey = [\"id\"]\nskip_if_same_inputs = true\n\
+             right_files = ['{}']\n",
+            file.display()
+        ),
+    )
+    .unwrap();
+    let cfg = SuiteConfig::from_file(&cfg_path).unwrap();
+    let root = dir.path().to_str().unwrap();
+    let rep = run_suite(root, root, &cfg, &suite_opts(&cfg_path, 256))
+        .await
+        .unwrap();
+    assert_ne!(
+        rep.tables[0].status,
+        SuiteTableStatus::SkippedIdentical,
+        "the directory adds a `region` column the file list lacks"
+    );
+}

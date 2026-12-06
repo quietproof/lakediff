@@ -7,6 +7,7 @@ pub mod expect;
 pub mod hasher;
 pub mod iblt;
 pub mod odcs;
+pub mod output;
 pub mod schema;
 pub mod shapley;
 pub mod snap;

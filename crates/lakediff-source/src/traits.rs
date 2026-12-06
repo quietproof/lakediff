@@ -441,6 +441,11 @@ pub struct DuckLakeDiffMetadata {
 pub trait LakeSource: Send + Sync {
     fn uri_display(&self) -> &str;
 
+    /// Local files and directories this source reads, so writers can refuse to overwrite them.
+    fn local_input_paths(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
+
     fn snapshot_meta(&self)
     -> Pin<Box<dyn Future<Output = Result<TableSnapshotMeta>> + Send + '_>>;
 
@@ -1456,6 +1461,10 @@ fn widen_data_types(a: &DataType, b: &DataType, col_name: &str) -> Result<DataTy
 
     match (a, b) {
         (DataType::Null, other) | (other, DataType::Null) => Ok(other.clone()),
+        // Dictionary encoding is a per-file writer choice; the logical column is its value type.
+        (DataType::Dictionary(_, v), other) | (other, DataType::Dictionary(_, v)) => {
+            widen_data_types(v, other, col_name)
+        }
         (DataType::Int32, DataType::Int64) | (DataType::Int64, DataType::Int32) => {
             Ok(DataType::Int64)
         }
