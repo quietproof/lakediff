@@ -52,7 +52,7 @@ Default DuckDB is faster when given gigabytes of RAM. `lakediff` keeps Peak RSS 
 ```bash
 cargo build --release -p lakediff-cli --bin lakediff
 just verify                      # fmt, taplo, clippy -D warnings, nextest, doctests, deny, shear
-./tests/e2e/run_e2e.sh --tier all # 115 opaque-box E2E tests
+./tests/e2e/run_e2e.sh --tier all # opaque-box E2E tests
 ```
 
 ## Quickstart

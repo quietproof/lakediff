@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -17,6 +20,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -73,3 +78,25 @@ jobs:
       - name: Run opaque-box E2E suite
         if: runner.os != 'Windows'
         run: ./tests/e2e/run_e2e.sh --tier all
+
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-shear,taplo-cli
+
+      - name: Dependency advisories, licences and bans
+        run: cargo deny check
+
+      - name: Unused dependencies
+        run: cargo shear
+
+      - name: TOML formatting
+        run: taplo fmt --check Cargo.toml deny.toml .config/nextest.toml crates/*/Cargo.toml
