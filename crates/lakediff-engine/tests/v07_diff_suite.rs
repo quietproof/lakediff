@@ -373,7 +373,7 @@ async fn suite_jobs_parallel_is_byte_identical_and_declaration_ordered() {
             "[[tables]]\nname = \"{name}\"\npath = \"{name}\"\nkey = [\"id\"]\n"
         ));
         if name == "b" {
-            body.push_str(&format!("contract = \"{}\"\n", contract.display()));
+            body.push_str(&format!("contract = '{}'\n", contract.display()));
         }
         body.push('\n');
     }
@@ -444,9 +444,9 @@ async fn suite_explicit_files_skip_identical_and_snapshot_baseline() {
     fs::write(
         &cfg_path,
         format!(
-            "[[tables]]\nname = \"snap\"\npath = \"a\"\nkey = [\"id\"]\nleft_snapshot = \"{snap}\"\n\n\
+            "[[tables]]\nname = \"snap\"\npath = \"a\"\nkey = [\"id\"]\nleft_snapshot = '{snap}'\n\n\
              [[tables]]\nname = \"same\"\nkey = [\"id\"]\nskip_if_same_inputs = true\n\
-             left_files = [\"{shared}\"]\nright_files = [\"{shared}\"]\n\n\
+             left_files = ['{shared}']\nright_files = ['{shared}']\n\n\
              [[tables]]\nname = \"pinned\"\nkey = [\"id\"]\nleft_files = [\"c/p.parquet\"]\nright_files = [\"c/p.parquet\"]\n",
             snap = snap.display(),
             shared = shared.display()
