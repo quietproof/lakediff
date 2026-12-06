@@ -1,19 +1,19 @@
 use std::fmt::Write as _;
 
 use lakediff_core::drift::DriftStatus;
-use lakediff_core::schema::{SchemaCompat, SchemaMode};
 use lakediff_core::vector_drift::StitchingStatus;
 use lakediff_engine::InitReport;
 use lakediff_engine::report::{
     AttributionMode, CheckReport, ColumnTransitionSummary, DiffReport, ExitOutcome, Finding,
-    HashReport, InspectReport, MetaDiffReport, MetadataDiffEntry, RuleResult, SampleKind, Severity,
+    HashReport, InspectReport, MetaDiffReport, MetadataDiffEntry, RuleResult, Severity,
     SnapshotReport, SuiteReport, SuiteTableStatus,
 };
 use lakediff_source::StatsStatus;
 
 use super::{
-    ReportPayload, expect_result_rows, fmt_opt_f64, fmt_shapley_metric, fmt_yes_no,
-    init_table_rows, metadata_diff_rows, sanitize_display, shapley_slice_rows,
+    ReportPayload, expect_result_rows, fmt_attribution_mode, fmt_compat, fmt_opt_f64, fmt_opt_u64,
+    fmt_sample_kind, fmt_schema_mode, fmt_shapley_metric, fmt_stats_status, fmt_yes_no,
+    format_memory_bytes, init_table_rows, metadata_diff_rows, sanitize_display, shapley_slice_rows,
     transition_pair_rows, vector_diff_rows, vector_drift_rows,
 };
 
@@ -46,15 +46,6 @@ fn fmt_severity(severity: Severity) -> &'static str {
     }
 }
 
-fn fmt_stats_status(status: StatsStatus) -> &'static str {
-    match status {
-        StatsStatus::Exact => "Exact",
-        StatsStatus::Truncated => "Truncated",
-        StatsStatus::NanContaminated => "NaN-Contaminated",
-        StatsStatus::Unknown => "Unknown",
-    }
-}
-
 fn fmt_drift_status(status: DriftStatus) -> &'static str {
     match status {
         DriftStatus::Ok => "OK",
@@ -70,40 +61,6 @@ fn fmt_stitching_status(status: StitchingStatus) -> &'static str {
     }
 }
 
-fn fmt_schema_mode(mode: SchemaMode) -> &'static str {
-    match mode {
-        SchemaMode::Evolve => "evolve",
-        SchemaMode::Intersect => "intersect",
-        SchemaMode::Strict => "strict",
-    }
-}
-
-fn fmt_compat(compat: SchemaCompat) -> &'static str {
-    match compat {
-        SchemaCompat::Exact => "Exact",
-        SchemaCompat::RepresentationDiff => "RepresentationDiff",
-        SchemaCompat::Widening => "Widening",
-        SchemaCompat::LossyNumeric => "LossyNumeric",
-        SchemaCompat::TimezoneMismatch => "TimezoneMismatch",
-        SchemaCompat::Incompatible => "Incompatible",
-    }
-}
-
-fn fmt_attribution_mode(mode: AttributionMode) -> &'static str {
-    match mode {
-        AttributionMode::Exact => "exact",
-        AttributionMode::Sampled => "sampled",
-    }
-}
-
-fn fmt_sample_kind(kind: SampleKind) -> &'static str {
-    match kind {
-        SampleKind::Added => "added",
-        SampleKind::Removed => "removed",
-        SampleKind::Modified => "modified",
-    }
-}
-
 fn fmt_suite_table_status(status: SuiteTableStatus) -> &'static str {
     match status {
         SuiteTableStatus::Clean => "CLEAN",
@@ -115,28 +72,8 @@ fn fmt_suite_table_status(status: SuiteTableStatus) -> &'static str {
     }
 }
 
-fn fmt_opt_u64(v: Option<u64>) -> String {
-    v.map_or_else(|| "-".to_owned(), |n| n.to_string())
-}
-
 fn fmt_opt_str(v: Option<&str>) -> String {
     v.unwrap_or("-").to_owned()
-}
-
-fn format_memory_bytes(bytes: usize) -> String {
-    const GIB: usize = 1024 * 1024 * 1024;
-    const MIB: usize = 1024 * 1024;
-    const KIB: usize = 1024;
-
-    if bytes.is_multiple_of(GIB) {
-        format!("{} GiB ({bytes} bytes)", bytes / GIB)
-    } else if bytes.is_multiple_of(MIB) {
-        format!("{} MiB ({bytes} bytes)", bytes / MIB)
-    } else if bytes.is_multiple_of(KIB) {
-        format!("{} KiB ({bytes} bytes)", bytes / KIB)
-    } else {
-        format!("{bytes} bytes")
-    }
 }
 
 fn format_memory_limit(bytes: usize, source: &str) -> Option<String> {
@@ -1199,7 +1136,9 @@ fn append_transition_matrix(out: &mut String, summaries: &[ColumnTransitionSumma
 mod tests {
     use std::collections::BTreeMap;
 
-    use lakediff_engine::report::{ColumnAttributionDetail, DiffSample, SegmentAttribution};
+    use lakediff_engine::report::{
+        ColumnAttributionDetail, DiffSample, SampleKind, SegmentAttribution,
+    };
 
     use super::*;
     use crate::report::fixtures::{base_check_report, base_diff_report, base_suite_table};

@@ -6,13 +6,15 @@ pub(crate) mod term;
 
 use lakediff_core::Result;
 use lakediff_core::drift::DriftStatus;
+use lakediff_core::schema::{SchemaCompat, SchemaMode};
 use lakediff_core::shapley::{ShapleyMetric, SliceAttributionResult};
 use lakediff_engine::report::{
-    CheckReport, DiffReport, DuplicateKeySample, ExitOutcome, Finding, HashReport, InspectReport,
-    MetaDiffReport, MetadataDiffEntry, RuleResult, SnapshotReport, SuiteReport, TransitionPair,
-    VectorDiffSummary, VectorDriftReport,
+    AttributionMode, CheckReport, DiffReport, DuplicateKeySample, ExitOutcome, Finding, HashReport,
+    InspectReport, MetaDiffReport, MetadataDiffEntry, RuleResult, SampleKind, SnapshotReport,
+    SuiteReport, TransitionPair, VectorDiffSummary, VectorDriftReport,
 };
 use lakediff_engine::{InitReport, InitTableSuggestion};
+use lakediff_source::StatsStatus;
 
 use crate::cli::OutputFormat;
 
@@ -150,6 +152,69 @@ pub(super) fn duplicate_sample_lines(samples: &[DuplicateKeySample]) -> Vec<Stri
 
 pub(super) fn fmt_yes_no(v: bool) -> &'static str {
     if v { "yes" } else { "no" }
+}
+
+pub(super) fn fmt_stats_status(status: StatsStatus) -> &'static str {
+    match status {
+        StatsStatus::Exact => "Exact",
+        StatsStatus::Truncated => "Truncated",
+        StatsStatus::NanContaminated => "NaN-Contaminated",
+        StatsStatus::Unknown => "Unknown",
+    }
+}
+
+pub(super) fn fmt_schema_mode(mode: SchemaMode) -> &'static str {
+    match mode {
+        SchemaMode::Evolve => "evolve",
+        SchemaMode::Intersect => "intersect",
+        SchemaMode::Strict => "strict",
+    }
+}
+
+pub(super) fn fmt_compat(compat: SchemaCompat) -> &'static str {
+    match compat {
+        SchemaCompat::Exact => "Exact",
+        SchemaCompat::RepresentationDiff => "RepresentationDiff",
+        SchemaCompat::Widening => "Widening",
+        SchemaCompat::LossyNumeric => "LossyNumeric",
+        SchemaCompat::TimezoneMismatch => "TimezoneMismatch",
+        SchemaCompat::Incompatible => "Incompatible",
+    }
+}
+
+pub(super) fn fmt_attribution_mode(mode: AttributionMode) -> &'static str {
+    match mode {
+        AttributionMode::Exact => "exact",
+        AttributionMode::Sampled => "sampled",
+    }
+}
+
+pub(super) fn fmt_sample_kind(kind: SampleKind) -> &'static str {
+    match kind {
+        SampleKind::Added => "added",
+        SampleKind::Removed => "removed",
+        SampleKind::Modified => "modified",
+    }
+}
+
+pub(super) fn fmt_opt_u64(v: Option<u64>) -> String {
+    v.map_or_else(|| "-".to_owned(), |n| n.to_string())
+}
+
+pub(super) fn format_memory_bytes(bytes: usize) -> String {
+    const GIB: usize = 1024 * 1024 * 1024;
+    const MIB: usize = 1024 * 1024;
+    const KIB: usize = 1024;
+
+    if bytes.is_multiple_of(GIB) {
+        format!("{} GiB ({bytes} bytes)", bytes / GIB)
+    } else if bytes.is_multiple_of(MIB) {
+        format!("{} MiB ({bytes} bytes)", bytes / MIB)
+    } else if bytes.is_multiple_of(KIB) {
+        format!("{} KiB ({bytes} bytes)", bytes / KIB)
+    } else {
+        format!("{bytes} bytes")
+    }
 }
 
 pub(super) fn fmt_opt_f64(v: Option<f64>) -> String {
