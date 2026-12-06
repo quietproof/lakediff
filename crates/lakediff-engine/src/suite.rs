@@ -829,7 +829,13 @@ fn join_root_and_path(root: &str, table_path: &str) -> String {
             format!("{base}/{sub}")
         }
     } else if sub.is_empty() {
-        Path::new(root_trimmed).to_string_lossy().into_owned()
+        root_trimmed.to_string()
+    } else if !root_trimmed.contains('\\') && !sub.contains('\\') {
+        format!(
+            "{}/{}",
+            root_trimmed.trim_end_matches('/'),
+            sub.trim_start_matches('/')
+        )
     } else {
         Path::new(root_trimmed)
             .join(sub)

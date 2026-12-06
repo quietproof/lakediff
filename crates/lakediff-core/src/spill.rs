@@ -245,18 +245,23 @@ impl SpillRecord<32> for InFlightRecord {
 }
 
 #[derive(Debug)]
-struct SpillDir {
+pub struct SpillDir {
     path: PathBuf,
     owned: bool,
 }
 
 impl SpillDir {
-    fn create_temp() -> Result<Self> {
+    pub fn create_temp() -> Result<Self> {
         let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let path = std::env::temp_dir().join(format!("lakediff-spill-{pid}-{seq}"));
         std::fs::create_dir_all(&path)?;
         Ok(Self { path, owned: true })
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     fn borrowed(path: &Path) -> Result<Self> {

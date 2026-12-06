@@ -444,6 +444,14 @@ pub trait LakeSource: Send + Sync {
     fn snapshot_meta(&self)
     -> Pin<Box<dyn Future<Output = Result<TableSnapshotMeta>> + Send + '_>>;
 
+    /// Snapshot metadata scoped for Tier-2 diffing (`compressed_bytes` + `max_estimated_page_bytes`
+    /// without allocating per-row-group display/min/max stats strings). Defaults to [`Self::snapshot_meta`].
+    fn snapshot_meta_for_diff(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<TableSnapshotMeta>> + Send + '_>> {
+        self.snapshot_meta()
+    }
+
     fn open_scan(&self, opts: ScanOptions) -> Result<mpsc::Receiver<Result<RecordBatch>>>;
 
     fn open_indexed_scan(&self, opts: ScanOptions) -> Result<mpsc::Receiver<Result<IndexedBatch>>>;
@@ -1672,6 +1680,25 @@ pub(crate) fn extract_file_meta(
     parquet_meta: &ParquetMetaData,
     arrow_schema: &Schema,
 ) -> FileMeta {
+    extract_file_meta_inner(path, file_size_bytes, parquet_meta, arrow_schema, true)
+}
+
+pub(crate) fn extract_file_meta_for_diff(
+    path: String,
+    file_size_bytes: Option<u64>,
+    parquet_meta: &ParquetMetaData,
+    arrow_schema: &Schema,
+) -> FileMeta {
+    extract_file_meta_inner(path, file_size_bytes, parquet_meta, arrow_schema, false)
+}
+
+fn extract_file_meta_inner(
+    path: String,
+    file_size_bytes: Option<u64>,
+    parquet_meta: &ParquetMetaData,
+    arrow_schema: &Schema,
+    include_col_stats: bool,
+) -> FileMeta {
     let file_meta = parquet_meta.file_metadata();
     let schema_descr = file_meta.schema_descr();
     let leaf_cols = schema_descr.columns();
@@ -1698,49 +1725,71 @@ pub(crate) fn extract_file_meta(
                 max_estimated_page_column = Some(col_name.clone());
             }
 
-            let arrow_dt = leaf_cols
-                .get(col_idx)
-                .and_then(|c| resolve_arrow_field_type(arrow_schema, c.path().parts()));
+            let col_stats = if include_col_stats {
+                let arrow_dt = leaf_cols
+                    .get(col_idx)
+                    .and_then(|c| resolve_arrow_field_type(arrow_schema, c.path().parts()));
 
-            let max_flat_null_count = leaf_cols
-                .get(col_idx)
-                .is_some_and(|c| c.max_rep_level() == 0)
-                .then_some(rg_num_rows);
+                let max_flat_null_count = leaf_cols
+                    .get(col_idx)
+                    .is_some_and(|c| c.max_rep_level() == 0)
+                    .then_some(rg_num_rows);
 
-            let arrow_type = arrow_dt
-                .as_ref()
-                .map(|dt| format!("{dt:?}"))
-                .unwrap_or_else(|| format!("{:?}", col_chunk.column_type()));
+                let arrow_type = arrow_dt
+                    .as_ref()
+                    .map(|dt| format!("{dt:?}"))
+                    .unwrap_or_else(|| format!("{:?}", col_chunk.column_type()));
 
-            let is_float = matches!(
-                arrow_dt,
-                Some(DataType::Float16 | DataType::Float32 | DataType::Float64)
-            ) || matches!(
-                col_chunk.statistics(),
-                Some(Statistics::Float(_) | Statistics::Double(_))
-            );
+                let is_float = matches!(
+                    arrow_dt,
+                    Some(DataType::Float16 | DataType::Float32 | DataType::Float64)
+                ) || matches!(
+                    col_chunk.statistics(),
+                    Some(Statistics::Float(_) | Statistics::Double(_))
+                );
 
-            let page_col_index = rg_page_index.column_index(col_idx);
-            let page_nan_count = page_col_index.and_then(sum_page_nan_counts);
-            let is_sorted_asc = page_col_index
-                .and_then(ColumnIndexMetaData::get_boundary_order)
-                .is_some_and(|order| order == BoundaryOrder::ASCENDING);
+                let page_col_index = rg_page_index.column_index(col_idx);
+                let page_nan_count = page_col_index.and_then(sum_page_nan_counts);
+                let is_sorted_asc = page_col_index
+                    .and_then(ColumnIndexMetaData::get_boundary_order)
+                    .is_some_and(|order| order == BoundaryOrder::ASCENDING);
 
-            let stats = col_chunk.statistics();
-            let col_stats = build_column_stats_meta(
-                col_name,
-                arrow_type,
-                arrow_dt.as_ref(),
-                is_float,
-                stats,
-                page_nan_count,
-                max_flat_null_count,
-                col_chunk.bloom_filter_offset().is_some(),
-                col_chunk.column_index_offset().is_some(),
-                col_chunk.offset_index_offset().is_some(),
-                is_sorted_asc,
-                u64::try_from(col_chunk.compressed_size()).unwrap_or(0),
-            );
+                let stats = col_chunk.statistics();
+                build_column_stats_meta(
+                    col_name,
+                    arrow_type,
+                    arrow_dt.as_ref(),
+                    is_float,
+                    stats,
+                    page_nan_count,
+                    max_flat_null_count,
+                    col_chunk.bloom_filter_offset().is_some(),
+                    col_chunk.column_index_offset().is_some(),
+                    col_chunk.offset_index_offset().is_some(),
+                    is_sorted_asc,
+                    u64::try_from(col_chunk.compressed_size()).unwrap_or(0),
+                )
+            } else {
+                ColumnStatsMeta {
+                    name: col_name,
+                    arrow_type: String::new(),
+                    null_count: None,
+                    distinct_count: None,
+                    nan_count: None,
+                    min_display: None,
+                    max_display: None,
+                    min_f64: None,
+                    max_f64: None,
+                    min_is_exact: false,
+                    max_is_exact: false,
+                    status: StatsStatus::Unknown,
+                    has_bloom_filter: false,
+                    has_column_index: false,
+                    has_offset_index: false,
+                    is_sorted_asc: false,
+                    compressed_bytes: u64::try_from(col_chunk.compressed_size()).unwrap_or(0),
+                }
+            };
             columns.push(col_stats);
         }
 

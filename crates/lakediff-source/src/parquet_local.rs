@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::future::Future;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -43,6 +43,48 @@ use crate::uri::{extract_hive_partitions, resolve_local_parquet_files};
 const PARQUET_ENCRYPTED_MAGIC: [u8; 4] = *b"PARE";
 const CHUNK_HASH_READ_BUF_BYTES: usize = 64 * 1024;
 const PATH_B_EMIT_CHUNK_ROWS: usize = 8_192;
+
+/// Wraps a local `File` with a `64 KiB` `BufReader` so `parquet-rs` avoids 8 KiB syscall churn.
+#[derive(Debug)]
+struct BufferedChunkFile {
+    file: File,
+    len: u64,
+}
+
+impl BufferedChunkFile {
+    fn from_file(file: File) -> Result<Self> {
+        let len = file.metadata()?.len();
+        Ok(Self { file, len })
+    }
+
+    fn try_clone_file(file: &File) -> Result<Self> {
+        Self::from_file(file.try_clone()?)
+    }
+}
+
+impl parquet::file::reader::Length for BufferedChunkFile {
+    fn len(&self) -> u64 {
+        self.len
+    }
+}
+
+impl parquet::file::reader::ChunkReader for BufferedChunkFile {
+    type T = BufReader<File>;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        let mut reader = self.file.try_clone()?;
+        reader.seek(SeekFrom::Start(start))?;
+        Ok(BufReader::with_capacity(CHUNK_HASH_READ_BUF_BYTES, reader))
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<bytes::Bytes> {
+        let mut buf = vec![0u8; length];
+        let mut reader = self.file.try_clone()?;
+        reader.seek(SeekFrom::Start(start))?;
+        reader.read_exact(&mut buf)?;
+        Ok(bytes::Bytes::from(buf))
+    }
+}
 
 /// Cap concurrent local Parquet readers dynamically against `ScanPool` (`budget.scan_limit()`)
 /// and `budget.max_local_readers()` using the largest projected row-group reader footprint.
@@ -118,7 +160,35 @@ impl LakeSource for LocalParquetSource {
         let cached_footers = Arc::clone(&self.cached_footers);
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                read_local_snapshot_meta(uri_display, root_dir.as_deref(), &files, &cached_footers)
+                read_local_snapshot_meta(
+                    uri_display,
+                    root_dir.as_deref(),
+                    &files,
+                    &cached_footers,
+                    true,
+                )
+            })
+            .await
+            .map_err(|e| LakeDiffError::External(format!("metadata task failed: {e}")))?
+        })
+    }
+
+    fn snapshot_meta_for_diff(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<TableSnapshotMeta>> + Send + '_>> {
+        let uri_display = self.uri_display.clone();
+        let root_dir = self.root_dir.clone();
+        let files = self.files.clone();
+        let cached_footers = Arc::clone(&self.cached_footers);
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                read_local_snapshot_meta(
+                    uri_display,
+                    root_dir.as_deref(),
+                    &files,
+                    &cached_footers,
+                    false,
+                )
             })
             .await
             .map_err(|e| LakeDiffError::External(format!("metadata task failed: {e}")))?
@@ -269,6 +339,7 @@ impl LocalParquetSource {
         let files = self.files.clone();
         let root_dir = self.root_dir.clone();
         let cached_hydration_meta = Arc::clone(&self.cached_hydration_meta);
+        let cached_footers = self.cached_footers.get().cloned();
         let scan_limit = budget.scan_limit();
         let budget_arc = Arc::new(MemoryBudget::new(budget.total_bytes()));
         Box::pin(async move {
@@ -322,6 +393,10 @@ impl LocalParquetSource {
                 let proj = Arc::clone(&projected);
                 let b_clone = Arc::clone(&budget_arc);
                 let cache_arc = Arc::clone(&cached_hydration_meta);
+                let fallback_footer = cached_footers
+                    .as_ref()
+                    .and_then(|v| v.get(file_idx as usize))
+                    .map(Arc::clone);
                 let handle = tokio::task::spawn(async move {
                     let permit = sem.acquire_owned().await.map_err(|e| {
                         LakeDiffError::External(format!("hydration semaphore closed: {e}"))
@@ -340,6 +415,7 @@ impl LocalParquetSource {
                                 &b_clone,
                                 max_concurrent,
                                 cache_slot,
+                                fallback_footer,
                             )
                         } else {
                             hydrate_single_local_file(
@@ -351,6 +427,7 @@ impl LocalParquetSource {
                                 &proj,
                                 &b_clone,
                                 max_concurrent,
+                                fallback_footer,
                             )
                         }
                     })
@@ -754,6 +831,9 @@ impl LocalParquetSource {
             }
 
             let total_active_rgs: usize = file_plans.iter().map(|p| p.active_rgs.len()).sum();
+            if total_active_rgs >= 128 && opts.budget.total_bytes() <= 128 * 1024 * 1024 {
+                effective_readers = effective_readers.min(2);
+            }
             let eff_scan_limit =
                 opts.scan_budget_bytes
                     .unwrap_or_else(|| opts.budget.scan_limit()) as u64;
@@ -1213,7 +1293,7 @@ fn open_local_rg_reader(
     };
 
     let mut builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
-        src.file.try_clone()?,
+        BufferedChunkFile::try_clone_file(src.file)?,
         src.arrow_meta.clone(),
     )
     .with_projection(src.projection.clone())
@@ -1409,11 +1489,14 @@ fn hash_local_file_path_a(
             }
         }
     } else {
-        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(file, arrow_meta)
-            .with_projection(projection)
-            .with_batch_size(batch_size)
-            .build()
-            .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", path.display())))?;
+        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
+            BufferedChunkFile::from_file(file)?,
+            arrow_meta,
+        )
+        .with_projection(projection)
+        .with_batch_size(batch_size)
+        .build()
+        .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", path.display())))?;
 
         let mut cur_offset = 0_u32;
         for batch_res in reader {
@@ -1561,7 +1644,7 @@ fn fold_path_b_columns(
                         .max(1);
                     let mask = ProjectionMask::roots(schema_descr, [root_idx]);
                     let mut builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
-                        file.try_clone()?,
+                        BufferedChunkFile::try_clone_file(file)?,
                         arrow_meta.clone(),
                     )
                     .with_projection(mask)
@@ -2189,6 +2272,7 @@ fn read_local_snapshot_meta(
     root_dir: Option<&Path>,
     files: &[PathBuf],
     cached_footers: &OnceLock<Vec<Arc<ParquetMetaData>>>,
+    include_col_stats: bool,
 ) -> Result<TableSnapshotMeta> {
     let mut file_metas = Vec::with_capacity(files.len());
     let mut schemas_with_rows: Vec<(SchemaRef, u64)> = Vec::with_capacity(files.len());
@@ -2215,12 +2299,21 @@ fn read_local_snapshot_meta(
             arrow_meta.schema(),
             arrow_meta.metadata().file_metadata().schema_descr(),
         );
-        let file_meta = extract_file_meta(
-            path.display().to_string(),
-            file_size,
-            arrow_meta.metadata(),
-            &annotated_schema,
-        );
+        let file_meta = if include_col_stats {
+            extract_file_meta(
+                path.display().to_string(),
+                file_size,
+                arrow_meta.metadata(),
+                &annotated_schema,
+            )
+        } else {
+            crate::traits::extract_file_meta_for_diff(
+                path.display().to_string(),
+                file_size,
+                arrow_meta.metadata(),
+                &annotated_schema,
+            )
+        };
         if file_meta.max_estimated_page_bytes > max_estimated_page_bytes {
             max_estimated_page_bytes = file_meta.max_estimated_page_bytes;
             max_estimated_page_column.clone_from(&file_meta.max_estimated_page_column);
@@ -2491,11 +2584,14 @@ fn scan_single_local_file(
             }
         }
     } else {
-        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(file, arrow_meta)
-            .with_projection(projection)
-            .with_batch_size(batch_size)
-            .build()
-            .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", path.display())))?;
+        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
+            BufferedChunkFile::from_file(file)?,
+            arrow_meta,
+        )
+        .with_projection(projection)
+        .with_batch_size(batch_size)
+        .build()
+        .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", path.display())))?;
 
         let mut cur_offset = 0_u32;
         for batch_result in reader {
@@ -2581,7 +2677,10 @@ pub fn check_local_rg_bloom_filter(
     let arrow_meta =
         ArrowReaderMetadata::try_new(Arc::new(meta.clone()), ArrowReaderOptions::new())
             .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", path.display())))?;
-    let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, arrow_meta);
+    let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
+        BufferedChunkFile::from_file(file)?,
+        arrow_meta,
+    );
     let bloom = builder
         .get_row_group_column_bloom_filter(rg_idx, col_idx)
         .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", path.display())))?;
@@ -3062,21 +3161,43 @@ fn load_local_hydration_meta(
     projected_columns: &[String],
     is_single_file: bool,
     cache_slot: Option<&OnceLock<ArrowReaderMetadata>>,
+    cached_footer: Option<Arc<ParquetMetaData>>,
 ) -> Result<(ArrowReaderMetadata, Vec<String>, HivePartitions)> {
-    let base_meta = if let Some(slot) = cache_slot {
-        if let Some(cached) = slot.get() {
-            cached.clone()
-        } else {
-            let opts = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+    let load_with_footer =
+        |footer: Option<Arc<ParquetMetaData>>| -> Result<(ArrowReaderMetadata, PageIndexPolicy)> {
+            if let Some(pq_meta) = footer
+                && pq_meta.num_row_groups() > 64
+            {
+                let policy = PageIndexPolicy::Skip;
+                let loaded = ArrowReaderMetadata::try_new(
+                    pq_meta,
+                    ArrowReaderOptions::new().with_page_index_policy(policy),
+                )
+                .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", path.display())))?;
+                return Ok((loaded, policy));
+            }
+            let policy = PageIndexPolicy::Optional;
+            let opts = ArrowReaderOptions::new().with_page_index_policy(policy);
             let loaded = ArrowReaderMetadata::load(file, opts)
                 .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", path.display())))?;
+            Ok((loaded, policy))
+        };
+
+    let (base_meta, index_policy) = if let Some(slot) = cache_slot {
+        if let Some(cached) = slot.get() {
+            let policy = if cached.metadata().num_row_groups() > 64 {
+                PageIndexPolicy::Skip
+            } else {
+                PageIndexPolicy::Optional
+            };
+            (cached.clone(), policy)
+        } else {
+            let (loaded, policy) = load_with_footer(cached_footer)?;
             let _ = slot.set(loaded.clone());
-            slot.get().cloned().unwrap_or(loaded)
+            (slot.get().cloned().unwrap_or(loaded), policy)
         }
     } else {
-        let opts = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
-        ArrowReaderMetadata::load(file, opts)
-            .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", path.display())))?
+        load_with_footer(cached_footer)?
     };
 
     let base_descr = base_meta.metadata().file_metadata().schema_descr();
@@ -3094,7 +3215,7 @@ fn load_local_hydration_meta(
     ) && let Ok(hinted_meta) = ArrowReaderMetadata::try_new(
         Arc::clone(base_meta.metadata()),
         ArrowReaderOptions::new()
-            .with_page_index_policy(PageIndexPolicy::Optional)
+            .with_page_index_policy(index_policy)
             .with_schema(hint),
     ) {
         hinted_meta
@@ -3119,32 +3240,18 @@ fn hydration_max_batch(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn hydrate_single_local_file(
+fn hydrate_with_meta(
     file_idx: u32,
+    file: File,
     path: &Path,
-    root_dir: Option<&Path>,
-    is_single_file: bool,
+    arrow_meta: ArrowReaderMetadata,
+    phys_projected: &[String],
+    hive_to_inject: &[(String, Option<String>)],
     sorted_deduped_offsets: &[u32],
-    projected_columns: &[String],
+    is_single_file: bool,
     budget: &MemoryBudget,
     max_concurrent: usize,
 ) -> Result<Vec<HydratedBatch>> {
-    check_local_parquet_magic(path)?;
-    let file = File::open(path)?;
-
-    let hive_parts = root_dir
-        .map(|root| extract_hive_partitions(root, path))
-        .unwrap_or_default();
-
-    let (arrow_meta, phys_projected, hive_to_inject) = load_local_hydration_meta(
-        &file,
-        path,
-        &hive_parts,
-        projected_columns,
-        is_single_file,
-        None,
-    )?;
-
     let Some(plan) = build_row_group_selection(arrow_meta.metadata(), sorted_deduped_offsets)
     else {
         return Ok(Vec::new());
@@ -3157,7 +3264,7 @@ fn hydrate_single_local_file(
             &RecordBatchOptions::new().with_row_count(Some(plan.valid_offsets.len())),
         )
         .map_err(|e| LakeDiffError::Parquet(e.to_string()))?;
-        let batch = inject_hive_columns(empty_batch, &hive_to_inject)?;
+        let batch = inject_hive_columns(empty_batch, hive_to_inject)?;
         return Ok(vec![HydratedBatch {
             file_idx,
             row_offsets: plan.valid_offsets,
@@ -3167,25 +3274,28 @@ fn hydrate_single_local_file(
 
     let schema_descr = arrow_meta.metadata().file_metadata().schema_descr();
     let projection =
-        build_projection_mask_with_strict(schema_descr, Some(&phys_projected), is_single_file)?;
+        build_projection_mask_with_strict(schema_descr, Some(phys_projected), is_single_file)?;
     let (_, est_row_bytes) =
-        estimate_parquet_scan_footprint(arrow_meta.metadata(), Some(&phys_projected));
+        estimate_parquet_scan_footprint(arrow_meta.metadata(), Some(phys_projected));
     let max_batch = hydration_max_batch(budget, est_row_bytes, max_concurrent);
     let batch_size = plan.valid_offsets.len().clamp(1, max_batch);
 
-    let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(file, arrow_meta)
-        .with_projection(projection)
-        .with_row_groups(plan.selected_row_groups)
-        .with_row_selection(plan.selection)
-        .with_batch_size(batch_size)
-        .build()
-        .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", path.display())))?;
+    let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
+        BufferedChunkFile::from_file(file)?,
+        arrow_meta,
+    )
+    .with_projection(projection)
+    .with_row_groups(plan.selected_row_groups)
+    .with_row_selection(plan.selection)
+    .with_batch_size(batch_size)
+    .build()
+    .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", path.display())))?;
 
     let mut out = Vec::new();
     let mut cursor = 0_usize;
     for batch_result in reader {
         let batch = batch_result.map_err(|e| LakeDiffError::Parquet(e.to_string()))?;
-        let batch = inject_hive_columns(batch, &hive_to_inject)?;
+        let batch = inject_hive_columns(batch, hive_to_inject)?;
         let n = batch.num_rows();
         if n == 0 {
             continue;
@@ -3218,6 +3328,49 @@ fn hydrate_single_local_file(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn hydrate_single_local_file(
+    file_idx: u32,
+    path: &Path,
+    root_dir: Option<&Path>,
+    is_single_file: bool,
+    sorted_deduped_offsets: &[u32],
+    projected_columns: &[String],
+    budget: &MemoryBudget,
+    max_concurrent: usize,
+    cached_footer: Option<Arc<ParquetMetaData>>,
+) -> Result<Vec<HydratedBatch>> {
+    check_local_parquet_magic(path)?;
+    let file = File::open(path)?;
+
+    let hive_parts = root_dir
+        .map(|root| extract_hive_partitions(root, path))
+        .unwrap_or_default();
+
+    let (arrow_meta, phys_projected, hive_to_inject) = load_local_hydration_meta(
+        &file,
+        path,
+        &hive_parts,
+        projected_columns,
+        is_single_file,
+        None,
+        cached_footer,
+    )?;
+
+    hydrate_with_meta(
+        file_idx,
+        file,
+        path,
+        arrow_meta,
+        &phys_projected,
+        &hive_to_inject,
+        sorted_deduped_offsets,
+        is_single_file,
+        budget,
+        max_concurrent,
+    )
+}
+
 fn build_rg_row_selection(local_offsets: &[usize], rg_rows: usize) -> RowSelection {
     let mut ranges: Vec<Range<usize>> = Vec::new();
     for &off in local_offsets {
@@ -3243,14 +3396,16 @@ fn read_single_col_chunk(
 ) -> Result<Option<(Field, ArrayRef)>> {
     let schema_descr = arrow_meta.metadata().file_metadata().schema_descr();
     let mask = ProjectionMask::roots(schema_descr, [root_idx]);
-    let reader =
-        ParquetRecordBatchReaderBuilder::new_with_metadata(file.try_clone()?, arrow_meta.clone())
-            .with_projection(mask)
-            .with_row_groups(vec![rg_idx])
-            .with_row_selection(selection)
-            .with_batch_size(expected_rows.max(1))
-            .build()
-            .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", path.display())))?;
+    let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
+        BufferedChunkFile::try_clone_file(file)?,
+        arrow_meta.clone(),
+    )
+    .with_projection(mask)
+    .with_row_groups(vec![rg_idx])
+    .with_row_selection(selection)
+    .with_batch_size(expected_rows.max(1))
+    .build()
+    .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", path.display())))?;
 
     let mut extracted: Option<(Field, ArrayRef)> = None;
     for batch_res in reader {
@@ -3343,14 +3498,16 @@ fn hydrate_single_col_chunk_streaming(
     let schema_descr = arrow_meta.metadata().file_metadata().schema_descr();
     let mask = ProjectionMask::roots(schema_descr, [root_idx]);
     let sel = build_rg_row_selection(chunk_local_offsets, rg_rows);
-    let reader =
-        ParquetRecordBatchReaderBuilder::new_with_metadata(file.try_clone()?, arrow_meta.clone())
-            .with_projection(mask)
-            .with_row_groups(vec![rg_idx])
-            .with_row_selection(sel)
-            .with_batch_size(chunk_file_offsets.len().max(1))
-            .build()
-            .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", path.display())))?;
+    let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
+        BufferedChunkFile::try_clone_file(file)?,
+        arrow_meta.clone(),
+    )
+    .with_projection(mask)
+    .with_row_groups(vec![rg_idx])
+    .with_row_selection(sel)
+    .with_batch_size(chunk_file_offsets.len().max(1))
+    .build()
+    .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", path.display())))?;
 
     let mut offset = 0_usize;
     for batch_res in reader {
@@ -3398,6 +3555,7 @@ fn hydrate_single_local_file_one_col_cached(
     budget: &MemoryBudget,
     max_concurrent: usize,
     cache_slot: Option<&OnceLock<ArrowReaderMetadata>>,
+    cached_footer: Option<Arc<ParquetMetaData>>,
 ) -> Result<Vec<HydratedBatch>> {
     check_local_parquet_magic(path)?;
     let file = File::open(path)?;
@@ -3413,6 +3571,7 @@ fn hydrate_single_local_file_one_col_cached(
         projected_columns,
         is_single_file,
         cache_slot,
+        cached_footer,
     )?;
 
     let schema_descr = arrow_meta.metadata().file_metadata().schema_descr();
@@ -3482,6 +3641,20 @@ fn hydrate_single_local_file_one_col_cached(
 
     let (_, est_row_bytes) =
         estimate_parquet_scan_footprint(arrow_meta.metadata(), Some(&phys_projected));
+    if est_row_bytes < 4096 && present_root_indices.len() > 1 {
+        return hydrate_with_meta(
+            file_idx,
+            file,
+            path,
+            arrow_meta,
+            &phys_projected,
+            &hive_to_inject,
+            sorted_deduped_offsets,
+            is_single_file,
+            budget,
+            max_concurrent,
+        );
+    }
     let chunk_cap = hydration_max_batch(budget, est_row_bytes, max_concurrent).max(1);
 
     let mut out = Vec::new();

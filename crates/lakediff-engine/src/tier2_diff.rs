@@ -737,9 +737,8 @@ pub async fn tier2_diff(
         )
     })?;
 
-    let (left_res, right_res) = tokio::join!(left.snapshot_meta(), right.snapshot_meta());
-    let left_meta = left_res?;
-    let right_meta = right_res?;
+    let mut left_meta = left.snapshot_meta_for_diff().await?;
+    let mut right_meta = right.snapshot_meta_for_diff().await?;
 
     let left_dl = left.ducklake_diff_metadata();
     let right_dl = right.ducklake_diff_metadata();
@@ -1095,6 +1094,8 @@ pub async fn tier2_diff(
 
     let left_eff_rows = left_meta.total_rows.saturating_sub(pruned_rows);
     let right_eff_rows = right_meta.total_rows.saturating_sub(pruned_rows);
+    release_snapshot_col_stats(&mut left_meta);
+    release_snapshot_col_stats(&mut right_meta);
     let n_min = left_eff_rows.min(right_eff_rows);
     let max_rows = max_in_mem_rows(
         opts.budget.state_limit(),
@@ -1478,7 +1479,7 @@ async fn diff_against_snap(
     right: &dyn LakeSource,
     opts: &DiffOptions,
 ) -> Result<DiffReport> {
-    let right_meta = right.snapshot_meta().await?;
+    let right_meta = right.snapshot_meta_for_diff().await?;
     let right_dl = right.ducklake_diff_metadata();
 
     let effective_keys = if opts.key_columns.is_empty() {
@@ -2581,6 +2582,9 @@ fn merge_spill_readers(
     l2_spill_triggered: &mut bool,
 ) -> Result<()> {
     let in_mem_l2_cap = (opts.budget.state_limit() / 2).max(InFlightRecord::BYTE_LEN * 2);
+    let split16_cap = (opts.budget.state_limit() / 8)
+        .max(InFlightRecord::BYTE_LEN * 2)
+        .min(in_mem_l2_cap);
     let workers = if opts.budget.state_limit() >= 24 * 1024 * 1024 {
         let raw = parallel_hash_workers(&opts.budget, 0);
         if opts.budget.total_bytes() <= 128 * 1024 * 1024 {
@@ -2595,18 +2599,18 @@ fn merge_spill_readers(
     if workers <= 1 {
         let mut left_buf: Vec<InFlightRecord> = Vec::new();
         let mut right_buf: Vec<InFlightRecord> = Vec::new();
+        let mut sort_scratch: Vec<InFlightRecord> = Vec::new();
         for b in 0..NUM_BUCKETS {
             let left_bytes = file_len(&left_reader.bucket_path(b));
             let right_bytes = file_len(&right_reader.bucket_path(b));
             if left_bytes == 0 && right_bytes == 0 {
                 continue;
             }
-            if left_bytes.saturating_add(right_bytes) > l2_threshold {
+            let combined = left_bytes.saturating_add(right_bytes);
+            if combined > l2_threshold {
                 *l2_spill_triggered = true;
             }
-            if left_bytes.saturating_add(right_bytes) > l2_threshold
-                && left_bytes.saturating_add(right_bytes) > in_mem_l2_cap
-            {
+            if combined > l2_threshold && combined > in_mem_l2_cap {
                 merge_bucket_l2_disk(
                     left_reader,
                     right_reader,
@@ -2614,6 +2618,17 @@ fn merge_spill_readers(
                     opts,
                     &mut left_buf,
                     &mut right_buf,
+                    &mut sort_scratch,
+                    acc,
+                )?;
+            } else if combined > split16_cap {
+                merge_bucket_split16(
+                    left_reader,
+                    right_reader,
+                    b,
+                    &mut left_buf,
+                    &mut right_buf,
+                    &mut sort_scratch,
                     acc,
                 )?;
             } else {
@@ -2621,8 +2636,8 @@ fn merge_spill_readers(
                 right_buf.clear();
                 left_reader.read_bucket_into(b, &mut left_buf)?;
                 right_reader.read_bucket_into(b, &mut right_buf)?;
-                sort_records_in_place(&mut left_buf);
-                sort_records_in_place(&mut right_buf);
+                sort_records_with_scratch(&mut left_buf, &mut sort_scratch);
+                sort_records_with_scratch(&mut right_buf, &mut sort_scratch);
                 merge_join_sorted_slices(&left_buf, &right_buf, acc)?;
             }
         }
@@ -2631,7 +2646,9 @@ fn merge_spill_readers(
 
     let mut left_buf: Vec<InFlightRecord> = Vec::new();
     let mut right_buf: Vec<InFlightRecord> = Vec::new();
-    let mut wave: Vec<usize> = Vec::with_capacity(workers);
+    let mut sort_scratch: Vec<InFlightRecord> = Vec::new();
+    let mut parallel_buckets: Vec<usize> = Vec::with_capacity(NUM_BUCKETS);
+    let mut l2_buckets: Vec<usize> = Vec::new();
 
     for b in 0..NUM_BUCKETS {
         let left_bytes = file_len(&left_reader.bucket_path(b));
@@ -2644,34 +2661,101 @@ fn merge_spill_readers(
             *l2_spill_triggered = true;
         }
         if combined > l2_threshold && combined > in_mem_l2_cap {
-            if !wave.is_empty() {
-                run_parallel_bucket_wave(left_reader, right_reader, &wave, opts, acc)?;
-                wave.clear();
-            }
-            merge_bucket_l2_disk(
-                left_reader,
-                right_reader,
-                b,
-                opts,
-                &mut left_buf,
-                &mut right_buf,
-                acc,
-            )?;
+            l2_buckets.push(b);
         } else {
-            wave.push(b);
-            if wave.len() == workers {
-                run_parallel_bucket_wave(left_reader, right_reader, &wave, opts, acc)?;
-                wave.clear();
-            }
+            parallel_buckets.push(b);
         }
     }
-    if !wave.is_empty() {
-        run_parallel_bucket_wave(left_reader, right_reader, &wave, opts, acc)?;
+
+    if !parallel_buckets.is_empty() {
+        run_parallel_bucket_pool(
+            left_reader,
+            right_reader,
+            &parallel_buckets,
+            split16_cap,
+            workers,
+            opts,
+            acc,
+        )?;
+    }
+    for b in l2_buckets {
+        merge_bucket_l2_disk(
+            left_reader,
+            right_reader,
+            b,
+            opts,
+            &mut left_buf,
+            &mut right_buf,
+            &mut sort_scratch,
+            acc,
+        )?;
     }
 
     Ok(())
 }
 
+fn partition_bucket_into_16(
+    reader: &RecordSpillReader<32>,
+    bucket: usize,
+    dir: &Path,
+    prefix: &str,
+) -> Result<()> {
+    use std::io::Write;
+    let mut writers: Vec<std::io::BufWriter<std::fs::File>> = Vec::with_capacity(16);
+    for sub in 0..16usize {
+        let f = std::fs::File::create(dir.join(format!("{prefix}_{sub}.bin")))?;
+        writers.push(std::io::BufWriter::with_capacity(8192, f));
+    }
+    reader.for_each_bucket_record::<InFlightRecord, _>(bucket, |rec| {
+        let sub = ((rec.pk_hash >> 116) & 0xF) as usize;
+        writers[sub].write_all(&rec.to_le_bytes())?;
+        Ok(())
+    })?;
+    for w in &mut writers {
+        w.flush()?;
+    }
+    Ok(())
+}
+
+fn read_split16_slice(path: &Path, out: &mut Vec<InFlightRecord>) -> Result<()> {
+    out.clear();
+    let bytes = std::fs::read(path)?;
+    out.reserve(bytes.len() / InFlightRecord::BYTE_LEN);
+    for chunk in bytes.chunks_exact(InFlightRecord::BYTE_LEN) {
+        let raw: &[u8; 32] = chunk
+            .try_into()
+            .map_err(|_| LakeDiffError::SpillCorrupt("invalid split16 record length".to_owned()))?;
+        out.push(InFlightRecord::from_le_bytes(raw));
+    }
+    Ok(())
+}
+
+fn merge_bucket_split16(
+    left_reader: &RecordSpillReader<32>,
+    right_reader: &RecordSpillReader<32>,
+    b: usize,
+    left_buf: &mut Vec<InFlightRecord>,
+    right_buf: &mut Vec<InFlightRecord>,
+    sort_scratch: &mut Vec<InFlightRecord>,
+    acc: &mut DiffAccumulator,
+) -> Result<()> {
+    let dir = lakediff_core::spill::SpillDir::create_temp()?;
+    partition_bucket_into_16(left_reader, b, dir.path(), "l")?;
+    partition_bucket_into_16(right_reader, b, dir.path(), "r")?;
+    for sub in 0..16usize {
+        read_split16_slice(&dir.path().join(format!("l_{sub}.bin")), left_buf)?;
+        read_split16_slice(&dir.path().join(format!("r_{sub}.bin")), right_buf)?;
+        if left_buf.is_empty() && right_buf.is_empty() {
+            continue;
+        }
+        sort_records_with_scratch(left_buf, sort_scratch);
+        sort_records_with_scratch(right_buf, sort_scratch);
+        merge_join_sorted_slices(left_buf, right_buf, acc)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn merge_bucket_l2_disk(
     left_reader: &RecordSpillReader<32>,
     right_reader: &RecordSpillReader<32>,
@@ -2679,6 +2763,7 @@ fn merge_bucket_l2_disk(
     opts: &DiffOptions,
     left_buf: &mut Vec<InFlightRecord>,
     right_buf: &mut Vec<InFlightRecord>,
+    sort_scratch: &mut Vec<InFlightRecord>,
     acc: &mut DiffAccumulator,
 ) -> Result<()> {
     let left_l2_writer = RecordSpillWriter::<32>::new_temp(Some(Arc::clone(&opts.budget)))?;
@@ -2707,45 +2792,155 @@ fn merge_bucket_l2_disk(
         if left_buf.is_empty() && right_buf.is_empty() {
             continue;
         }
-        sort_records_in_place(left_buf);
-        sort_records_in_place(right_buf);
+        sort_records_with_scratch(left_buf, sort_scratch);
+        sort_records_with_scratch(right_buf, sort_scratch);
         merge_join_sorted_slices(left_buf, right_buf, acc)?;
     }
     Ok(())
 }
 
-fn run_parallel_bucket_wave(
+fn merge_sampled_attribution_pairs(
+    local_accs: &mut [DiffAccumulator],
+    total_worker_mod: u64,
+    attribution_samples: usize,
+    dst: &mut Vec<(RowLoc, RowLoc)>,
+) {
+    if attribution_samples == 0 || total_worker_mod == 0 {
+        return;
+    }
+    let total_avail: usize = local_accs.iter().map(|a| a.attribution_pairs.len()).sum();
+    let target = attribution_samples.min(total_avail);
+    if target == 0 {
+        return;
+    }
+    dst.reserve(target);
+    if total_worker_mod <= attribution_samples as u64 {
+        for local_acc in local_accs.iter_mut() {
+            let take = (target - dst.len()).min(local_acc.attribution_pairs.len());
+            dst.extend(local_acc.attribution_pairs.drain(..take));
+        }
+        return;
+    }
+
+    let total_u128 = u128::from(total_worker_mod);
+    let samples_u128 = attribution_samples as u128;
+    let mut quotas: Vec<usize> = local_accs
+        .iter()
+        .map(|a| {
+            let base = ((samples_u128 * u128::from(a.modified)) / total_u128) as usize;
+            base.min(a.attribution_pairs.len())
+        })
+        .collect();
+    let mut assigned: usize = quotas.iter().sum();
+    if assigned < target {
+        let mut order: Vec<(usize, u128)> = local_accs
+            .iter()
+            .enumerate()
+            .filter(|(i, a)| quotas[*i] < a.attribution_pairs.len())
+            .map(|(i, a)| (i, (samples_u128 * u128::from(a.modified)) % total_u128))
+            .collect();
+        order.sort_by_key(|a| std::cmp::Reverse(a.1));
+        for (idx, _) in order {
+            if assigned >= target {
+                break;
+            }
+            quotas[idx] += 1;
+            assigned += 1;
+        }
+    }
+
+    for (local_acc, take) in local_accs.iter_mut().zip(quotas) {
+        if take == 0 {
+            continue;
+        }
+        let pairs = &mut local_acc.attribution_pairs;
+        if take < pairs.len() {
+            pairs.select_nth_unstable_by_key(take - 1, |&(l, r)| {
+                mix128(
+                    (u128::from(l.file_idx) << 96)
+                        ^ (u128::from(l.row_offset) << 64)
+                        ^ (u128::from(r.file_idx) << 32)
+                        ^ u128::from(r.row_offset),
+                )
+            });
+            dst.extend_from_slice(&pairs[..take]);
+        } else {
+            dst.append(pairs);
+        }
+    }
+}
+
+fn run_parallel_bucket_pool(
     left_reader: &RecordSpillReader<32>,
     right_reader: &RecordSpillReader<32>,
     buckets: &[usize],
+    split16_cap: usize,
+    workers: usize,
     opts: &DiffOptions,
     acc: &mut DiffAccumulator,
 ) -> Result<()> {
+    let worker_count = workers.min(buckets.len()).max(1);
     let tolerance_active =
         opts.float_abs_tol.is_some() || opts.float_rel_tol.is_some() || opts.min_cosine.is_some();
-    let capture_mod_in_wave = opts.against_snap.is_none()
+    let capture_all_mod = opts.against_snap.is_none()
         && (opts.attribution_exact
-            || opts.attribution_samples > 0
             || tolerance_active
             || opts.write_diff.is_some()
             || opts.write_triage_pack.is_some()
             || !opts.vector_columns.is_empty());
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let abort = std::sync::atomic::AtomicBool::new(false);
+
     let results: Vec<Result<DiffAccumulator>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(buckets.len());
-        for &b in buckets {
-            handles.push(scope.spawn(move || -> Result<DiffAccumulator> {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            handles.push(scope.spawn(|| -> Result<DiffAccumulator> {
                 let mut left_buf = Vec::new();
                 let mut right_buf = Vec::new();
-                left_reader.read_bucket_into(b, &mut left_buf)?;
-                right_reader.read_bucket_into(b, &mut right_buf)?;
-                sort_records_in_place(&mut left_buf);
-                sort_records_in_place(&mut right_buf);
+                let mut sort_scratch = Vec::new();
                 let mut local_opts = opts.clone();
-                local_opts.attribution_exact = capture_mod_in_wave;
+                local_opts.attribution_exact = capture_all_mod;
                 let mut local_acc = DiffAccumulator::new(&local_opts);
-                // `take_attribution_stream` already carries all modified pairs when `capture_mod_in_wave`.
+                // `take_attribution_stream` already carries all modified pairs when `capture_all_mod`.
                 local_acc.export_mod = None;
-                merge_join_sorted_slices(&left_buf, &right_buf, &mut local_acc)?;
+
+                loop {
+                    if abort.load(AtomicOrdering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, AtomicOrdering::Relaxed);
+                    let Some(&b) = buckets.get(idx) else {
+                        break;
+                    };
+                    let combined = file_len(&left_reader.bucket_path(b))
+                        .saturating_add(file_len(&right_reader.bucket_path(b)));
+                    left_buf.clear();
+                    right_buf.clear();
+                    let res = if combined > split16_cap {
+                        merge_bucket_split16(
+                            left_reader,
+                            right_reader,
+                            b,
+                            &mut left_buf,
+                            &mut right_buf,
+                            &mut sort_scratch,
+                            &mut local_acc,
+                        )
+                    } else {
+                        left_reader
+                            .read_bucket_into(b, &mut left_buf)
+                            .and_then(|()| right_reader.read_bucket_into(b, &mut right_buf))
+                            .and_then(|()| {
+                                sort_records_with_scratch(&mut left_buf, &mut sort_scratch);
+                                sort_records_with_scratch(&mut right_buf, &mut sort_scratch);
+                                merge_join_sorted_slices(&left_buf, &right_buf, &mut local_acc)
+                            })
+                    };
+                    if let Err(err) = res {
+                        abort.store(true, AtomicOrdering::Relaxed);
+                        return Err(err);
+                    }
+                }
                 Ok(local_acc)
             }));
         }
@@ -2759,9 +2954,12 @@ fn run_parallel_bucket_wave(
             .collect()
     });
 
+    let mut local_accs = Vec::with_capacity(results.len());
     for res in results {
-        let mut local_acc = res?;
-        let mut stream = local_acc.take_attribution_stream()?;
+        local_accs.push(res?);
+    }
+
+    for local_acc in &mut local_accs {
         let local_added_stream = local_acc.take_export_added_stream()?;
         let local_removed_stream = local_acc.take_export_removed_stream()?;
         acc.added = acc.added.saturating_add(local_acc.added);
@@ -2770,20 +2968,20 @@ fn run_parallel_bucket_wave(
             .duplicate_pk_count
             .saturating_add(local_acc.duplicate_pk_count);
         acc.max_key_multiplicity = acc.max_key_multiplicity.max(local_acc.max_key_multiplicity);
-        for (pk, loc) in local_acc.added_cands {
+        for (pk, loc) in std::mem::take(&mut local_acc.added_cands) {
             if acc.added_cands.len() < acc.sample_limit {
                 acc.added_cands.push((pk, loc));
             }
         }
-        for cand in local_acc.removed_cands {
+        for cand in std::mem::take(&mut local_acc.removed_cands) {
             if acc.removed_cands.len() < acc.sample_limit {
                 acc.removed_cands.push(cand);
             }
         }
-        for (pk, loc) in local_acc.triage_added_cands {
+        for (pk, loc) in std::mem::take(&mut local_acc.triage_added_cands) {
             insert_bounded_triage_cand(&mut acc.triage_added_cands, acc.triage_limit, pk, loc);
         }
-        for (pk, loc) in local_acc.triage_removed_cands {
+        for (pk, loc) in std::mem::take(&mut local_acc.triage_removed_cands) {
             insert_bounded_triage_cand(&mut acc.triage_removed_cands, acc.triage_limit, pk, loc);
         }
         if let (Some(dst), Some(mut src)) = (acc.export_added.as_mut(), local_added_stream) {
@@ -2802,7 +3000,11 @@ fn run_parallel_bucket_wave(
                 }
             }
         }
-        if capture_mod_in_wave {
+    }
+
+    if capture_all_mod {
+        for local_acc in &mut local_accs {
+            let mut stream = local_acc.take_attribution_stream()?;
             let mut idx = 0usize;
             let mut buf = Vec::new();
             while stream.next_chunk(ATTR_SPILL_FRAME_PAIRS, &mut buf)? {
@@ -2815,16 +3017,38 @@ fn run_parallel_bucket_wave(
                     acc.offer_modified(pk_hash, Some(l_loc), r_loc)?;
                 }
             }
-        } else {
-            acc.modified = acc.modified.saturating_add(local_acc.modified);
-            for cand in local_acc.mod_cands {
+        }
+    } else {
+        let mut total_worker_mod = 0u64;
+        for local_acc in &mut local_accs {
+            total_worker_mod = total_worker_mod.saturating_add(local_acc.modified);
+            for cand in std::mem::take(&mut local_acc.mod_cands) {
                 if acc.mod_cands.len() < acc.sample_limit {
                     acc.mod_cands.push(cand);
                 }
             }
         }
+        acc.modified = acc.modified.saturating_add(total_worker_mod);
+        if opts.against_snap.is_none() && opts.attribution_samples > 0 {
+            merge_sampled_attribution_pairs(
+                &mut local_accs,
+                total_worker_mod,
+                opts.attribution_samples,
+                &mut acc.attribution_pairs,
+            );
+        }
     }
     Ok(())
+}
+
+#[inline(always)]
+fn pk_group_end(slice: &[InFlightRecord], start: usize, pk_hash: u128) -> usize {
+    let next = start + 1;
+    if next >= slice.len() || slice[next].pk_hash != pk_hash {
+        next
+    } else {
+        next + slice[next..].partition_point(|r| r.pk_hash == pk_hash)
+    }
 }
 
 fn merge_build_with_probe_pending(
@@ -2845,7 +3069,7 @@ fn merge_build_with_probe_pending(
 
         match pk_b.cmp(&pk_p) {
             Ordering::Less => {
-                let b_end = bi + build_slice[bi..].partition_point(|r| r.pk_hash == pk_b);
+                let b_end = pk_group_end(build_slice, bi, pk_b);
                 b_rem.clear();
                 for (offset, rec) in build_slice[bi..b_end].iter().enumerate() {
                     if !is_bit_set(visited, visited_base_idx + bi + offset) {
@@ -2858,14 +3082,14 @@ fn merge_build_with_probe_pending(
                 bi = b_end;
             }
             Ordering::Greater => {
-                let p_end = pi + probe_pending[pi..].partition_point(|r| r.pk_hash == pk_p);
+                let p_end = pk_group_end(probe_pending, pi, pk_p);
                 let p_grp = &probe_pending[pi..p_end];
                 emit_oriented_group(pk_p, 0, p_grp.len(), &[], p_grp, left_is_build, acc)?;
                 pi = p_end;
             }
             Ordering::Equal => {
-                let b_end = bi + build_slice[bi..].partition_point(|r| r.pk_hash == pk_b);
-                let p_end = pi + probe_pending[pi..].partition_point(|r| r.pk_hash == pk_p);
+                let b_end = pk_group_end(build_slice, bi, pk_b);
+                let p_end = pk_group_end(probe_pending, pi, pk_p);
                 b_rem.clear();
                 for (offset, rec) in build_slice[bi..b_end].iter().enumerate() {
                     if !is_bit_set(visited, visited_base_idx + bi + offset) {
@@ -2885,7 +3109,7 @@ fn merge_build_with_probe_pending(
 
     while bi < build_slice.len() {
         let pk_b = build_slice[bi].pk_hash;
-        let b_end = bi + build_slice[bi..].partition_point(|r| r.pk_hash == pk_b);
+        let b_end = pk_group_end(build_slice, bi, pk_b);
         b_rem.clear();
         for (offset, rec) in build_slice[bi..b_end].iter().enumerate() {
             if !is_bit_set(visited, visited_base_idx + bi + offset) {
@@ -2900,7 +3124,7 @@ fn merge_build_with_probe_pending(
 
     while pi < probe_pending.len() {
         let pk_p = probe_pending[pi].pk_hash;
-        let p_end = pi + probe_pending[pi..].partition_point(|r| r.pk_hash == pk_p);
+        let p_end = pk_group_end(probe_pending, pi, pk_p);
         let p_grp = &probe_pending[pi..p_end];
         emit_oriented_group(pk_p, 0, p_grp.len(), &[], p_grp, left_is_build, acc)?;
         pi = p_end;
@@ -2939,23 +3163,37 @@ fn merge_join_sorted_slices(
 
         match pk_l.cmp(&pk_r) {
             Ordering::Less => {
-                let l_end = li + left[li..].partition_point(|r| r.pk_hash == pk_l);
-                let l_grp = &left[li..l_end];
-                process_pk_group(acc, pk_l, l_grp.len(), 0, l_grp, &[])?;
+                let l_end = pk_group_end(left, li, pk_l);
+                if l_end == li + 1 {
+                    acc.offer_removed_loc(pk_l, left[li].loc)?;
+                } else {
+                    let l_grp = &left[li..l_end];
+                    process_pk_group(acc, pk_l, l_grp.len(), 0, l_grp, &[])?;
+                }
                 li = l_end;
             }
             Ordering::Greater => {
-                let r_end = ri + right[ri..].partition_point(|r| r.pk_hash == pk_r);
-                let r_grp = &right[ri..r_end];
-                process_pk_group(acc, pk_r, 0, r_grp.len(), &[], r_grp)?;
+                let r_end = pk_group_end(right, ri, pk_r);
+                if r_end == ri + 1 {
+                    acc.offer_added(pk_r, right[ri].loc)?;
+                } else {
+                    let r_grp = &right[ri..r_end];
+                    process_pk_group(acc, pk_r, 0, r_grp.len(), &[], r_grp)?;
+                }
                 ri = r_end;
             }
             Ordering::Equal => {
-                let l_end = li + left[li..].partition_point(|r| r.pk_hash == pk_l);
-                let r_end = ri + right[ri..].partition_point(|r| r.pk_hash == pk_r);
-                let l_grp = &left[li..l_end];
-                let r_grp = &right[ri..r_end];
-                process_pk_group(acc, pk_l, l_grp.len(), r_grp.len(), l_grp, r_grp)?;
+                let l_end = pk_group_end(left, li, pk_l);
+                let r_end = pk_group_end(right, ri, pk_r);
+                if l_end == li + 1 && r_end == ri + 1 {
+                    if left[li].val_hash != right[ri].val_hash {
+                        acc.offer_modified(pk_l, Some(left[li].loc), right[ri].loc)?;
+                    }
+                } else {
+                    let l_grp = &left[li..l_end];
+                    let r_grp = &right[ri..r_end];
+                    process_pk_group(acc, pk_l, l_grp.len(), r_grp.len(), l_grp, r_grp)?;
+                }
                 li = l_end;
                 ri = r_end;
             }
@@ -2964,17 +3202,25 @@ fn merge_join_sorted_slices(
 
     while li < left.len() {
         let pk_l = left[li].pk_hash;
-        let l_end = li + left[li..].partition_point(|r| r.pk_hash == pk_l);
-        let l_grp = &left[li..l_end];
-        process_pk_group(acc, pk_l, l_grp.len(), 0, l_grp, &[])?;
+        let l_end = pk_group_end(left, li, pk_l);
+        if l_end == li + 1 {
+            acc.offer_removed_loc(pk_l, left[li].loc)?;
+        } else {
+            let l_grp = &left[li..l_end];
+            process_pk_group(acc, pk_l, l_grp.len(), 0, l_grp, &[])?;
+        }
         li = l_end;
     }
 
     while ri < right.len() {
         let pk_r = right[ri].pk_hash;
-        let r_end = ri + right[ri..].partition_point(|r| r.pk_hash == pk_r);
-        let r_grp = &right[ri..r_end];
-        process_pk_group(acc, pk_r, 0, r_grp.len(), &[], r_grp)?;
+        let r_end = pk_group_end(right, ri, pk_r);
+        if r_end == ri + 1 {
+            acc.offer_added(pk_r, right[ri].loc)?;
+        } else {
+            let r_grp = &right[ri..r_end];
+            process_pk_group(acc, pk_r, 0, r_grp.len(), &[], r_grp)?;
+        }
         ri = r_end;
     }
 
@@ -5336,6 +5582,67 @@ fn sort_records_in_place(records: &mut [InFlightRecord]) {
     records.sort_unstable_by_key(|r| (r.pk_hash, r.val_hash, r.loc.file_idx, r.loc.row_offset));
 }
 
+/// 11-bit MSB radix partition over the highest differing `pk_hash` bits, finishing
+/// cache-local sub-buckets with `sort_unstable_by_key` to preserve exact full-key order.
+fn sort_records_with_scratch(records: &mut [InFlightRecord], scratch: &mut Vec<InFlightRecord>) {
+    const RADIX_BITS: usize = 11;
+    const RADIX_BUCKETS: usize = 1 << RADIX_BITS;
+    const RADIX_MASK: u128 = (RADIX_BUCKETS as u128) - 1;
+
+    let n = records.len();
+    if n < 256 {
+        sort_records_in_place(records);
+        return;
+    }
+
+    let first = records[0].pk_hash;
+    let mut diff_bits = 0u128;
+    for r in &records[1..] {
+        diff_bits |= r.pk_hash ^ first;
+    }
+    if diff_bits == 0 {
+        records.sort_unstable_by_key(|r| (r.val_hash, r.loc.file_idx, r.loc.row_offset));
+        return;
+    }
+
+    let top_bit = 128 - diff_bits.leading_zeros() as usize;
+    let shift = top_bit.saturating_sub(RADIX_BITS);
+
+    let mut counts = [0usize; RADIX_BUCKETS];
+    for r in records.iter() {
+        let bucket = ((r.pk_hash >> shift) & RADIX_MASK) as usize;
+        counts[bucket] += 1;
+    }
+
+    let mut starts = [0usize; RADIX_BUCKETS];
+    let mut acc = 0usize;
+    for b in 0..RADIX_BUCKETS {
+        starts[b] = acc;
+        acc += counts[b];
+    }
+
+    if scratch.len() < n {
+        scratch.resize(n, records[0]);
+    }
+    let out = &mut scratch[..n];
+    let mut cursors = starts;
+    for r in records.iter() {
+        let bucket = ((r.pk_hash >> shift) & RADIX_MASK) as usize;
+        let dst = cursors[bucket];
+        cursors[bucket] = dst + 1;
+        out[dst] = *r;
+    }
+
+    for b in 0..RADIX_BUCKETS {
+        let start = starts[b];
+        let count = counts[b];
+        if count > 1 {
+            sort_records_in_place(&mut out[start..start + count]);
+        }
+    }
+    records.copy_from_slice(out);
+}
+
 #[inline]
 fn is_bit_set(bits: &[AtomicU64], idx: usize) -> bool {
     let word = idx / 64;
@@ -5347,6 +5654,14 @@ fn file_len(path: &Path) -> usize {
     std::fs::metadata(path)
         .map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX))
         .unwrap_or(0)
+}
+
+fn release_snapshot_col_stats(meta: &mut TableSnapshotMeta) {
+    for file in &mut meta.files {
+        for rg in &mut file.row_groups {
+            rg.columns = Vec::new();
+        }
+    }
 }
 
 fn count_active_rgs(meta: &TableSnapshotMeta, scan_opts: &ScanOptions) -> usize {
@@ -7443,7 +7758,7 @@ async fn plan_and_verify_local_page_skips(
         || left_idents
             .iter()
             .chain(right_idents.iter())
-            .any(|id| id.local_dev_ino.is_none() || id.store_kind.is_some())
+            .any(|id| id.store_kind.is_some() || !std::path::Path::new(&id.path).is_file())
     {
         return Ok(None);
     }
@@ -11002,33 +11317,19 @@ impl SegmentBaselineTracker {
     }
 
     fn update_column(&mut self, right_field_name: &str, arr: &dyn Array) {
-        let n = arr.len();
+        let mut scratch = String::with_capacity(32);
         for col_state in &mut self.cols {
             if col_state.disabled || col_state.right_field_name != right_field_name {
                 continue;
             }
-            for row in 0..n {
-                let Some(val) = format_segment_scalar(arr, row) else {
-                    col_state.disabled = true;
-                    col_state.counts.clear();
-                    break;
-                };
-                if let Some(cnt) = col_state.counts.get_mut(&val) {
-                    *cnt += 1;
-                } else if col_state.counts.len() >= MAX_SEGMENT_CARDINALITY {
-                    col_state.disabled = true;
-                    col_state.counts.clear();
-                    break;
-                } else {
-                    col_state.counts.insert(val, 1);
-                }
-            }
+            accumulate_segment_array(col_state, arr, &mut scratch);
         }
     }
 
     fn update_batch(&mut self, batch: &RecordBatch) {
         let n = batch.num_rows();
         self.total_rows = self.total_rows.saturating_add(n as u64);
+        let mut scratch = String::with_capacity(32);
         for col_state in &mut self.cols {
             if col_state.disabled {
                 continue;
@@ -11036,22 +11337,7 @@ impl SegmentBaselineTracker {
             let Some(arr) = batch.column_by_name(&col_state.right_field_name) else {
                 continue;
             };
-            for row in 0..n {
-                let Some(val) = format_segment_scalar(arr.as_ref(), row) else {
-                    col_state.disabled = true;
-                    col_state.counts.clear();
-                    break;
-                };
-                if let Some(cnt) = col_state.counts.get_mut(&val) {
-                    *cnt += 1;
-                } else if col_state.counts.len() >= MAX_SEGMENT_CARDINALITY {
-                    col_state.disabled = true;
-                    col_state.counts.clear();
-                    break;
-                } else {
-                    col_state.counts.insert(val, 1);
-                }
-            }
+            accumulate_segment_array(col_state, arr.as_ref(), &mut scratch);
         }
     }
 
@@ -11145,6 +11431,237 @@ fn is_segment_candidate_type(dt: &DataType) -> bool {
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
         ),
         _ => false,
+    }
+}
+
+fn record_segment_str(col_state: &mut SegmentColState, val: &str, delta: u64) -> bool {
+    if delta == 0 {
+        return true;
+    }
+    if let Some(cnt) = col_state.counts.get_mut(val) {
+        *cnt += delta;
+        true
+    } else if col_state.counts.len() >= MAX_SEGMENT_CARDINALITY {
+        col_state.disabled = true;
+        col_state.counts.clear();
+        false
+    } else {
+        col_state.counts.insert(val.to_owned(), delta);
+        true
+    }
+}
+
+fn disable_segment_col(col_state: &mut SegmentColState) {
+    col_state.disabled = true;
+    col_state.counts.clear();
+}
+
+fn accumulate_segment_str<'a>(
+    col_state: &mut SegmentColState,
+    len: usize,
+    mut get: impl FnMut(usize) -> Option<&'a str>,
+) {
+    for row in 0..len {
+        let val = get(row).unwrap_or("NULL");
+        if val.len() > 256 {
+            disable_segment_col(col_state);
+            return;
+        }
+        if !record_segment_str(col_state, val, 1) {
+            return;
+        }
+    }
+}
+
+fn accumulate_segment_prim<T>(
+    col_state: &mut SegmentColState,
+    arr: &dyn Array,
+    scratch: &mut String,
+) where
+    T: arrow_array::ArrowPrimitiveType,
+    T::Native: std::fmt::Display,
+{
+    use std::fmt::Write as _;
+
+    let Some(pa) = arr
+        .as_any()
+        .downcast_ref::<arrow_array::PrimitiveArray<T>>()
+    else {
+        disable_segment_col(col_state);
+        return;
+    };
+    let nc = pa.null_count();
+    for row in 0..pa.len() {
+        if nc > 0 && pa.is_null(row) {
+            if !record_segment_str(col_state, "NULL", 1) {
+                return;
+            }
+            continue;
+        }
+        scratch.clear();
+        if write!(scratch, "{}", pa.value(row)).is_err()
+            || !record_segment_str(col_state, scratch.as_str(), 1)
+        {
+            return;
+        }
+    }
+}
+
+fn accumulate_segment_dict<K: ArrowDictionaryKeyType>(
+    col_state: &mut SegmentColState,
+    arr: &dyn Array,
+) {
+    let Some(dict) = arr.as_any().downcast_ref::<DictionaryArray<K>>() else {
+        disable_segment_col(col_state);
+        return;
+    };
+    let n = dict.len();
+    let values = dict.values();
+    let mut idx_counts = vec![0u64; values.len()];
+    let mut null_cnt = 0u64;
+    let keys = dict.keys();
+    if keys.null_count() == 0 {
+        for &k in keys.values() {
+            if let Some(slot) = idx_counts.get_mut(k.as_usize()) {
+                *slot += 1;
+            } else {
+                disable_segment_col(col_state);
+                return;
+            }
+        }
+    } else {
+        for row in 0..n {
+            if keys.is_null(row) {
+                null_cnt += 1;
+            } else if let Some(slot) = idx_counts.get_mut(keys.value(row).as_usize()) {
+                *slot += 1;
+            } else {
+                disable_segment_col(col_state);
+                return;
+            }
+        }
+    }
+    if null_cnt > 0 && !record_segment_str(col_state, "NULL", null_cnt) {
+        return;
+    }
+    for (idx, &cnt) in idx_counts.iter().enumerate() {
+        if cnt == 0 {
+            continue;
+        }
+        let Some(formatted) = format_segment_scalar(values.as_ref(), idx) else {
+            disable_segment_col(col_state);
+            return;
+        };
+        if !record_segment_str(col_state, &formatted, cnt) {
+            return;
+        }
+    }
+}
+
+fn accumulate_segment_array(
+    col_state: &mut SegmentColState,
+    arr: &dyn Array,
+    scratch: &mut String,
+) {
+    match arr.data_type() {
+        DataType::Utf8 => {
+            let Some(sa) = arr.as_any().downcast_ref::<StringArray>() else {
+                disable_segment_col(col_state);
+                return;
+            };
+            let nc = sa.null_count();
+            accumulate_segment_str(col_state, sa.len(), |r| {
+                if nc > 0 && sa.is_null(r) {
+                    None
+                } else {
+                    Some(sa.value(r))
+                }
+            });
+        }
+        DataType::LargeUtf8 => {
+            let Some(sa) = arr.as_any().downcast_ref::<LargeStringArray>() else {
+                disable_segment_col(col_state);
+                return;
+            };
+            let nc = sa.null_count();
+            accumulate_segment_str(col_state, sa.len(), |r| {
+                if nc > 0 && sa.is_null(r) {
+                    None
+                } else {
+                    Some(sa.value(r))
+                }
+            });
+        }
+        DataType::Utf8View => {
+            let Some(sa) = arr.as_any().downcast_ref::<StringViewArray>() else {
+                disable_segment_col(col_state);
+                return;
+            };
+            let nc = sa.null_count();
+            accumulate_segment_str(col_state, sa.len(), |r| {
+                if nc > 0 && sa.is_null(r) {
+                    None
+                } else {
+                    Some(sa.value(r))
+                }
+            });
+        }
+        DataType::Boolean => {
+            let Some(ba) = arr.as_any().downcast_ref::<BooleanArray>() else {
+                disable_segment_col(col_state);
+                return;
+            };
+            let (mut t_cnt, mut f_cnt, mut n_cnt) = (0u64, 0u64, 0u64);
+            if ba.null_count() == 0 {
+                for row in 0..ba.len() {
+                    if ba.value(row) {
+                        t_cnt += 1;
+                    } else {
+                        f_cnt += 1;
+                    }
+                }
+            } else {
+                for row in 0..ba.len() {
+                    if ba.is_null(row) {
+                        n_cnt += 1;
+                    } else if ba.value(row) {
+                        t_cnt += 1;
+                    } else {
+                        f_cnt += 1;
+                    }
+                }
+            }
+            let _ = record_segment_str(col_state, "NULL", n_cnt)
+                && record_segment_str(col_state, "true", t_cnt)
+                && record_segment_str(col_state, "false", f_cnt);
+        }
+        DataType::Int8 => {
+            accumulate_segment_prim::<arrow_array::types::Int8Type>(col_state, arr, scratch);
+        }
+        DataType::Int16 => {
+            accumulate_segment_prim::<arrow_array::types::Int16Type>(col_state, arr, scratch);
+        }
+        DataType::Int32 => accumulate_segment_prim::<Int32Type>(col_state, arr, scratch),
+        DataType::Int64 => accumulate_segment_prim::<Int64Type>(col_state, arr, scratch),
+        DataType::UInt8 => accumulate_segment_prim::<UInt8Type>(col_state, arr, scratch),
+        DataType::UInt16 => accumulate_segment_prim::<UInt16Type>(col_state, arr, scratch),
+        DataType::UInt32 => accumulate_segment_prim::<UInt32Type>(col_state, arr, scratch),
+        DataType::UInt64 => accumulate_segment_prim::<UInt64Type>(col_state, arr, scratch),
+        DataType::Date32 => {
+            accumulate_segment_prim::<arrow_array::types::Date32Type>(col_state, arr, scratch);
+        }
+        DataType::Dictionary(key_dt, _) => match key_dt.as_ref() {
+            DataType::Int8 => accumulate_segment_dict::<Int8Type>(col_state, arr),
+            DataType::Int16 => accumulate_segment_dict::<Int16Type>(col_state, arr),
+            DataType::Int32 => accumulate_segment_dict::<Int32Type>(col_state, arr),
+            DataType::Int64 => accumulate_segment_dict::<Int64Type>(col_state, arr),
+            DataType::UInt8 => accumulate_segment_dict::<UInt8Type>(col_state, arr),
+            DataType::UInt16 => accumulate_segment_dict::<UInt16Type>(col_state, arr),
+            DataType::UInt32 => accumulate_segment_dict::<UInt32Type>(col_state, arr),
+            DataType::UInt64 => accumulate_segment_dict::<UInt64Type>(col_state, arr),
+            _ => disable_segment_col(col_state),
+        },
+        _ => disable_segment_col(col_state),
     }
 }
 
@@ -12746,5 +13263,55 @@ mod shapley_and_vector_hardening_tests {
         .unwrap();
         assert_eq!(rep.modified, 0);
         assert!(rep.vector_diff.iter().all(|v| v.drifted_pairs == 0));
+    }
+
+    #[test]
+    fn radix_sort_matches_std_sort() {
+        let cases: Vec<Vec<InFlightRecord>> = vec![
+            vec![],
+            (0..64)
+                .rev()
+                .map(|i| InFlightRecord {
+                    pk_hash: (0xAAu128 << 120) | u128::from(i as u64),
+                    val_hash: i as u64,
+                    loc: RowLoc {
+                        file_idx: (i % 4) as u32,
+                        row_offset: i as u32,
+                    },
+                })
+                .collect(),
+            (0..512)
+                .map(|i| InFlightRecord {
+                    pk_hash: 0x1234_5678_9abc_def0_1111_2222_3333_4444u128,
+                    val_hash: (511 - i) as u64 / 3,
+                    loc: RowLoc {
+                        file_idx: ((511 - i) % 5) as u32,
+                        row_offset: (511 - i) as u32,
+                    },
+                })
+                .collect(),
+            (0..10_000)
+                .map(|i| {
+                    let top = 0xABu128 << 120;
+                    let low = mix128(u128::from((i as u64) / 2)) & ((1u128 << 120) - 1);
+                    InFlightRecord {
+                        pk_hash: top | low,
+                        val_hash: (i % 7) as u64,
+                        loc: RowLoc {
+                            file_idx: (i % 3) as u32,
+                            row_offset: (10_000 - i) as u32,
+                        },
+                    }
+                })
+                .collect(),
+        ];
+        let mut scratch = Vec::new();
+        for orig in cases {
+            let mut actual = orig.clone();
+            let mut expected = orig;
+            sort_records_with_scratch(&mut actual, &mut scratch);
+            sort_records_in_place(&mut expected);
+            assert_eq!(actual, expected);
+        }
     }
 }

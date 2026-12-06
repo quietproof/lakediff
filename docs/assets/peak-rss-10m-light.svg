@@ -14,15 +14,15 @@
   <text x="594.7" y="264" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#59636e">8 GiB</text>
   <text x="359.1" y="82" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#1a7f37">CI cap: 128 MiB</text>
   <text x="193" y="109" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="500" fill="#1f2328">lakediff (128 MiB limit)</text>
-  <rect x="205" y="94" width="135.8" height="22" rx="4" fill="#0969da"/>
-  <text x="348.8" y="109" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5" font-weight="500" fill="#1f2328">103.52 MiB (PASS · 2.09 s)</text>
+  <rect x="205" y="94" width="128.1" height="22" rx="4" fill="#0969da"/>
+  <text x="341.1" y="109" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5" font-weight="500" fill="#1f2328">90.72 MiB (PASS · 1.49 s)</text>
   <text x="193" y="147" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="500" fill="#1f2328">DuckDB (128 MB, 4T)</text>
-  <rect x="205" y="132" width="187.2" height="22" rx="4" fill="#cf222e"/>
-  <text x="400.2" y="147" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5" font-weight="500" fill="#1f2328">251.16 MiB (OOM / FAIL)</text>
+  <rect x="205" y="132" width="183.8" height="22" rx="4" fill="#cf222e"/>
+  <text x="396.8" y="147" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5" font-weight="500" fill="#1f2328">236.41 MiB (OOM / FAIL)</text>
   <text x="193" y="185" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="500" fill="#1f2328">DuckDB (default)</text>
-  <rect x="205" y="170" width="324.8" height="22" rx="4" fill="#8c959f"/>
-  <text x="537.8" y="185" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5" font-weight="500" fill="#59636e">2.69 GiB (PASS · 0.47 s)</text>
+  <rect x="205" y="170" width="326.1" height="22" rx="4" fill="#8c959f"/>
+  <text x="539.1" y="185" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5" font-weight="500" fill="#59636e">2.71 GiB (PASS · 0.38 s)</text>
   <text x="193" y="223" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="500" fill="#1f2328">PyArrow (in-memory)</text>
-  <rect x="205" y="208" width="396.5" height="22" rx="4" fill="#8c959f"/>
-  <text x="609.5" y="223" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5" font-weight="500" fill="#59636e">9.00 GiB (PASS · 1.59 s)</text>
+  <rect x="205" y="208" width="397.1" height="22" rx="4" fill="#8c959f"/>
+  <text x="610.1" y="223" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5" font-weight="500" fill="#59636e">9.08 GiB (PASS · 1.32 s)</text>
 </svg>

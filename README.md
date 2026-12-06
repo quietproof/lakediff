@@ -40,12 +40,12 @@ flowchart LR
 
 | Engine | Median wall time (`min..max`) | Peak RSS | Status |
 | :--- | :---: | :---: | :---: |
-| `lakediff` (`--memory-limit 128MiB`) | `2.087 s` (`1.994..2.126 s`) | `103.52 MiB` (`90.55..103.52`) | `PASS` |
-| `duckdb` (`128MB`, `4T`) | `OOM / FAIL (exit 1)` | `251.16 MiB` | `FAIL` |
-| `duckdb` (default) | `0.469 s` (`0.431..0.538 s`) | `2,757.73 MiB` | `PASS` |
-| `pyarrow` | `1.594 s` (`1.528..1.814 s`) | `9,212.23 MiB` | `PASS` |
+| `lakediff` (`--memory-limit 128MiB`) | `1.488 s` (`1.475..1.511 s`) | `90.72 MiB` (`87.34..90.72`) | `PASS` |
+| `duckdb` (`128MB`, `4T`) | `OOM / FAIL (exit 1)` | `236.41 MiB` | `FAIL` |
+| `duckdb` (default) | `0.381 s` (`0.373..0.386 s`) | `2,777.42 MiB` | `PASS` |
+| `pyarrow` | `1.315 s` (`1.302..1.318 s`) | `9,294.30 MiB` | `PASS` |
 
-Default DuckDB is faster when given gigabytes of RAM. `lakediff` keeps Peak RSS under `128 MiB` in constrained CI runners while bundling contract checks, drift sketches, and SARIF reporting in one binary. Full 5-scale gate results (`1m`, `2.2m`, `2.45m`, `2.6m`, `10m`) and methodology live in [BENCHMARKS.md](BENCHMARKS.md).
+Default DuckDB is faster when given gigabytes of RAM. `lakediff` keeps Peak RSS under `128 MiB` in constrained CI runners (scaling to `100M x 15` rows at `107.97..109.34 MiB` Peak RSS in `20.88..21.02 s`) while bundling contract checks, drift sketches, and SARIF reporting in one binary. Full 5-scale gate results (`1m`, `2.2m`, `2.45m`, `2.6m`, `10m`, plus `100m`) and methodology live in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Build and verify
 
