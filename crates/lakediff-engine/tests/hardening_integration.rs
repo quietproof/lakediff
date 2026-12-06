@@ -1424,3 +1424,181 @@ async fn phase2_medium_width_multi_rg_attribution_bounded_rss() {
     assert_eq!(rep_128.samples, rep_ref.samples);
     assert_eq!(rep_128.outcome, rep_ref.outcome);
 }
+
+/// Delegates everything to `inner` but never returns the row at `dropped_offset` on hydration,
+/// as a source that changed or misbehaved between the scan and phase 2 would.
+struct DroppingHydrateSource {
+    inner: Box<dyn LakeSource>,
+    dropped_offset: u32,
+}
+
+impl DroppingHydrateSource {
+    fn drop_row<'a>(
+        &self,
+        fut: Pin<Box<dyn Future<Output = Result<Vec<HydratedBatch>>> + Send + 'a>>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<HydratedBatch>>> + Send + 'a>> {
+        let dropped = self.dropped_offset;
+        Box::pin(async move {
+            let mut out = Vec::new();
+            for hb in fut.await? {
+                let keep: Vec<bool> = hb.row_offsets.iter().map(|&o| o != dropped).collect();
+                let batch = arrow_select::filter::filter_record_batch(
+                    &hb.batch,
+                    &arrow_array::BooleanArray::from(keep),
+                )
+                .unwrap();
+                let row_offsets: Vec<u32> = hb
+                    .row_offsets
+                    .into_iter()
+                    .filter(|&o| o != dropped)
+                    .collect();
+                out.push(HydratedBatch {
+                    file_idx: hb.file_idx,
+                    row_offsets,
+                    batch,
+                });
+            }
+            Ok(out)
+        })
+    }
+}
+
+impl LakeSource for DroppingHydrateSource {
+    fn uri_display(&self) -> &str {
+        self.inner.uri_display()
+    }
+
+    fn snapshot_meta(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<TableSnapshotMeta>> + Send + '_>> {
+        self.inner.snapshot_meta()
+    }
+
+    fn open_scan(&self, opts: ScanOptions) -> Result<mpsc::Receiver<Result<RecordBatch>>> {
+        self.inner.open_scan(opts)
+    }
+
+    fn open_indexed_scan(&self, opts: ScanOptions) -> Result<mpsc::Receiver<Result<IndexedBatch>>> {
+        self.inner.open_indexed_scan(opts)
+    }
+
+    fn open_hashed_scan(
+        &self,
+        opts: ScanOptions,
+        hash_plan: Arc<CompiledHashPlan>,
+    ) -> Result<mpsc::Receiver<Result<HashedBatchChunk>>> {
+        self.inner.open_hashed_scan(opts, hash_plan)
+    }
+
+    fn hydrate_rows(
+        &self,
+        requests: &[HydrationRequest],
+        projected_columns: &[String],
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<HydratedBatch>>> + Send + '_>> {
+        self.drop_row(self.inner.hydrate_rows(requests, projected_columns))
+    }
+
+    fn hydrate_rows_with_budget(
+        &self,
+        requests: &[HydrationRequest],
+        projected_columns: &[String],
+        budget: &MemoryBudget,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<HydratedBatch>>> + Send + '_>> {
+        self.drop_row(
+            self.inner
+                .hydrate_rows_with_budget(requests, projected_columns, budget),
+        )
+    }
+
+    fn hydrate_columns_cached(
+        &self,
+        requests: &[HydrationRequest],
+        projected_columns: &[String],
+        budget: &MemoryBudget,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<HydratedBatch>>> + Send + '_>> {
+        self.drop_row(
+            self.inner
+                .hydrate_columns_cached(requests, projected_columns, budget),
+        )
+    }
+
+    fn scan_footprint(
+        &self,
+        projected_columns: Option<&[String]>,
+    ) -> Pin<Box<dyn Future<Output = Result<TableScanFootprint>> + Send + '_>> {
+        self.inner.scan_footprint(projected_columns)
+    }
+
+    fn file_identity_metadata(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<FileContentIdentity>>> + Send + '_>> {
+        self.inner.file_identity_metadata()
+    }
+
+    fn row_group_chunk_hashes(
+        &self,
+        file_idx: u32,
+        rg_indices: &[usize],
+        aligned_root_cols: &[String],
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<ChunkHashOutcome>>> + Send + '_>> {
+        self.inner
+            .row_group_chunk_hashes(file_idx, rg_indices, aligned_root_cols)
+    }
+
+    fn exact_key_bounds(
+        &self,
+        key_column: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Vec<RowGroupKeyBounds>>>> + Send + '_>> {
+        self.inner.exact_key_bounds(key_column)
+    }
+}
+
+/// A modified-pair candidate whose row cannot be re-read in phase 2 must fail the diff (exit 2)
+/// rather than be dropped from the tolerance verdict, the counts, or the exports.
+#[tokio::test]
+async fn tolerance_phase2_fails_closed_when_a_candidate_row_cannot_be_hydrated() {
+    let dir = tempfile::tempdir().unwrap();
+    let left_path = dir.path().join("left.parquet");
+    let right_path = dir.path().join("right.parquet");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Float64, false),
+    ]));
+    let batch = |vals: Vec<f64>| {
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Float64Array::from(vals)),
+            ],
+        )
+        .unwrap()
+    };
+    write_parquet(&left_path, &batch(vec![1.0, 2.0, 3.0]));
+    // id 2 changes beyond tolerance, id 3 within it.
+    write_parquet(&right_path, &batch(vec![1.0, 2.5, 3.0005]));
+
+    for (label, dropped_offset, expect_ok) in [
+        ("control", u32::MAX, true),
+        ("modified_row_missing", 1, false),
+        ("within_tolerance_row_missing", 2, false),
+    ] {
+        let left = open_source(left_path.to_str().unwrap()).await.unwrap();
+        let right = DroppingHydrateSource {
+            inner: open_source(right_path.to_str().unwrap()).await.unwrap(),
+            dropped_offset,
+        };
+        let mut opts = DiffOptions::with_budget(Arc::new(MemoryBudget::default()));
+        opts.key_columns = vec!["id".to_owned()];
+        opts.float_abs_tol = Some(0.001);
+        let res = tier2_diff(Some(left.as_ref()), &right, &opts).await;
+        if expect_ok {
+            let rep = res.unwrap();
+            assert_eq!(rep.modified, 1, "{label}");
+            assert_eq!(rep.within_tolerance_rows, 1, "{label}");
+        } else {
+            let err = res.expect_err(label);
+            assert!(matches!(err, LakeDiffError::External(_)), "{label}: {err}");
+        }
+    }
+}

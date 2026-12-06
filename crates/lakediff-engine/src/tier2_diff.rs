@@ -4812,10 +4812,6 @@ async fn evaluate_phase2_attribution_and_tolerance(
         if use_one_col_attr {
             let l_requests = build_hydration_requests(&l_locs);
             let r_requests = build_hydration_requests(&r_locs);
-            let mut l_present = vec![true; chunk.len()];
-            let mut r_present = vec![true; chunk.len()];
-            let mut saw_l_present = false;
-            let mut saw_r_present = false;
             let mut pair_truly_modified = if tolerance_active {
                 vec![false; chunk.len()]
             } else {
@@ -4844,10 +4840,9 @@ async fn evaluate_phase2_attribution_and_tolerance(
                     )
                     .await?;
                 let l_idx_map = index_hydrated(&l_batches);
-                for (i, &(l_loc, _)) in chunk.iter().enumerate() {
-                    l_present[i] = l_idx_map.contains_key(&(l_loc.file_idx, l_loc.row_offset));
+                for &(l_loc, _) in chunk {
+                    hydrated_pos(&l_idx_map, l_loc)?;
                 }
-                saw_l_present = true;
                 drop(l_idx_map);
                 drop(l_batches);
             }
@@ -4897,59 +4892,40 @@ async fn evaluate_phase2_attribution_and_tolerance(
                             true,
                             &mut attr_hasher,
                         )?;
-                        for (pair_idx, &(l_loc, _)) in chunk.iter().enumerate() {
-                            if let Some(&(lb, lr)) =
-                                l_idx_map.get(&(l_loc.file_idx, l_loc.row_offset))
-                            {
-                                l_hashes.push(hashes_by_batch[lb][lr]);
-                                l_meta.push(extract_cell_null_and_f64(
+                        for &(l_loc, _) in chunk {
+                            let (lb, lr) = hydrated_pos(&l_idx_map, l_loc)?;
+                            l_hashes.push(hashes_by_batch[lb][lr]);
+                            l_meta.push(extract_cell_null_and_f64(
+                                &val_col.left,
+                                &l_batches[lb].batch,
+                                lr,
+                            ));
+                            if is_float_col {
+                                l_floats.push(extract_float_cell_value(
                                     &val_col.left,
                                     &l_batches[lb].batch,
                                     lr,
                                 ));
-                                if is_float_col {
-                                    l_floats.push(extract_float_cell_value(
-                                        &val_col.left,
-                                        &l_batches[lb].batch,
-                                        lr,
-                                    ));
-                                }
-                                if is_trans_col || need_triage_str {
-                                    l_strs.push(format_align_source(
-                                        &val_col.left,
-                                        &l_batches[lb].batch,
-                                        lr,
-                                    ));
-                                }
-                                if let Some(enc) = vec_enc {
-                                    let decoded = decode_align_source_vector(
-                                        &val_col.left,
-                                        &l_batches[lb].batch,
-                                        lr,
-                                        enc,
-                                        vec_accs[col_idx].as_mut(),
-                                        true,
-                                    );
-                                    l_vecs.push(decoded);
-                                }
-                            } else {
-                                if !saw_l_present {
-                                    l_present[pair_idx] = false;
-                                }
-                                l_hashes.push(0);
-                                l_meta.push((true, None));
-                                if is_float_col {
-                                    l_floats.push(None);
-                                }
-                                if is_trans_col || need_triage_str {
-                                    l_strs.push(String::new());
-                                }
-                                if vec_enc.is_some() {
-                                    l_vecs.push(None);
-                                }
+                            }
+                            if is_trans_col || need_triage_str {
+                                l_strs.push(format_align_source(
+                                    &val_col.left,
+                                    &l_batches[lb].batch,
+                                    lr,
+                                ));
+                            }
+                            if let Some(enc) = vec_enc {
+                                let decoded = decode_align_source_vector(
+                                    &val_col.left,
+                                    &l_batches[lb].batch,
+                                    lr,
+                                    enc,
+                                    vec_accs[col_idx].as_mut(),
+                                    true,
+                                );
+                                l_vecs.push(decoded);
                             }
                         }
-                        saw_l_present = true;
                         drop(l_idx_map);
                         drop(l_batches);
                     }
@@ -4995,17 +4971,7 @@ async fn evaluate_phase2_attribution_and_tolerance(
                             .unwrap_or(&[]);
 
                         for (pair_idx, &(_, r_loc)) in chunk.iter().enumerate() {
-                            let Some(&(rb, rr)) =
-                                r_idx_map.get(&(r_loc.file_idx, r_loc.row_offset))
-                            else {
-                                if !saw_r_present {
-                                    r_present[pair_idx] = false;
-                                }
-                                continue;
-                            };
-                            if !l_present[pair_idx] {
-                                continue;
-                            }
+                            let (rb, rr) = hydrated_pos(&r_idx_map, r_loc)?;
                             if l_hashes[pair_idx] != hashes_by_batch[rb][rr] {
                                 let (l_null, l_num) = l_meta[pair_idx];
                                 let l_float = is_float_col.then(|| l_floats[pair_idx]).flatten();
@@ -5061,7 +5027,6 @@ async fn evaluate_phase2_attribution_and_tolerance(
                                 }
                             }
                         }
-                        saw_r_present = true;
                         drop(r_idx_map);
                         drop(r_batches);
                     }
@@ -5074,9 +5039,6 @@ async fn evaluate_phase2_attribution_and_tolerance(
                         let r_str = (is_trans_col || need_triage_str)
                             .then(|| format_default_scalar(scalar));
                         for pair_idx in 0..chunk.len() {
-                            if !l_present[pair_idx] || !r_present[pair_idx] {
-                                continue;
-                            }
                             if l_hashes[pair_idx] != r_hash {
                                 let within_tol = if let Some((abs_tol, rel_tol)) = tol
                                     && is_float_col
@@ -5143,9 +5105,6 @@ async fn evaluate_phase2_attribution_and_tolerance(
 
             if tolerance_active {
                 for (pair_idx, &(l_loc, r_loc)) in chunk.iter().enumerate() {
-                    if !l_present[pair_idx] || !r_present[pair_idx] {
-                        continue;
-                    }
                     if pair_truly_modified[pair_idx] {
                         evaluated_pairs = evaluated_pairs.saturating_add(1);
                         for (seg_idx, seg_vals) in pending_seg_vals.iter().enumerate() {
@@ -5164,17 +5123,13 @@ async fn evaluate_phase2_attribution_and_tolerance(
                     }
                 }
             } else {
-                let valid_in_chunk = (0..chunk.len())
-                    .filter(|&i| l_present[i] && r_present[i])
-                    .count() as u64;
-                evaluated_pairs = evaluated_pairs.saturating_add(valid_in_chunk);
+                evaluated_pairs = evaluated_pairs.saturating_add(chunk.len() as u64);
             }
         } else {
             let l_batches = hydrate_locs(left, &l_locs, left_proj, &opts.budget).await?;
             let l_idx_map = index_hydrated(&l_batches);
-            let mut l_present: Vec<bool> = Vec::with_capacity(chunk.len());
             for &(l_loc, _) in chunk {
-                l_present.push(l_idx_map.contains_key(&(l_loc.file_idx, l_loc.row_offset)));
+                hydrated_pos(&l_idx_map, l_loc)?;
             }
             let mut l_col_hashes: Vec<Vec<u128>> = Vec::with_capacity(plan.value_columns.len());
             let mut l_col_meta: Vec<Vec<(bool, Option<f64>)>> =
@@ -5218,50 +5173,33 @@ async fn evaluate_phase2_attribution_and_tolerance(
                     Vec::new()
                 };
                 for &(l_loc, _) in chunk {
-                    if let Some(&(lb, lr)) = l_idx_map.get(&(l_loc.file_idx, l_loc.row_offset)) {
-                        per_row.push(hashes_by_batch[lb][lr]);
-                        per_meta.push(extract_cell_null_and_f64(
+                    let (lb, lr) = hydrated_pos(&l_idx_map, l_loc)?;
+                    per_row.push(hashes_by_batch[lb][lr]);
+                    per_meta.push(extract_cell_null_and_f64(
+                        &val_col.left,
+                        &l_batches[lb].batch,
+                        lr,
+                    ));
+                    if is_float_col {
+                        per_float.push(extract_float_cell_value(
                             &val_col.left,
                             &l_batches[lb].batch,
                             lr,
                         ));
-                        if is_float_col {
-                            per_float.push(extract_float_cell_value(
-                                &val_col.left,
-                                &l_batches[lb].batch,
-                                lr,
-                            ));
-                        }
-                        if is_trans_col || need_triage_str {
-                            per_str.push(format_align_source(
-                                &val_col.left,
-                                &l_batches[lb].batch,
-                                lr,
-                            ));
-                        }
-                        if let Some(enc) = vec_enc {
-                            let decoded = decode_align_source_vector(
-                                &val_col.left,
-                                &l_batches[lb].batch,
-                                lr,
-                                enc,
-                                vec_accs[col_idx].as_mut(),
-                                true,
-                            );
-                            per_vec.push(decoded);
-                        }
-                    } else {
-                        per_row.push(0);
-                        per_meta.push((true, None));
-                        if is_float_col {
-                            per_float.push(None);
-                        }
-                        if is_trans_col || need_triage_str {
-                            per_str.push(String::new());
-                        }
-                        if vec_enc.is_some() {
-                            per_vec.push(None);
-                        }
+                    }
+                    if is_trans_col || need_triage_str {
+                        per_str.push(format_align_source(&val_col.left, &l_batches[lb].batch, lr));
+                    }
+                    if let Some(enc) = vec_enc {
+                        let decoded = decode_align_source_vector(
+                            &val_col.left,
+                            &l_batches[lb].batch,
+                            lr,
+                            enc,
+                            vec_accs[col_idx].as_mut(),
+                            true,
+                        );
+                        per_vec.push(decoded);
                     }
                 }
                 l_col_hashes.push(per_row);
@@ -5278,13 +5216,10 @@ async fn evaluate_phase2_attribution_and_tolerance(
             let r_batches = hydrate_locs(right, &r_locs, right_proj, &opts.budget).await?;
             let r_idx_map = index_hydrated(&r_batches);
 
-            let mut chunk_valid_pairs: Vec<(usize, usize, usize)> = Vec::new();
+            let mut chunk_valid_pairs: Vec<(usize, usize, usize)> = Vec::with_capacity(chunk.len());
             for (pair_idx, &(_, r_loc)) in chunk.iter().enumerate() {
-                if l_present[pair_idx]
-                    && let Some(&(rb, rr)) = r_idx_map.get(&(r_loc.file_idx, r_loc.row_offset))
-                {
-                    chunk_valid_pairs.push((pair_idx, rb, rr));
-                }
+                let (rb, rr) = hydrated_pos(&r_idx_map, r_loc)?;
+                chunk_valid_pairs.push((pair_idx, rb, rr));
             }
             let mut pair_truly_modified = if tolerance_active {
                 vec![false; chunk.len()]
@@ -5812,6 +5747,24 @@ async fn hydrate_locs(
     source
         .hydrate_rows_with_budget(&requests, projected_columns, budget)
         .await
+}
+
+/// Position of `loc` in hydrated batches. Phase 2 re-reads rows the scan already saw, so a
+/// missing row means the source changed or misbehaved: fail closed (exit 2) rather than drop
+/// the pair from the tolerance verdict, attribution, samples, and exports.
+fn hydrated_pos(
+    idx_map: &HashMap<(u32, u32), (usize, usize)>,
+    loc: RowLoc,
+) -> Result<(usize, usize)> {
+    idx_map
+        .get(&(loc.file_idx, loc.row_offset))
+        .copied()
+        .ok_or_else(|| {
+            LakeDiffError::External(format!(
+                "hydrated batch missing row loc ({}, {})",
+                loc.file_idx, loc.row_offset
+            ))
+        })
 }
 
 fn index_hydrated(batches: &[HydratedBatch]) -> HashMap<(u32, u32), (usize, usize)> {

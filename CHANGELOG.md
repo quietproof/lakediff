@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - **Fix:** `suite --write-diff-dir` now names diff outputs with the same case-insensitive collision-free planner as dirty-key exports (`<slug>.parquet`, then `<slug>-2.parquet`, ...), so tables like `Orders` and `orders` no longer overwrite each other's diff file. Names are unchanged for suites without collisions.
+- **Fix:** phase-2 attribution (including the float-tolerance verdict) now fails closed with an error (exit 2) when a modified-pair candidate's row cannot be re-read, matching `--write-diff`. Previously such pairs were silently left out of the tolerance verdict, column attribution, samples, and exports while still counted as modified.
 
 ## 0.7.0
 
