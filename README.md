@@ -120,7 +120,7 @@ See [examples/contract.toml](examples/contract.toml) and [examples/github-action
 ```bash
 lakediff init data/v1/ -o suite.toml
 lakediff suite data/v1 data/v2 --config suite.toml --write-diff-dir out/diffs --format markdown
-lakediff mcp --allow-root data/
+lakediff mcp --allow-root data/   # read-only; defaults to the current directory
 ```
 
 ### Release gates (v0.7.0)

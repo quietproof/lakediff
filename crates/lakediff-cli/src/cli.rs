@@ -219,6 +219,8 @@ pub(crate) enum Command {
     },
     /// Run a read-only stdio MCP (JSON-RPC 2.0) server.
     Mcp {
+        /// Directory the server may read under (repeatable). Defaults to the current directory;
+        /// every local path, suite file and table entry must resolve inside one of them.
         #[arg(long)]
         allow_root: Vec<PathBuf>,
         #[arg(long)]

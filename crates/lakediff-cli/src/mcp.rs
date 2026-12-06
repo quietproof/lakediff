@@ -855,10 +855,6 @@ fn validate_local_path(
         ));
     }
 
-    if config.allow_roots.is_empty() {
-        return Ok(());
-    }
-
     let target_path: std::borrow::Cow<'_, Path> = if std::fs::canonicalize(path).is_ok() {
         std::borrow::Cow::Borrowed(path)
     } else if let Some(file_name) = path.file_name().and_then(|n| n.to_str())
@@ -928,12 +924,30 @@ mod tests {
 
     use super::*;
 
+    /// Mirrors `lakediff mcp` without `--allow-root`: confined to the current directory.
     fn default_config() -> McpServerConfig {
         McpServerConfig {
-            allow_roots: Vec::new(),
+            allow_roots: vec![std::env::current_dir().unwrap()],
             allow_remote: false,
             memory_limit: "256MiB".to_owned(),
         }
+    }
+
+    #[test]
+    fn containment_is_never_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.parquet");
+        std::fs::write(&file, b"x").unwrap();
+        let none = McpServerConfig {
+            allow_roots: Vec::new(),
+            ..default_config()
+        };
+        assert!(validate_local_path(&file, &file.display().to_string(), &none).is_err());
+        let rooted = McpServerConfig {
+            allow_roots: vec![dir.path().to_path_buf()],
+            ..default_config()
+        };
+        validate_local_path(&file, &file.display().to_string(), &rooted).unwrap();
     }
 
     fn send_one(req_line: &str, config: &McpServerConfig) -> Value {

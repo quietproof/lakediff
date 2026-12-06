@@ -356,8 +356,15 @@ async fn run(cli: Cli) -> Result<u8> {
             allow_remote,
             memory_limit,
         } => {
+            // Containment is never off: without --allow-root the server is confined to the
+            // directory it was started in.
+            let allow_roots = if allow_root.is_empty() {
+                vec![std::env::current_dir()?]
+            } else {
+                allow_root
+            };
             return mcp::run_stdio(&mcp::McpServerConfig {
-                allow_roots: allow_root,
+                allow_roots,
                 allow_remote,
                 memory_limit,
             });
