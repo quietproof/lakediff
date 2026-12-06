@@ -1,10 +1,477 @@
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::Path;
 
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::de::{self, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::{LakeDiffError, Result};
+
+/// Exact or floating-point numeric bound for contract constraints.
+#[derive(Debug, Clone, Copy)]
+pub enum NumericBound {
+    Int(i128),
+    Decimal { unscaled: i128, scale: i8 },
+    Float(f64),
+}
+
+impl From<f64> for NumericBound {
+    fn from(value: f64) -> Self {
+        Self::Float(value)
+    }
+}
+
+impl From<i64> for NumericBound {
+    fn from(value: i64) -> Self {
+        Self::Int(i128::from(value))
+    }
+}
+
+impl From<i128> for NumericBound {
+    fn from(value: i128) -> Self {
+        Self::Int(value)
+    }
+}
+
+impl PartialEq for NumericBound {
+    fn eq(&self, other: &Self) -> bool {
+        self.partial_cmp_bound(other) == Some(Ordering::Equal)
+    }
+}
+
+impl fmt::Display for NumericBound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Int(v) => write!(f, "{v}"),
+            Self::Float(v) => write!(f, "{v}"),
+            Self::Decimal { unscaled, scale } => write!(f, "{}", format_decimal(unscaled, scale)),
+        }
+    }
+}
+
+fn format_decimal(unscaled: i128, scale: i8) -> String {
+    if scale == 0 || unscaled == 0 {
+        return unscaled.to_string();
+    }
+    if scale < 0 {
+        let zeros = "0".repeat(scale.unsigned_abs() as usize);
+        return format!("{unscaled}{zeros}");
+    }
+    let s = scale as usize;
+    let sign = if unscaled < 0 { "-" } else { "" };
+    let abs = unscaled.unsigned_abs().to_string();
+    if abs.len() <= s {
+        let zeros = "0".repeat(s - abs.len());
+        format!("{sign}0.{zeros}{abs}")
+    } else {
+        let split = abs.len() - s;
+        format!("{sign}{}.{}", &abs[..split], &abs[split..])
+    }
+}
+
+fn parse_decimal_bound_str(raw: &str) -> std::result::Result<NumericBound, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("empty numeric bound string".to_owned());
+    }
+    let (neg, rest) = if let Some(stripped) = s.strip_prefix('-') {
+        (true, stripped)
+    } else if let Some(stripped) = s.strip_prefix('+') {
+        (false, stripped)
+    } else {
+        (false, s)
+    };
+    if rest.is_empty() {
+        return Err(format!("invalid numeric bound `{raw}`"));
+    }
+
+    if let Some((int_part, frac_part)) = rest.split_once('.') {
+        if (int_part.is_empty() && frac_part.is_empty())
+            || !int_part.chars().all(|c| c.is_ascii_digit())
+            || !frac_part.chars().all(|c| c.is_ascii_digit())
+        {
+            return Err(format!("invalid numeric bound `{raw}`"));
+        }
+        let scale = i8::try_from(frac_part.len())
+            .map_err(|_| format!("decimal scale too large in `{raw}`"))?;
+        let mut combined = String::with_capacity(rest.len() + 1);
+        if neg {
+            combined.push('-');
+        }
+        combined.push_str(int_part);
+        combined.push_str(frac_part);
+        let unscaled = combined
+            .parse::<i128>()
+            .map_err(|err| format!("invalid decimal bound `{raw}`: {err}"))?;
+        if scale == 0 {
+            Ok(NumericBound::Int(unscaled))
+        } else {
+            Ok(NumericBound::Decimal { unscaled, scale })
+        }
+    } else {
+        if !rest.chars().all(|c| c.is_ascii_digit()) {
+            return Err(format!("invalid numeric bound `{raw}`"));
+        }
+        let mut combined = String::with_capacity(rest.len() + 1);
+        if neg {
+            combined.push('-');
+        }
+        combined.push_str(rest);
+        let val = combined
+            .parse::<i128>()
+            .map_err(|err| format!("invalid integer bound `{raw}`: {err}"))?;
+        Ok(NumericBound::Int(val))
+    }
+}
+
+fn strip_signed_digits(s: &str) -> (bool, &str) {
+    let (neg, rest) = if let Some(stripped) = s.strip_prefix('-') {
+        (true, stripped)
+    } else if let Some(stripped) = s.strip_prefix('+') {
+        (false, stripped)
+    } else {
+        (false, s)
+    };
+    let trimmed = rest.trim_start_matches('0');
+    (neg, trimmed)
+}
+
+/// Compares two signed arbitrary-precision decimal strings (`a` vs `b`).
+fn cmp_decimal_strs(a_unscaled: &str, a_scale: i32, b_unscaled: &str, b_scale: i32) -> Ordering {
+    let (a_neg, a_digits) = strip_signed_digits(a_unscaled);
+    let (b_neg, b_digits) = strip_signed_digits(b_unscaled);
+
+    match (a_digits.is_empty(), b_digits.is_empty()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => {
+            return if b_neg {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            };
+        }
+        (false, true) => {
+            return if a_neg {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+        (false, false) => {}
+    }
+
+    if a_neg != b_neg {
+        return if a_neg {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+
+    let a_exp = (a_digits.len() as i32) - 1 - a_scale;
+    let b_exp = (b_digits.len() as i32) - 1 - b_scale;
+    let mag_cmp = if a_exp != b_exp {
+        a_exp.cmp(&b_exp)
+    } else {
+        let len = a_digits.len().max(b_digits.len());
+        let a_bytes = a_digits.as_bytes();
+        let b_bytes = b_digits.as_bytes();
+        let mut ord = Ordering::Equal;
+        for i in 0..len {
+            let ca = a_bytes.get(i).copied().unwrap_or(b'0');
+            let cb = b_bytes.get(i).copied().unwrap_or(b'0');
+            if ca != cb {
+                ord = ca.cmp(&cb);
+                break;
+            }
+        }
+        ord
+    };
+
+    if a_neg { mag_cmp.reverse() } else { mag_cmp }
+}
+
+fn f64_to_decimal_parts(value: f64) -> (String, i32) {
+    let s = value.to_string();
+    let (neg, unsigned) = if let Some(stripped) = s.strip_prefix('-') {
+        (true, stripped)
+    } else {
+        (false, s.as_str())
+    };
+    let (mantissa, exp) = match unsigned.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().unwrap_or(0)),
+        None => (unsigned, 0),
+    };
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let scale = (frac_part.len() as i32) - exp;
+    let mut digits = String::with_capacity(mantissa.len() + 1);
+    if neg {
+        digits.push('-');
+    }
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    (digits, scale)
+}
+
+impl NumericBound {
+    pub fn is_finite(&self) -> bool {
+        match self {
+            Self::Int(_) | Self::Decimal { .. } => true,
+            Self::Float(v) => v.is_finite(),
+        }
+    }
+
+    pub fn partial_cmp_bound(&self, other: &Self) -> Option<Ordering> {
+        match (*self, *other) {
+            (Self::Int(a), Self::Int(b)) => Some(a.cmp(&b)),
+            (Self::Int(a), Self::Decimal { unscaled, scale }) => Some(cmp_decimal_strs(
+                &a.to_string(),
+                0,
+                &unscaled.to_string(),
+                i32::from(scale),
+            )),
+            (Self::Decimal { unscaled, scale }, Self::Int(b)) => Some(cmp_decimal_strs(
+                &unscaled.to_string(),
+                i32::from(scale),
+                &b.to_string(),
+                0,
+            )),
+            (
+                Self::Decimal {
+                    unscaled: a_u,
+                    scale: a_s,
+                },
+                Self::Decimal {
+                    unscaled: b_u,
+                    scale: b_s,
+                },
+            ) => Some(cmp_decimal_strs(
+                &a_u.to_string(),
+                i32::from(a_s),
+                &b_u.to_string(),
+                i32::from(b_s),
+            )),
+            (Self::Float(a), Self::Float(b)) => a.partial_cmp(&b),
+            (bound, Self::Float(f)) => bound.cmp_f64(f).map(Ordering::reverse),
+            (Self::Float(f), bound) => bound.cmp_f64(f),
+        }
+    }
+
+    /// Compares `value` against `self` (`value.cmp(self)`).
+    pub fn cmp_i128(&self, value: i128) -> Option<Ordering> {
+        match *self {
+            Self::Int(b) => Some(value.cmp(&b)),
+            Self::Decimal { unscaled, scale } => Some(cmp_decimal_strs(
+                &value.to_string(),
+                0,
+                &unscaled.to_string(),
+                i32::from(scale),
+            )),
+            Self::Float(f) => Self::Int(value).partial_cmp_bound(&Self::Float(f)),
+        }
+    }
+
+    /// Compares `Decimal128(unscaled, scale)` against `self` (`value.cmp(self)`).
+    pub fn cmp_decimal128(&self, unscaled: i128, scale: i8) -> Option<Ordering> {
+        if unscaled == 0 {
+            return match *self {
+                Self::Int(b) => Some(0_i128.cmp(&b)),
+                Self::Decimal {
+                    unscaled: b_u,
+                    scale: _,
+                } => Some(0_i128.cmp(&b_u)),
+                Self::Float(f) => {
+                    if f.is_nan() {
+                        None
+                    } else {
+                        0.0_f64.partial_cmp(&f)
+                    }
+                }
+            };
+        }
+        match *self {
+            Self::Int(b) => Some(cmp_decimal_strs(
+                &unscaled.to_string(),
+                i32::from(scale),
+                &b.to_string(),
+                0,
+            )),
+            Self::Decimal {
+                unscaled: b_u,
+                scale: b_s,
+            } => Some(cmp_decimal_strs(
+                &unscaled.to_string(),
+                i32::from(scale),
+                &b_u.to_string(),
+                i32::from(b_s),
+            )),
+            Self::Float(f) => Self::Decimal { unscaled, scale }.partial_cmp_bound(&Self::Float(f)),
+        }
+    }
+
+    /// Compares `Decimal256(unscaled_str, scale)` against `self` (`value.cmp(self)`).
+    pub fn cmp_decimal256(&self, unscaled_str: &str, scale: i8) -> Option<Ordering> {
+        match *self {
+            Self::Int(b) => Some(cmp_decimal_strs(
+                unscaled_str,
+                i32::from(scale),
+                &b.to_string(),
+                0,
+            )),
+            Self::Decimal {
+                unscaled: b_u,
+                scale: b_s,
+            } => Some(cmp_decimal_strs(
+                unscaled_str,
+                i32::from(scale),
+                &b_u.to_string(),
+                i32::from(b_s),
+            )),
+            Self::Float(f) => {
+                if f.is_nan() {
+                    return None;
+                }
+                if f == f64::INFINITY {
+                    return Some(Ordering::Less);
+                }
+                if f == f64::NEG_INFINITY {
+                    return Some(Ordering::Greater);
+                }
+                let (f_digits, f_scale) = f64_to_decimal_parts(f);
+                Some(cmp_decimal_strs(
+                    unscaled_str,
+                    i32::from(scale),
+                    &f_digits,
+                    f_scale,
+                ))
+            }
+        }
+    }
+
+    /// Compares `value: f64` against `self` (`value.cmp(self)`). Returns `None` for `NaN`.
+    pub fn cmp_f64(&self, value: f64) -> Option<Ordering> {
+        if value.is_nan() {
+            return None;
+        }
+        match *self {
+            Self::Float(f) => value.partial_cmp(&f),
+            Self::Int(b) => {
+                if value == f64::INFINITY
+                    || value >= 170_141_183_460_469_231_731_687_303_715_884_105_728.0
+                {
+                    return Some(Ordering::Greater);
+                }
+                if value == f64::NEG_INFINITY
+                    || value < -170_141_183_460_469_231_731_687_303_715_884_105_728.0
+                {
+                    return Some(Ordering::Less);
+                }
+                if value == 0.0 {
+                    return Some(0_i128.cmp(&b));
+                }
+                let trunc_i = value.trunc() as i128;
+                match trunc_i.cmp(&b) {
+                    Ordering::Equal => {
+                        let frac = value.fract();
+                        if frac > 0.0 {
+                            Some(Ordering::Greater)
+                        } else if frac < 0.0 {
+                            Some(Ordering::Less)
+                        } else {
+                            Some(Ordering::Equal)
+                        }
+                    }
+                    ord => Some(ord),
+                }
+            }
+            Self::Decimal { unscaled, scale } => {
+                if value == f64::INFINITY {
+                    return Some(Ordering::Greater);
+                }
+                if value == f64::NEG_INFINITY {
+                    return Some(Ordering::Less);
+                }
+                if value == 0.0 {
+                    return Some(0_i128.cmp(&unscaled));
+                }
+                if unscaled == 0 {
+                    return value.partial_cmp(&0.0);
+                }
+                let (v_digits, v_scale) = f64_to_decimal_parts(value);
+                Some(cmp_decimal_strs(
+                    &v_digits,
+                    v_scale,
+                    &unscaled.to_string(),
+                    i32::from(scale),
+                ))
+            }
+        }
+    }
+}
+
+impl Serialize for NumericBound {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match *self {
+            Self::Int(v) => {
+                if let Ok(i) = i64::try_from(v) {
+                    serializer.serialize_i64(i)
+                } else if let Ok(u) = u64::try_from(v) {
+                    serializer.serialize_u64(u)
+                } else {
+                    serializer.serialize_str(&v.to_string())
+                }
+            }
+            Self::Decimal { unscaled, scale } => {
+                serializer.serialize_str(&format_decimal(unscaled, scale))
+            }
+            Self::Float(v) => serializer.serialize_f64(v),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for NumericBound {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct NumericBoundVisitor;
+
+        impl<'de> Visitor<'de> for NumericBoundVisitor {
+            type Value = NumericBound;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an integer, float, or numeric decimal string")
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(NumericBound::Int(i128::from(v)))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(NumericBound::Int(i128::from(v)))
+            }
+
+            fn visit_i128<E: de::Error>(self, v: i128) -> std::result::Result<Self::Value, E> {
+                Ok(NumericBound::Int(v))
+            }
+
+            fn visit_u128<E: de::Error>(self, v: u128) -> std::result::Result<Self::Value, E> {
+                i128::try_from(v)
+                    .map(NumericBound::Int)
+                    .map_err(|_| E::custom(format!("integer bound `{v}` exceeds i128::MAX")))
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                Ok(NumericBound::Float(v))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                parse_decimal_bound_str(v).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_any(NumericBoundVisitor)
+    }
+}
 
 /// Top-level data contract loaded from TOML.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
@@ -40,10 +507,11 @@ pub struct ColumnContract {
     #[serde(default)]
     pub unique: bool,
     pub max_null_rate: Option<f64>,
-    pub min: Option<f64>,
-    pub max: Option<f64>,
-    pub exclusive_min: Option<f64>,
-    pub exclusive_max: Option<f64>,
+    pub null_requires_non_null: Option<String>,
+    pub min: Option<NumericBound>,
+    pub max: Option<NumericBound>,
+    pub exclusive_min: Option<NumericBound>,
+    pub exclusive_max: Option<NumericBound>,
     pub allowed_values: Option<Vec<String>>,
     pub forbid_values: Option<Vec<String>>,
     pub regex: Option<String>,
@@ -144,6 +612,18 @@ impl Contract {
                     "columns.{col_name}.max_null_rate ({null_rate}) must be in [0.0, 1.0]"
                 )));
             }
+            if let Some(ref companion) = col.null_requires_non_null {
+                if companion.trim().is_empty() {
+                    return Err(LakeDiffError::InvalidContract(format!(
+                        "columns.{col_name}.null_requires_non_null must not be empty"
+                    )));
+                }
+                if companion == col_name {
+                    return Err(LakeDiffError::InvalidContract(format!(
+                        "columns.{col_name}.null_requires_non_null cannot reference itself (`{col_name}`)"
+                    )));
+                }
+            }
             if let Some(min) = col.min
                 && !min.is_finite()
             {
@@ -183,28 +663,37 @@ impl Contract {
                 )));
             }
             if let (Some(min), Some(max)) = (col.min, col.max)
-                && min > max
+                && matches!(min.partial_cmp_bound(&max), Some(Ordering::Greater))
             {
                 return Err(LakeDiffError::InvalidContract(format!(
                     "columns.{col_name}.min ({min}) must be <= max ({max})"
                 )));
             }
             if let (Some(min), Some(ex_max)) = (col.min, col.exclusive_max)
-                && min >= ex_max
+                && matches!(
+                    min.partial_cmp_bound(&ex_max),
+                    Some(Ordering::Greater | Ordering::Equal)
+                )
             {
                 return Err(LakeDiffError::InvalidContract(format!(
                     "columns.{col_name}.min ({min}) must be < exclusive_max ({ex_max})"
                 )));
             }
             if let (Some(ex_min), Some(max)) = (col.exclusive_min, col.max)
-                && ex_min >= max
+                && matches!(
+                    ex_min.partial_cmp_bound(&max),
+                    Some(Ordering::Greater | Ordering::Equal)
+                )
             {
                 return Err(LakeDiffError::InvalidContract(format!(
                     "columns.{col_name}.exclusive_min ({ex_min}) must be < max ({max})"
                 )));
             }
             if let (Some(ex_min), Some(ex_max)) = (col.exclusive_min, col.exclusive_max)
-                && ex_min >= ex_max
+                && matches!(
+                    ex_min.partial_cmp_bound(&ex_max),
+                    Some(Ordering::Greater | Ordering::Equal)
+                )
             {
                 return Err(LakeDiffError::InvalidContract(format!(
                     "columns.{col_name}.exclusive_min ({ex_min}) must be < exclusive_max ({ex_max})"
@@ -251,6 +740,15 @@ impl Contract {
         }
 
         Ok(())
+    }
+
+    /// Returns true if evaluating this contract requires a full baseline profile
+    /// (schema drift or statistical distribution drift) rather than just a row count.
+    pub fn needs_full_baseline(&self) -> bool {
+        self.table.schema_mode.is_some()
+            || self.columns.values().any(|c| {
+                c.max_psi.is_some() || c.max_w1_sigma.is_some() || c.max_ndv_change_pct.is_some()
+            })
     }
 }
 
@@ -405,8 +903,14 @@ max_psi = -0.1
         .unwrap();
         let (odcs_contract, diags) = Contract::from_file_with_object(&yaml_path, None).unwrap();
         assert!(diags.is_empty());
-        assert_eq!(odcs_contract.columns["amount"].exclusive_min, Some(0.0));
-        assert_eq!(odcs_contract.columns["amount"].exclusive_max, Some(100.0));
+        assert_eq!(
+            odcs_contract.columns["amount"].exclusive_min,
+            Some(NumericBound::Int(0))
+        );
+        assert_eq!(
+            odcs_contract.columns["amount"].exclusive_max,
+            Some(NumericBound::Int(100))
+        );
     }
 
     #[test]
@@ -499,5 +1003,93 @@ forbid_values = ["N/A", "unknown"]
             );
             prop_assert!(Contract::from_toml_str(&toml_str).is_ok());
         }
+    }
+
+    #[test]
+    fn validates_null_requires_non_null_and_needs_full_baseline() {
+        let valid = r#"
+[table]
+max_row_count_drop_pct = 10.0
+
+[columns.id]
+null_requires_non_null = "alt_id"
+"#;
+        let contract = Contract::from_toml_str(valid).unwrap();
+        assert_eq!(
+            contract.columns["id"].null_requires_non_null.as_deref(),
+            Some("alt_id")
+        );
+        assert!(!contract.needs_full_baseline());
+
+        let with_psi = r#"
+[columns.amount]
+max_psi = 0.2
+"#;
+        assert!(
+            Contract::from_toml_str(with_psi)
+                .unwrap()
+                .needs_full_baseline()
+        );
+
+        let empty_companion = r#"
+[columns.id]
+null_requires_non_null = "   "
+"#;
+        assert!(matches!(
+            Contract::from_toml_str(empty_companion),
+            Err(LakeDiffError::InvalidContract(_))
+        ));
+
+        let self_ref = r#"
+[columns.id]
+null_requires_non_null = "id"
+"#;
+        assert!(matches!(
+            Contract::from_toml_str(self_ref),
+            Err(LakeDiffError::InvalidContract(_))
+        ));
+    }
+
+    #[test]
+    fn numeric_bound_exact_comparisons_and_serde() {
+        let toml_str = r#"
+[columns.big_int]
+min = 9007199254740993
+
+[columns.precise_dec]
+exclusive_min = "0.0000000000000000001"
+max = "99999999999999999999.99"
+"#;
+        let contract = Contract::from_toml_str(toml_str).unwrap();
+        let big_min = contract.columns["big_int"].min.unwrap();
+        assert_eq!(big_min, NumericBound::Int(9_007_199_254_740_993));
+        assert_eq!(
+            big_min.cmp_i128(9_007_199_254_740_992),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            big_min.cmp_i128(9_007_199_254_740_993),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            big_min.cmp_i128(9_007_199_254_740_994),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(big_min.cmp_f64(f64::NAN), None);
+
+        let dec_min = contract.columns["precise_dec"].exclusive_min.unwrap();
+        assert_eq!(dec_min.cmp_decimal128(0, 19), Some(Ordering::Less));
+        assert_eq!(dec_min.cmp_decimal128(1, 19), Some(Ordering::Equal));
+        assert_eq!(dec_min.cmp_decimal128(2, 19), Some(Ordering::Greater));
+
+        let roundtrip = toml::to_string(&contract).unwrap();
+        let parsed = Contract::from_toml_str(&roundtrip).unwrap();
+        assert_eq!(parsed, contract);
+
+        let bad_str = r#"
+[columns.x]
+min = "not_a_number"
+"#;
+        assert!(Contract::from_toml_str(bad_str).is_err());
     }
 }

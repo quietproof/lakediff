@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use lakediff_core::contract::Contract;
 use lakediff_core::expect::DiffExpectation;
 use lakediff_core::schema::SchemaMode;
 use lakediff_core::vector_drift::VectorSpec;
@@ -14,7 +15,7 @@ use crate::report::{
     SuiteReport, SuiteTableReport, SuiteTableStatus,
 };
 use crate::tier0_meta::{MetaDiffOptions, meta_diff};
-use crate::tier1_check::{CheckOptions, check};
+use crate::tier1_check::{BaselineInput, CheckOptions, check};
 use crate::tier2_diff::{DiffOptions, tier2_diff};
 
 const REMOTE_PREFIXES: [&str; 7] = [
@@ -70,8 +71,7 @@ pub struct SuiteDefaults {
     pub shapley: Option<bool>,
     pub expect: Option<DiffExpectation>,
     pub contract_object: Option<String>,
-    #[serde(default)]
-    pub keyless: bool,
+    pub keyless: Option<bool>,
     #[serde(default)]
     pub vector_columns: Vec<String>,
     pub min_cosine: Option<f64>,
@@ -111,8 +111,7 @@ pub struct SuiteTableConfig {
     pub shapley: Option<bool>,
     pub expect: Option<DiffExpectation>,
     pub contract_object: Option<String>,
-    #[serde(default)]
-    pub keyless: bool,
+    pub keyless: Option<bool>,
     #[serde(default)]
     pub vector_columns: Vec<String>,
     pub min_cosine: Option<f64>,
@@ -157,16 +156,25 @@ impl SuiteConfig {
     ) -> Vec<(String, Option<PathBuf>)> {
         let mut out = Vec::with_capacity(self.tables.len() * 3);
         for table in &self.tables {
-            let left_rel = table.left_path.as_deref().unwrap_or(&table.path);
-            let right_rel = table.right_path.as_deref().unwrap_or(&table.path);
-            out.push((
-                join_root_and_path(left_root, left_rel),
-                Some(PathBuf::from(left_rel)),
-            ));
-            out.push((
-                join_root_and_path(right_root, right_rel),
-                Some(PathBuf::from(right_rel)),
-            ));
+            if is_right_only(table) {
+                if let Some(right_rel) = table.right_path.as_deref() {
+                    out.push((
+                        join_root_and_path(right_root, right_rel),
+                        Some(PathBuf::from(right_rel)),
+                    ));
+                }
+            } else {
+                let left_rel = table.left_path.as_deref().unwrap_or(&table.path);
+                let right_rel = table.right_path.as_deref().unwrap_or(&table.path);
+                out.push((
+                    join_root_and_path(left_root, left_rel),
+                    Some(PathBuf::from(left_rel)),
+                ));
+                out.push((
+                    join_root_and_path(right_root, right_rel),
+                    Some(PathBuf::from(right_rel)),
+                ));
+            }
             if let Some(contract_ref) = &table.contract {
                 let resolved = resolve_contract_path(config_path, contract_ref);
                 out.push((
@@ -215,9 +223,22 @@ impl SuiteConfig {
             let valid_symmetric =
                 has_path && table.left_path.is_none() && table.right_path.is_none();
             let valid_asymmetric = !has_path && has_left && has_right;
-            if !(valid_symmetric || valid_asymmetric) {
+            let right_only = is_right_only(table);
+            if right_only && table.contract.is_none() {
                 return Err(LakeDiffError::InvalidContract(format!(
-                    "tables[{idx}] must set either `path` OR both `left_path` and `right_path`"
+                    "tables[{idx}] sets only `right_path` (right-only mode) and requires `contract`"
+                )));
+            }
+            let valid_right_only = right_only && table.contract.is_some();
+            if !(valid_symmetric || valid_asymmetric || valid_right_only) {
+                return Err(LakeDiffError::InvalidContract(format!(
+                    "tables[{idx}] must set `path`, both `left_path` and `right_path`, or `right_path` with `contract`"
+                )));
+            }
+            let keyless = table.keyless.or(self.defaults.keyless).unwrap_or(false);
+            if !valid_right_only && !keyless && !table.meta_only && table.key.is_empty() {
+                return Err(LakeDiffError::InvalidContract(format!(
+                    "tables[{idx}] must specify `key` unless `keyless = true` or `meta_only = true`"
                 )));
             }
             if table.key.iter().any(|k| k.trim().is_empty()) {
@@ -389,10 +410,180 @@ async fn run_single_table(
     let table_name = resolve_table_name(table);
     let left_rel = table.left_path.as_deref().unwrap_or(&table.path);
     let right_rel = table.right_path.as_deref().unwrap_or(&table.path);
+    let contract_object = table
+        .contract_object
+        .clone()
+        .or_else(|| config.defaults.contract_object.clone());
+    let raw_vector_columns = if table.vector_columns.is_empty() {
+        &config.defaults.vector_columns
+    } else {
+        &table.vector_columns
+    };
+    let parsed_vector_columns: Vec<VectorSpec> = match raw_vector_columns
+        .iter()
+        .map(|s| VectorSpec::parse(s))
+        .collect::<Result<Vec<_>>>()
+    {
+        Ok(v) => v,
+        Err(err) => {
+            let left_uri = if is_right_only(table) {
+                String::new()
+            } else {
+                join_root_and_path(left_root, left_rel)
+            };
+            let right_uri = join_root_and_path(right_root, right_rel);
+            return error_table_outcome(table_name, left_uri, right_uri, err.to_string(), None);
+        }
+    };
+
+    if is_right_only(table) {
+        let left_uri = String::new();
+        let right_uri = join_root_and_path(right_root, right_rel);
+        if is_missing_local_table(&right_uri) {
+            return missing_table_outcome(
+                table_name,
+                left_uri,
+                right_uri,
+                SuiteTableStatus::MissingRight,
+                "suite.missing_right",
+                "right",
+                table.allow_missing,
+            );
+        }
+        let right_src: Box<dyn LakeSource> = match open_source(&right_uri).await {
+            Ok(src) => src,
+            Err(err) => {
+                return error_table_outcome(table_name, left_uri, right_uri, err.to_string(), None);
+            }
+        };
+        let Some(contract_ref) = &table.contract else {
+            return error_table_outcome(
+                table_name,
+                left_uri,
+                right_uri,
+                "right-only table requires `contract`".to_owned(),
+                None,
+            );
+        };
+        let resolved_contract = resolve_contract_path(&opts.config_path, contract_ref);
+        let check_opts = CheckOptions {
+            contract_path: Some(resolved_contract),
+            contract_object,
+            baseline: None,
+            save_profile: None,
+            budget: Arc::clone(budget),
+            vector_columns: parsed_vector_columns,
+        };
+        return match check(right_src.as_ref(), &check_opts).await {
+            Ok(rep) => {
+                let outcome = rep.outcome;
+                let status = match outcome {
+                    ExitOutcome::Clean => SuiteTableStatus::Clean,
+                    ExitOutcome::Finding => SuiteTableStatus::Finding,
+                    ExitOutcome::Error => SuiteTableStatus::Error,
+                };
+                let mut suite_findings = Vec::new();
+                extend_tagged_findings(&mut suite_findings, &table_name, &right_uri, &rep.findings);
+                SingleTableOutcome {
+                    report: SuiteTableReport {
+                        name: table_name,
+                        left_uri,
+                        right_uri,
+                        status,
+                        outcome,
+                        added: 0,
+                        removed: 0,
+                        modified: 0,
+                        within_tolerance_rows: 0,
+                        pruned_files: 0,
+                        pruned_row_groups: 0,
+                        contract_passed: Some(outcome == ExitOutcome::Clean),
+                        top_changed_columns: Vec::new(),
+                        error: None,
+                        diff_report: None,
+                        check_report: Some(Box::new(rep)),
+                    },
+                    findings: suite_findings,
+                }
+            }
+            Err(err) => error_table_outcome(table_name, left_uri, right_uri, err.to_string(), None),
+        };
+    }
+
     let left_uri = join_root_and_path(left_root, left_rel);
     let right_uri = join_root_and_path(right_root, right_rel);
+    let left_missing = is_missing_local_table(&left_uri);
+    let right_missing = is_missing_local_table(&right_uri);
 
-    if is_missing_local_table(&left_uri) {
+    if left_missing {
+        if !right_missing
+            && table.allow_missing
+            && let Some(contract_ref) = &table.contract
+        {
+            let right_src: Box<dyn LakeSource> = match open_source(&right_uri).await {
+                Ok(src) => src,
+                Err(err) => {
+                    return error_table_outcome(
+                        table_name,
+                        left_uri,
+                        right_uri,
+                        err.to_string(),
+                        None,
+                    );
+                }
+            };
+            let resolved_contract = resolve_contract_path(&opts.config_path, contract_ref);
+            let check_opts = CheckOptions {
+                contract_path: Some(resolved_contract),
+                contract_object,
+                baseline: None,
+                save_profile: None,
+                budget: Arc::clone(budget),
+                vector_columns: parsed_vector_columns,
+            };
+            return match check(right_src.as_ref(), &check_opts).await {
+                Ok(rep) => {
+                    let outcome = rep.outcome;
+                    let passed = outcome == ExitOutcome::Clean;
+                    let status = match outcome {
+                        ExitOutcome::Clean => SuiteTableStatus::MissingLeft,
+                        ExitOutcome::Finding => SuiteTableStatus::Finding,
+                        ExitOutcome::Error => SuiteTableStatus::Error,
+                    };
+                    let mut suite_findings = Vec::new();
+                    extend_tagged_findings(
+                        &mut suite_findings,
+                        &table_name,
+                        &right_uri,
+                        &rep.findings,
+                    );
+                    SingleTableOutcome {
+                        report: SuiteTableReport {
+                            name: table_name,
+                            left_uri,
+                            right_uri,
+                            status,
+                            outcome,
+                            added: 0,
+                            removed: 0,
+                            modified: 0,
+                            within_tolerance_rows: 0,
+                            pruned_files: 0,
+                            pruned_row_groups: 0,
+                            contract_passed: Some(passed),
+                            top_changed_columns: Vec::new(),
+                            error: None,
+                            diff_report: None,
+                            check_report: Some(Box::new(rep)),
+                        },
+                        findings: suite_findings,
+                    }
+                }
+                Err(err) => {
+                    error_table_outcome(table_name, left_uri, right_uri, err.to_string(), None)
+                }
+            };
+        }
         return missing_table_outcome(
             table_name,
             left_uri,
@@ -404,7 +595,7 @@ async fn run_single_table(
         );
     }
 
-    if is_missing_local_table(&right_uri) {
+    if right_missing {
         return missing_table_outcome(
             table_name,
             left_uri,
@@ -468,26 +659,7 @@ async fn run_single_table(
         .clone()
         .or_else(|| config.defaults.expect.clone());
     let shapley = table.shapley.or(config.defaults.shapley).unwrap_or(false);
-    let contract_object = table
-        .contract_object
-        .clone()
-        .or_else(|| config.defaults.contract_object.clone());
-    let keyless = table.keyless || config.defaults.keyless;
-    let raw_vector_columns = if table.vector_columns.is_empty() {
-        &config.defaults.vector_columns
-    } else {
-        &table.vector_columns
-    };
-    let parsed_vector_columns: Vec<VectorSpec> = match raw_vector_columns
-        .iter()
-        .map(|s| VectorSpec::parse(s))
-        .collect::<Result<Vec<_>>>()
-    {
-        Ok(v) => v,
-        Err(err) => {
-            return error_table_outcome(table_name, left_uri, right_uri, err.to_string(), None);
-        }
-    };
+    let keyless = table.keyless.or(config.defaults.keyless).unwrap_or(false);
     let min_cosine = table.min_cosine.or(config.defaults.min_cosine);
     let norm_tol = table.norm_tol.or(config.defaults.norm_tol);
 
@@ -574,19 +746,61 @@ async fn run_single_table(
         }
     };
 
-    // Release left source before optional contract scan so its cached footers do not stay resident.
-    drop(left_src);
-
     let mut contract_passed: Option<bool> = None;
     let mut check_report: Option<Box<CheckReport>> = None;
     let mut table_outcome = diff_outcome;
 
     if let Some(contract_ref) = &table.contract {
         let resolved_contract = resolve_contract_path(&opts.config_path, contract_ref);
+        let (loaded_contract, _) =
+            match Contract::from_file_with_object(&resolved_contract, contract_object.as_deref()) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    return error_table_outcome(
+                        table_name,
+                        left_uri,
+                        right_uri,
+                        err.to_string(),
+                        diff_report,
+                    );
+                }
+            };
+        let needs_full_baseline =
+            loaded_contract.needs_full_baseline() || !parsed_vector_columns.is_empty();
+        let needs_row_count_baseline = loaded_contract.table.max_row_count_drop_pct.is_some();
+
+        let baseline = if needs_full_baseline {
+            Some(BaselineInput::Source(left_src))
+        } else if needs_row_count_baseline {
+            let left_rows = match diff_report.as_ref() {
+                Some(d) => d.left_rows,
+                None => match left_src.snapshot_meta().await {
+                    Ok(meta) => meta.total_rows,
+                    Err(err) => {
+                        return error_table_outcome(
+                            table_name,
+                            left_uri,
+                            right_uri,
+                            err.to_string(),
+                            diff_report,
+                        );
+                    }
+                },
+            };
+            drop(left_src);
+            Some(BaselineInput::RowCount {
+                row_count: left_rows,
+                uri: left_uri.clone(),
+            })
+        } else {
+            drop(left_src);
+            None
+        };
+
         let check_opts = CheckOptions {
             contract_path: Some(resolved_contract),
             contract_object,
-            baseline: None,
+            baseline,
             save_profile: None,
             budget: Arc::clone(budget),
             vector_columns: parsed_vector_columns,
@@ -771,6 +985,15 @@ fn extend_tagged_findings(
     }
 }
 
+fn is_right_only(table: &SuiteTableConfig) -> bool {
+    table.path.trim().is_empty()
+        && table.left_path.is_none()
+        && table
+            .right_path
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
 fn resolve_table_name(table: &SuiteTableConfig) -> String {
     table
         .name
@@ -787,6 +1010,13 @@ fn resolve_table_name(table: &SuiteTableConfig) -> String {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        table
+                            .right_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
             }
         })
         .unwrap_or("")
@@ -1642,5 +1872,396 @@ key = ["id"]
         assert_eq!(report.tables_total, 1);
         assert_eq!(report.tables[0].name, "users_v1.parquet");
         assert_eq!(report.tables[0].status, SuiteTableStatus::Clean);
+    }
+
+    #[tokio::test]
+    async fn run_suite_max_row_count_drop_pct_passes_and_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left_root = tmp.path().join("left");
+        let right_root = tmp.path().join("right");
+        let contracts_dir = tmp.path().join("contracts");
+        std::fs::create_dir_all(&contracts_dir).unwrap();
+
+        write_parquet_table(
+            &left_root.join("orders_drop"),
+            "part-0.parquet",
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            &["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"],
+        );
+        write_parquet_table(
+            &right_root.join("orders_drop"),
+            "part-0.parquet",
+            &[1, 2, 3, 4, 5],
+            &["a", "b", "c", "d", "e"],
+        );
+
+        write_parquet_table(
+            &left_root.join("orders_ok"),
+            "part-0.parquet",
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            &["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"],
+        );
+        write_parquet_table(
+            &right_root.join("orders_ok"),
+            "part-0.parquet",
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9],
+            &["a", "b", "c", "d", "e", "f", "g", "h", "i"],
+        );
+
+        std::fs::write(
+            contracts_dir.join("drop.toml"),
+            "[table]\nmax_row_count_drop_pct = 20.0\n",
+        )
+        .unwrap();
+
+        let config_path = tmp.path().join("suite.toml");
+        let cfg = SuiteConfig::from_toml_str(
+            r#"
+[[tables]]
+name = "drop_fail"
+path = "orders_drop"
+key = ["id"]
+contract = "contracts/drop.toml"
+
+[[tables]]
+name = "drop_pass"
+path = "orders_ok"
+key = ["id"]
+contract = "contracts/drop.toml"
+"#,
+        )
+        .unwrap();
+        let budget = Arc::new(MemoryBudget::default());
+        let opts = SuiteRunOptions {
+            config_path,
+            memory_limit_override: None,
+            strict_override: false,
+            fail_fast: false,
+            write_diff_dir: None,
+            resolved_limit_bytes: budget.total_bytes(),
+            resolved_limit_source: "test".to_owned(),
+            budget,
+        };
+
+        let report = run_suite(
+            left_root.to_str().unwrap(),
+            right_root.to_str().unwrap(),
+            &cfg,
+            &opts,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.tables_total, 2);
+        assert_eq!(report.tables[0].status, SuiteTableStatus::Finding);
+        assert_eq!(report.tables[0].contract_passed, Some(false));
+        assert_eq!(report.tables[1].status, SuiteTableStatus::Finding);
+        assert_eq!(report.tables[1].contract_passed, Some(true));
+    }
+
+    #[tokio::test]
+    async fn run_suite_drift_rule_evaluates_against_left_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left_root = tmp.path().join("left");
+        let right_root = tmp.path().join("right");
+        let contracts_dir = tmp.path().join("contracts");
+        std::fs::create_dir_all(&contracts_dir).unwrap();
+
+        write_parquet_table(
+            &left_root.join("users"),
+            "part-0.parquet",
+            &[1, 2, 3, 4],
+            &["a", "a", "a", "a"],
+        );
+        write_parquet_table(
+            &right_root.join("users"),
+            "part-0.parquet",
+            &[1, 2, 3, 4],
+            &["a", "b", "c", "d"],
+        );
+
+        std::fs::write(
+            contracts_dir.join("drift.toml"),
+            "[columns.name]\nmax_ndv_change_pct = 10.0\n",
+        )
+        .unwrap();
+
+        let config_path = tmp.path().join("suite.toml");
+        let cfg = SuiteConfig::from_toml_str(
+            r#"
+[[tables]]
+name = "users_drift"
+path = "users"
+key = ["id"]
+contract = "contracts/drift.toml"
+"#,
+        )
+        .unwrap();
+        let budget = Arc::new(MemoryBudget::default());
+        let opts = SuiteRunOptions {
+            config_path,
+            memory_limit_override: None,
+            strict_override: false,
+            fail_fast: false,
+            write_diff_dir: None,
+            resolved_limit_bytes: budget.total_bytes(),
+            resolved_limit_source: "test".to_owned(),
+            budget,
+        };
+
+        let report = run_suite(
+            left_root.to_str().unwrap(),
+            right_root.to_str().unwrap(),
+            &cfg,
+            &opts,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.tables_total, 1);
+        assert_eq!(report.tables[0].status, SuiteTableStatus::Finding);
+        assert_eq!(report.tables[0].contract_passed, Some(false));
+        let check_rep = report.tables[0].check_report.as_ref().unwrap();
+        assert!(check_rep.baseline_uri.is_some());
+        assert!(!check_rep.drift.is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_suite_defaults_keyless_overridden_by_table_keyless_false() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left_root = tmp.path().join("left");
+        let right_root = tmp.path().join("right");
+
+        write_parquet_table(
+            &left_root.join("events"),
+            "part-0.parquet",
+            &[1, 2],
+            &["a", "b"],
+        );
+        write_parquet_table(
+            &right_root.join("events"),
+            "part-0.parquet",
+            &[1, 2],
+            &["a", "b"],
+        );
+        write_parquet_table(
+            &left_root.join("users"),
+            "part-0.parquet",
+            &[1, 2],
+            &["a", "b"],
+        );
+        write_parquet_table(
+            &right_root.join("users"),
+            "part-0.parquet",
+            &[1, 2],
+            &["a", "c"],
+        );
+
+        let cfg = SuiteConfig::from_toml_str(
+            r#"
+[defaults]
+keyless = true
+
+[[tables]]
+name = "events_keyless"
+path = "events"
+
+[[tables]]
+name = "users_keyed"
+path = "users"
+keyless = false
+key = ["id"]
+"#,
+        )
+        .unwrap();
+
+        let budget = Arc::new(MemoryBudget::default());
+        let opts = SuiteRunOptions {
+            config_path: tmp.path().join("suite.toml"),
+            memory_limit_override: None,
+            strict_override: false,
+            fail_fast: false,
+            write_diff_dir: None,
+            resolved_limit_bytes: budget.total_bytes(),
+            resolved_limit_source: "test".to_owned(),
+            budget,
+        };
+
+        let report = run_suite(
+            left_root.to_str().unwrap(),
+            right_root.to_str().unwrap(),
+            &cfg,
+            &opts,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.tables_total, 2);
+        assert_eq!(report.tables[0].status, SuiteTableStatus::Clean);
+        assert_eq!(report.tables[1].status, SuiteTableStatus::Finding);
+        assert_eq!(report.tables[1].modified, 1);
+    }
+
+    #[tokio::test]
+    async fn run_suite_right_only_table_passing_failing_and_resolved_paths() {
+        assert!(
+            SuiteConfig::from_toml_str(
+                r#"
+[[tables]]
+right_path = "only_right.parquet"
+"#,
+            )
+            .is_err()
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let left_root = tmp.path().join("left");
+        let right_root = tmp.path().join("right");
+        let contracts_dir = tmp.path().join("contracts");
+        std::fs::create_dir_all(&left_root).unwrap();
+        std::fs::create_dir_all(&contracts_dir).unwrap();
+
+        write_parquet_table(&right_root, "ro_pass.parquet", &[1, 2], &["a", "b"]);
+        write_parquet_table(&right_root, "ro_fail.parquet", &[1], &["a"]);
+
+        std::fs::write(
+            contracts_dir.join("ro.toml"),
+            "[table]\nrow_count_min = 2\n",
+        )
+        .unwrap();
+
+        let config_path = tmp.path().join("suite.toml");
+        let cfg = SuiteConfig::from_toml_str(
+            r#"
+[[tables]]
+right_path = "ro_pass.parquet"
+contract = "contracts/ro.toml"
+
+[[tables]]
+name = "ro_fail_named"
+right_path = "ro_fail.parquet"
+contract = "contracts/ro.toml"
+"#,
+        )
+        .unwrap();
+
+        let resolved = cfg.resolved_paths(
+            left_root.to_str().unwrap(),
+            right_root.to_str().unwrap(),
+            &config_path,
+        );
+        assert_eq!(resolved.len(), 4);
+        assert!(
+            resolved
+                .iter()
+                .all(|(p, _)| !p.starts_with(left_root.to_str().unwrap()))
+        );
+
+        let budget = Arc::new(MemoryBudget::default());
+        let opts = SuiteRunOptions {
+            config_path,
+            memory_limit_override: None,
+            strict_override: false,
+            fail_fast: false,
+            write_diff_dir: None,
+            resolved_limit_bytes: budget.total_bytes(),
+            resolved_limit_source: "test".to_owned(),
+            budget,
+        };
+
+        let report = run_suite(
+            left_root.to_str().unwrap(),
+            right_root.to_str().unwrap(),
+            &cfg,
+            &opts,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.tables_total, 2);
+        assert_eq!(report.tables[0].name, "ro_pass.parquet");
+        assert_eq!(report.tables[0].left_uri, "");
+        assert_eq!(report.tables[0].status, SuiteTableStatus::Clean);
+        assert_eq!(report.tables[0].contract_passed, Some(true));
+        assert!(report.tables[0].diff_report.is_none());
+        assert!(report.tables[0].check_report.is_some());
+
+        assert_eq!(report.tables[1].name, "ro_fail_named");
+        assert_eq!(report.tables[1].status, SuiteTableStatus::Finding);
+        assert_eq!(report.tables[1].outcome, ExitOutcome::Finding);
+        assert_eq!(report.tables[1].contract_passed, Some(false));
+        assert!(report.tables[1].diff_report.is_none());
+        assert!(report.tables[1].check_report.is_some());
+    }
+
+    #[tokio::test]
+    async fn run_suite_allow_missing_left_runs_contract_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left_root = tmp.path().join("left");
+        let right_root = tmp.path().join("right");
+        let contracts_dir = tmp.path().join("contracts");
+        std::fs::create_dir_all(&left_root).unwrap();
+        std::fs::create_dir_all(&contracts_dir).unwrap();
+
+        write_parquet_table(&right_root, "new_ok.parquet", &[1, 2], &["a", "b"]);
+        write_parquet_table(&right_root, "new_bad.parquet", &[1], &["a"]);
+
+        std::fs::write(
+            contracts_dir.join("new_tbl.toml"),
+            "[table]\nrow_count_min = 2\nmax_row_count_drop_pct = 5.0\n",
+        )
+        .unwrap();
+
+        let config_path = tmp.path().join("suite.toml");
+        let cfg = SuiteConfig::from_toml_str(
+            r#"
+[[tables]]
+name = "new_ok"
+path = "new_ok.parquet"
+key = ["id"]
+allow_missing = true
+contract = "contracts/new_tbl.toml"
+
+[[tables]]
+name = "new_bad"
+path = "new_bad.parquet"
+key = ["id"]
+allow_missing = true
+contract = "contracts/new_tbl.toml"
+"#,
+        )
+        .unwrap();
+
+        let budget = Arc::new(MemoryBudget::default());
+        let opts = SuiteRunOptions {
+            config_path,
+            memory_limit_override: None,
+            strict_override: false,
+            fail_fast: false,
+            write_diff_dir: None,
+            resolved_limit_bytes: budget.total_bytes(),
+            resolved_limit_source: "test".to_owned(),
+            budget,
+        };
+
+        let report = run_suite(
+            left_root.to_str().unwrap(),
+            right_root.to_str().unwrap(),
+            &cfg,
+            &opts,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.tables_total, 2);
+        assert_eq!(report.tables[0].status, SuiteTableStatus::MissingLeft);
+        assert_eq!(report.tables[0].outcome, ExitOutcome::Clean);
+        assert_eq!(report.tables[0].contract_passed, Some(true));
+        assert!(report.tables[0].check_report.is_some());
+
+        assert_eq!(report.tables[1].status, SuiteTableStatus::Finding);
+        assert_eq!(report.tables[1].outcome, ExitOutcome::Finding);
+        assert_eq!(report.tables[1].contract_passed, Some(false));
+        assert!(report.tables[1].check_report.is_some());
     }
 }

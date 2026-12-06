@@ -412,6 +412,8 @@ struct DiffAccumulator {
     removed: u64,
     modified: u64,
     duplicate_pk_count: u64,
+    left_duplicate_pk_count: u64,
+    right_duplicate_pk_count: u64,
     max_key_multiplicity: u64,
     on_dup: OnDupPolicy,
     sample_limit: usize,
@@ -460,6 +462,8 @@ impl DiffAccumulator {
             removed: 0,
             modified: 0,
             duplicate_pk_count: 0,
+            left_duplicate_pk_count: 0,
+            right_duplicate_pk_count: 0,
             max_key_multiplicity: 0,
             on_dup: opts.on_dup,
             sample_limit: opts.sample_limit,
@@ -492,8 +496,15 @@ impl DiffAccumulator {
                     )));
                 }
                 OnDupPolicy::Warn | OnDupPolicy::Match => {
-                    let excess = left_total.saturating_sub(1) + right_total.saturating_sub(1);
-                    self.duplicate_pk_count = self.duplicate_pk_count.saturating_add(excess as u64);
+                    let left_excess = left_total.saturating_sub(1) as u64;
+                    let right_excess = right_total.saturating_sub(1) as u64;
+                    self.left_duplicate_pk_count =
+                        self.left_duplicate_pk_count.saturating_add(left_excess);
+                    self.right_duplicate_pk_count =
+                        self.right_duplicate_pk_count.saturating_add(right_excess);
+                    self.duplicate_pk_count = self
+                        .duplicate_pk_count
+                        .saturating_add(left_excess.saturating_add(right_excess));
                     self.max_key_multiplicity = self
                         .max_key_multiplicity
                         .max(left_total as u64)
@@ -919,6 +930,8 @@ pub async fn tier2_diff(
             spill_triggered: false,
             l2_spill_triggered: false,
             duplicate_pk_count: 0,
+            left_duplicate_pk_count: 0,
+            right_duplicate_pk_count: 0,
             canonicalized_float_count: 0,
             baseline_hash_only: false,
             schema_diff: report_schema_diff,
@@ -1178,6 +1191,8 @@ pub async fn tier2_diff(
             .await?;
         }
         acc.duplicate_pk_count = 0;
+        acc.left_duplicate_pk_count = 0;
+        acc.right_duplicate_pk_count = 0;
     } else {
         let try_in_mem = !opts.force_spill
             && max_rows > 0
@@ -1455,6 +1470,8 @@ pub async fn tier2_diff(
         spill_triggered,
         l2_spill_triggered,
         duplicate_pk_count: acc.duplicate_pk_count,
+        left_duplicate_pk_count: acc.left_duplicate_pk_count,
+        right_duplicate_pk_count: acc.right_duplicate_pk_count,
         canonicalized_float_count,
         baseline_hash_only: false,
         schema_diff: report_schema_diff,
@@ -1614,6 +1631,8 @@ async fn diff_against_snap(
                 spill_triggered: false,
                 l2_spill_triggered: false,
                 duplicate_pk_count: 0,
+                left_duplicate_pk_count: 0,
+                right_duplicate_pk_count: 0,
                 canonicalized_float_count: 0,
                 baseline_hash_only: true,
                 schema_diff,
@@ -2053,6 +2072,8 @@ async fn diff_against_snap(
         spill_triggered,
         l2_spill_triggered,
         duplicate_pk_count: acc.duplicate_pk_count,
+        left_duplicate_pk_count: acc.left_duplicate_pk_count,
+        right_duplicate_pk_count: acc.right_duplicate_pk_count,
         canonicalized_float_count,
         baseline_hash_only: true,
         schema_diff,
@@ -3166,6 +3187,12 @@ fn run_parallel_bucket_pool(
         acc.duplicate_pk_count = acc
             .duplicate_pk_count
             .saturating_add(local_acc.duplicate_pk_count);
+        acc.left_duplicate_pk_count = acc
+            .left_duplicate_pk_count
+            .saturating_add(local_acc.left_duplicate_pk_count);
+        acc.right_duplicate_pk_count = acc
+            .right_duplicate_pk_count
+            .saturating_add(local_acc.right_duplicate_pk_count);
         acc.max_key_multiplicity = acc.max_key_multiplicity.max(local_acc.max_key_multiplicity);
         for (pk, loc) in std::mem::take(&mut local_acc.added_cands) {
             if acc.added_cands.len() < acc.sample_limit {
@@ -9917,6 +9944,79 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(match_rep.duplicate_pk_count, 2);
+    }
+
+    #[tokio::test]
+    async fn per_side_duplicate_pk_counts_warn_and_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let make_b = |ids: Vec<i64>, vals: Vec<i64>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(Int64Array::from(vals)),
+                ],
+            )
+            .unwrap()
+        };
+
+        let uniq_p = dir.path().join("uniq.parquet");
+        let left_dup_p = dir.path().join("left_dup.parquet");
+        let right_dup_p = dir.path().join("right_dup.parquet");
+
+        write_parquet(&uniq_p, &make_b(vec![1, 2], vec![10, 20]));
+        write_parquet(&left_dup_p, &make_b(vec![1, 1, 2], vec![10, 10, 20]));
+        write_parquet(
+            &right_dup_p,
+            &make_b(vec![1, 2, 2, 2], vec![10, 20, 20, 20]),
+        );
+
+        let src_uniq = open_source(uniq_p.to_str().unwrap()).await.unwrap();
+        let src_left_dup = open_source(left_dup_p.to_str().unwrap()).await.unwrap();
+        let src_right_dup = open_source(right_dup_p.to_str().unwrap()).await.unwrap();
+
+        for policy in [OnDupPolicy::Warn, OnDupPolicy::Match] {
+            let mut opts = DiffOptions::with_budget(Arc::new(MemoryBudget::default()));
+            opts.key_columns = vec!["id".to_owned()];
+            opts.on_dup = policy;
+
+            // Left-only duplicates: left=1, right=0, total=1
+            let left_only = tier2_diff(Some(src_left_dup.as_ref()), src_uniq.as_ref(), &opts)
+                .await
+                .unwrap();
+            assert_eq!(left_only.left_duplicate_pk_count, 1);
+            assert_eq!(left_only.right_duplicate_pk_count, 0);
+            assert_eq!(
+                left_only.duplicate_pk_count,
+                left_only.left_duplicate_pk_count
+            );
+
+            // Right-only duplicates: left=0, right=2, total=2
+            let right_only = tier2_diff(Some(src_uniq.as_ref()), src_right_dup.as_ref(), &opts)
+                .await
+                .unwrap();
+            assert_eq!(right_only.left_duplicate_pk_count, 0);
+            assert_eq!(right_only.right_duplicate_pk_count, 2);
+            assert_eq!(
+                right_only.duplicate_pk_count,
+                right_only.right_duplicate_pk_count
+            );
+
+            // Both-side duplicates: left=1, right=2, total=3
+            let both = tier2_diff(Some(src_left_dup.as_ref()), src_right_dup.as_ref(), &opts)
+                .await
+                .unwrap();
+            assert_eq!(both.left_duplicate_pk_count, 1);
+            assert_eq!(both.right_duplicate_pk_count, 2);
+            assert_eq!(
+                both.duplicate_pk_count,
+                both.left_duplicate_pk_count + both.right_duplicate_pk_count
+            );
+        }
     }
 
     #[tokio::test]

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
@@ -19,7 +20,7 @@ use arrow_array::{
 use arrow_buffer::ArrowNativeType;
 use arrow_schema::{DataType, Schema, TimeUnit};
 use lakediff_core::canonical::{canonical_f32_bits_counted, canonical_f64_bits_counted};
-use lakediff_core::contract::{ColumnContract, Contract};
+use lakediff_core::contract::{ColumnContract, Contract, NumericBound};
 use lakediff_core::drift::{
     CategoricalColumnProfiler, ColumnProfile, DriftStatus, NumericColumnProfiler, TableProfile,
     compute_ndv_drift, compute_numeric_drift,
@@ -44,6 +45,7 @@ use crate::report::{
 pub enum BaselineInput {
     ProfileFile(PathBuf),
     Source(Box<dyn LakeSource>),
+    RowCount { row_count: u64, uri: String },
 }
 
 impl fmt::Debug for BaselineInput {
@@ -51,6 +53,11 @@ impl fmt::Debug for BaselineInput {
         match self {
             Self::ProfileFile(p) => f.debug_tuple("ProfileFile").field(p).finish(),
             Self::Source(s) => f.debug_tuple("Source").field(&s.uri_display()).finish(),
+            Self::RowCount { row_count, uri } => f
+                .debug_struct("RowCount")
+                .field("row_count", row_count)
+                .field("uri", uri)
+                .finish(),
         }
     }
 }
@@ -252,6 +259,12 @@ struct ColumnRuleState {
     seen_in_scan: bool,
 }
 
+struct NullRequiresRuleState {
+    col_name: String,
+    companion_name: String,
+    failed_count: u64,
+}
+
 impl ColumnRuleState {
     fn new(name: String, contract: ColumnContract) -> Result<Self> {
         let regex = contract.compiled_regex()?;
@@ -298,43 +311,19 @@ impl ColumnRuleState {
             || self.contract.exclusive_min.is_some()
             || self.contract.exclusive_max.is_some()
         {
-            let min_bound = self.contract.min;
-            let max_bound = self.contract.max;
-            let ex_min_bound = self.contract.exclusive_min;
-            let ex_max_bound = self.contract.exclusive_max;
-            let mut min_fail = 0u64;
-            let mut max_fail = 0u64;
-            let mut ex_min_fail = 0u64;
-            let mut ex_max_fail = 0u64;
-            let is_num = visit_f64_values(array, |opt_v| {
-                if let Some(v) = opt_v {
-                    if let Some(m) = min_bound
-                        && (v.is_nan() || v < m)
-                    {
-                        min_fail += 1;
-                    }
-                    if let Some(m) = max_bound
-                        && (v.is_nan() || v > m)
-                    {
-                        max_fail += 1;
-                    }
-                    if let Some(m) = ex_min_bound
-                        && (v.is_nan() || v <= m)
-                    {
-                        ex_min_fail += 1;
-                    }
-                    if let Some(m) = ex_max_bound
-                        && (v.is_nan() || v >= m)
-                    {
-                        ex_max_fail += 1;
-                    }
-                }
-            });
+            let bounds = NumericBounds {
+                min: self.contract.min,
+                max: self.contract.max,
+                exclusive_min: self.contract.exclusive_min,
+                exclusive_max: self.contract.exclusive_max,
+            };
+            let mut fails = [0u64; 4];
+            let is_num = check_numeric_bounds(array, &bounds, &mut fails);
             if is_num {
-                self.min_failures += min_fail;
-                self.max_failures += max_fail;
-                self.exclusive_min_failures += ex_min_fail;
-                self.exclusive_max_failures += ex_max_fail;
+                self.min_failures += fails[0];
+                self.max_failures += fails[1];
+                self.exclusive_min_failures += fails[2];
+                self.exclusive_max_failures += fails[3];
             } else {
                 self.non_numeric_error = true;
             }
@@ -873,7 +862,7 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
         None => (None, Vec::new()),
     };
 
-    let (baseline_profile, baseline_uri) = match &opts.baseline {
+    let (baseline_profile, baseline_row_count, baseline_uri) = match &opts.baseline {
         Some(BaselineInput::ProfileFile(path)) => {
             let content = std::fs::read_to_string(path)?;
             let profile: TableProfile = serde_json::from_str(&content).map_err(|err| {
@@ -882,7 +871,7 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
                     path.display()
                 ))
             })?;
-            (Some(profile), Some(path.display().to_string()))
+            (Some(profile), None, Some(path.display().to_string()))
         }
         Some(BaselineInput::Source(base_src)) => {
             let profile = profile_source(
@@ -891,9 +880,12 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
                 &opts.vector_columns,
             )
             .await?;
-            (Some(profile), Some(base_src.uri_display().to_owned()))
+            (Some(profile), None, Some(base_src.uri_display().to_owned()))
         }
-        None => (None, None),
+        Some(BaselineInput::RowCount { row_count, uri }) => {
+            (None, Some(*row_count), Some(uri.clone()))
+        }
+        None => (None, None, None),
     };
 
     let meta = source.snapshot_meta().await?;
@@ -915,9 +907,15 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
         } else {
             let mut seen = HashSet::new();
             let mut cols = Vec::new();
-            for col_name in c.columns.keys() {
+            for (col_name, col_contract) in &c.columns {
                 if existing_cols.contains(col_name.as_str()) && seen.insert(col_name.clone()) {
                     cols.push(col_name.clone());
+                }
+                if let Some(companion) = &col_contract.null_requires_non_null
+                    && existing_cols.contains(companion.as_str())
+                    && seen.insert(companion.clone())
+                {
+                    cols.push(companion.clone());
                 }
             }
             for group in &c.table.composite_unique {
@@ -961,14 +959,30 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
 
     // Prepare column rule states & unique trackers.
     let mut col_rules: Vec<ColumnRuleState> = Vec::new();
+    let mut null_requires_rules: Vec<NullRequiresRuleState> = Vec::new();
     let mut unique_targets: Vec<UniqueTarget> = Vec::new();
     let mut missing_contract_cols: Vec<String> = Vec::new();
 
     if let Some(c) = &contract {
         for (col_name, col_contract) in &c.columns {
             if !existing_cols.is_empty() && !existing_cols.contains(col_name.as_str()) {
-                missing_contract_cols.push(col_name.clone());
+                if !missing_contract_cols.contains(col_name) {
+                    missing_contract_cols.push(col_name.clone());
+                }
                 continue;
+            }
+            if let Some(ref companion) = col_contract.null_requires_non_null {
+                if !existing_cols.is_empty() && !existing_cols.contains(companion.as_str()) {
+                    if !missing_contract_cols.contains(companion) {
+                        missing_contract_cols.push(companion.clone());
+                    }
+                } else {
+                    null_requires_rules.push(NullRequiresRuleState {
+                        col_name: col_name.clone(),
+                        companion_name: companion.clone(),
+                        failed_count: 0,
+                    });
+                }
             }
             if col_contract.unique {
                 let precheck = tier0_unique_precheck(&meta, col_name);
@@ -1071,6 +1085,25 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
             for rule_state in &mut col_rules {
                 if let Some(&col_idx) = name_to_idx.get(rule_state.name.as_str()) {
                     rule_state.process_array(batch.column(col_idx).as_ref());
+                }
+            }
+
+            for nr_state in &mut null_requires_rules {
+                if let (Some(&col_idx), Some(&comp_idx)) = (
+                    name_to_idx.get(nr_state.col_name.as_str()),
+                    name_to_idx.get(nr_state.companion_name.as_str()),
+                ) {
+                    let col_arr = batch.column(col_idx).as_ref();
+                    if col_arr.null_count() > 0 {
+                        let comp_arr = batch.column(comp_idx).as_ref();
+                        for i in 0..batch.num_rows() {
+                            if col_arr.is_null(i)
+                                && (comp_arr.is_null(i) || is_blank_string_at(comp_arr, i))
+                            {
+                                nr_state.failed_count += 1;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1194,10 +1227,13 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
         }
 
         if let Some(max_drop_pct) = c.table.max_row_count_drop_pct
-            && let Some(base) = &baseline_profile
+            && let Some(base_rows) = baseline_profile
+                .as_ref()
+                .map(|p| p.row_count)
+                .or(baseline_row_count)
         {
-            let drop_pct = if base.row_count > 0 && total_rows < base.row_count {
-                ((base.row_count - total_rows) as f64 / base.row_count as f64) * 100.0
+            let drop_pct = if base_rows > 0 && total_rows < base_rows {
+                ((base_rows - total_rows) as f64 / base_rows as f64) * 100.0
             } else {
                 0.0
             };
@@ -1210,8 +1246,7 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
                 passed,
                 if passed { 0 } else { 1 },
                 format!(
-                    "row_count drop={drop_pct:.2}% (baseline={}, current={total_rows}, max={max_drop_pct:.2}%)",
-                    base.row_count
+                    "row_count drop={drop_pct:.2}% (baseline={base_rows}, current={total_rows}, max={max_drop_pct:.2}%)"
                 ),
             );
         }
@@ -1454,6 +1489,22 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
                 ),
             );
         }
+    }
+
+    for nr_state in null_requires_rules {
+        let passed = nr_state.failed_count == 0;
+        push_rule_and_finding(
+            &mut rules,
+            &mut findings,
+            "contract.null_requires_non_null",
+            Some(nr_state.col_name.clone()),
+            passed,
+            nr_state.failed_count,
+            format!(
+                "{} rows have null `{}` without non-null/non-blank `{}`",
+                nr_state.failed_count, nr_state.col_name, nr_state.companion_name
+            ),
+        );
     }
 
     // Finalize unique trackers.
@@ -2188,6 +2239,329 @@ fn evaluate_stitching_drift(
         active_cells: report.active_cells,
         reason: report.reason,
     }
+}
+
+struct NumericBounds {
+    min: Option<NumericBound>,
+    max: Option<NumericBound>,
+    exclusive_min: Option<NumericBound>,
+    exclusive_max: Option<NumericBound>,
+}
+
+#[inline]
+fn eval_bound_flags(
+    bounds: &NumericBounds,
+    cmp: impl Fn(&NumericBound) -> Option<Ordering>,
+) -> [bool; 4] {
+    [
+        bounds
+            .min
+            .as_ref()
+            .is_some_and(|b| matches!(cmp(b), Some(Ordering::Less) | None)),
+        bounds
+            .max
+            .as_ref()
+            .is_some_and(|b| matches!(cmp(b), Some(Ordering::Greater) | None)),
+        bounds
+            .exclusive_min
+            .as_ref()
+            .is_some_and(|b| matches!(cmp(b), Some(Ordering::Less | Ordering::Equal) | None)),
+        bounds
+            .exclusive_max
+            .as_ref()
+            .is_some_and(|b| matches!(cmp(b), Some(Ordering::Greater | Ordering::Equal) | None)),
+    ]
+}
+
+#[inline]
+fn add_bound_flags(fails: &mut [u64; 4], flags: [bool; 4], count: u64) {
+    for (f, flag) in fails.iter_mut().zip(flags) {
+        if flag {
+            *f += count;
+        }
+    }
+}
+
+fn check_numeric_bounds(array: &dyn Array, bounds: &NumericBounds, fails: &mut [u64; 4]) -> bool {
+    check_numeric_bounds_inner(array, bounds, &mut |opt_flags, count| {
+        if let Some(flags) = opt_flags {
+            add_bound_flags(fails, flags, count);
+        }
+    })
+}
+
+fn check_numeric_bounds_inner(
+    array: &dyn Array,
+    bounds: &NumericBounds,
+    on_elem: &mut dyn FnMut(Option<[bool; 4]>, u64),
+) -> bool {
+    match array.data_type() {
+        DataType::Int8 => check_prim_int_bounds::<Int8Type>(array, bounds, on_elem),
+        DataType::Int16 => check_prim_int_bounds::<Int16Type>(array, bounds, on_elem),
+        DataType::Int32 => check_prim_int_bounds::<Int32Type>(array, bounds, on_elem),
+        DataType::Int64 => check_prim_int_bounds::<Int64Type>(array, bounds, on_elem),
+        DataType::UInt8 => check_prim_int_bounds::<UInt8Type>(array, bounds, on_elem),
+        DataType::UInt16 => check_prim_int_bounds::<UInt16Type>(array, bounds, on_elem),
+        DataType::UInt32 => check_prim_int_bounds::<UInt32Type>(array, bounds, on_elem),
+        DataType::UInt64 => check_prim_int_bounds::<UInt64Type>(array, bounds, on_elem),
+        DataType::Float16 => {
+            let Some(arr) = array.as_any().downcast_ref::<Float16Array>() else {
+                return false;
+            };
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    on_elem(None, 1);
+                } else {
+                    let v = f64::from(arr.value(i).to_f32());
+                    on_elem(Some(eval_bound_flags(bounds, |b| b.cmp_f64(v))), 1);
+                }
+            }
+            true
+        }
+        DataType::Float32 => {
+            let Some(arr) = array.as_any().downcast_ref::<Float32Array>() else {
+                return false;
+            };
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    on_elem(None, 1);
+                } else {
+                    let v = f64::from(arr.value(i));
+                    on_elem(Some(eval_bound_flags(bounds, |b| b.cmp_f64(v))), 1);
+                }
+            }
+            true
+        }
+        DataType::Float64 => {
+            let Some(arr) = array.as_any().downcast_ref::<Float64Array>() else {
+                return false;
+            };
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    on_elem(None, 1);
+                } else {
+                    let v = arr.value(i);
+                    on_elem(Some(eval_bound_flags(bounds, |b| b.cmp_f64(v))), 1);
+                }
+            }
+            true
+        }
+        DataType::Decimal32(_, scale) => {
+            let Some(arr) = array.as_any().downcast_ref::<Decimal32Array>() else {
+                return false;
+            };
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    on_elem(None, 1);
+                } else {
+                    let v = i128::from(arr.value(i));
+                    on_elem(
+                        Some(eval_bound_flags(bounds, |b| b.cmp_decimal128(v, *scale))),
+                        1,
+                    );
+                }
+            }
+            true
+        }
+        DataType::Decimal64(_, scale) => {
+            let Some(arr) = array.as_any().downcast_ref::<Decimal64Array>() else {
+                return false;
+            };
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    on_elem(None, 1);
+                } else {
+                    let v = i128::from(arr.value(i));
+                    on_elem(
+                        Some(eval_bound_flags(bounds, |b| b.cmp_decimal128(v, *scale))),
+                        1,
+                    );
+                }
+            }
+            true
+        }
+        DataType::Decimal128(_, scale) => {
+            let Some(arr) = array.as_any().downcast_ref::<Decimal128Array>() else {
+                return false;
+            };
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    on_elem(None, 1);
+                } else {
+                    let v = arr.value(i);
+                    on_elem(
+                        Some(eval_bound_flags(bounds, |b| b.cmp_decimal128(v, *scale))),
+                        1,
+                    );
+                }
+            }
+            true
+        }
+        DataType::Decimal256(_, scale) => {
+            let Some(arr) = array.as_any().downcast_ref::<Decimal256Array>() else {
+                return false;
+            };
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    on_elem(None, 1);
+                } else {
+                    let s = arr.value(i).to_string();
+                    on_elem(
+                        Some(eval_bound_flags(bounds, |b| b.cmp_decimal256(&s, *scale))),
+                        1,
+                    );
+                }
+            }
+            true
+        }
+        DataType::Dictionary(key_dt, _) => match key_dt.as_ref() {
+            DataType::Int8 => check_dict_bounds::<Int8Type>(array, bounds, on_elem),
+            DataType::Int16 => check_dict_bounds::<Int16Type>(array, bounds, on_elem),
+            DataType::Int32 => check_dict_bounds::<Int32Type>(array, bounds, on_elem),
+            DataType::Int64 => check_dict_bounds::<Int64Type>(array, bounds, on_elem),
+            DataType::UInt8 => check_dict_bounds::<UInt8Type>(array, bounds, on_elem),
+            DataType::UInt16 => check_dict_bounds::<UInt16Type>(array, bounds, on_elem),
+            DataType::UInt32 => check_dict_bounds::<UInt32Type>(array, bounds, on_elem),
+            DataType::UInt64 => check_dict_bounds::<UInt64Type>(array, bounds, on_elem),
+            _ => false,
+        },
+        DataType::RunEndEncoded(re_field, _) => match re_field.data_type() {
+            DataType::Int16 => check_ree_bounds::<Int16Type>(array, bounds, on_elem),
+            DataType::Int32 => check_ree_bounds::<Int32Type>(array, bounds, on_elem),
+            DataType::Int64 => check_ree_bounds::<Int64Type>(array, bounds, on_elem),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn check_prim_int_bounds<T: arrow_array::types::ArrowPrimitiveType>(
+    array: &dyn Array,
+    bounds: &NumericBounds,
+    on_elem: &mut dyn FnMut(Option<[bool; 4]>, u64),
+) -> bool
+where
+    T::Native: Into<i128>,
+{
+    let Some(arr) = array
+        .as_any()
+        .downcast_ref::<arrow_array::PrimitiveArray<T>>()
+    else {
+        return false;
+    };
+    for i in 0..arr.len() {
+        if arr.is_null(i) {
+            on_elem(None, 1);
+        } else {
+            let v: i128 = arr.value(i).into();
+            on_elem(Some(eval_bound_flags(bounds, |b| b.cmp_i128(v))), 1);
+        }
+    }
+    true
+}
+
+fn check_dict_bounds<K: ArrowDictionaryKeyType>(
+    array: &dyn Array,
+    bounds: &NumericBounds,
+    on_elem: &mut dyn FnMut(Option<[bool; 4]>, u64),
+) -> bool {
+    let Some(dict) = array.as_any().downcast_ref::<DictionaryArray<K>>() else {
+        return false;
+    };
+    let mut dict_flags = Vec::with_capacity(dict.values().len());
+    if !check_numeric_bounds_inner(dict.values().as_ref(), bounds, &mut |flags, count| {
+        for _ in 0..count {
+            dict_flags.push(flags);
+        }
+    }) {
+        return false;
+    }
+    let keys = dict.keys();
+    for i in 0..dict.len() {
+        if dict.is_null(i) {
+            on_elem(None, 1);
+        } else {
+            let k = keys.value(i).as_usize();
+            on_elem(dict_flags.get(k).copied().flatten(), 1);
+        }
+    }
+    true
+}
+
+fn check_ree_bounds<R: RunEndIndexType>(
+    array: &dyn Array,
+    bounds: &NumericBounds,
+    on_elem: &mut dyn FnMut(Option<[bool; 4]>, u64),
+) -> bool {
+    let Some(run) = array.as_any().downcast_ref::<RunArray<R>>() else {
+        return false;
+    };
+    let mut run_flags = Vec::with_capacity(run.values().len());
+    if !check_numeric_bounds_inner(run.values().as_ref(), bounds, &mut |flags, count| {
+        for _ in 0..count {
+            run_flags.push(flags);
+        }
+    }) {
+        return false;
+    }
+    let run_ends = run.run_ends();
+    let logical_offset = run_ends.offset();
+    let logical_end = logical_offset + run_ends.len();
+    let mut prev_end = 0usize;
+    for (r, &re) in run_ends.values().iter().enumerate() {
+        let re_usize = re.as_usize();
+        if re_usize > logical_offset && prev_end < logical_end {
+            let start = prev_end.max(logical_offset);
+            let end = re_usize.min(logical_end);
+            let count = (end - start) as u64;
+            on_elem(run_flags.get(r).copied().flatten(), count);
+        }
+        prev_end = re_usize;
+        if prev_end >= logical_end {
+            break;
+        }
+    }
+    true
+}
+
+fn is_blank_string_at(array: &dyn Array, idx: usize) -> bool {
+    match array.data_type() {
+        DataType::Utf8 => array
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .is_some_and(|a| !a.is_null(idx) && a.value(idx).trim().is_empty()),
+        DataType::LargeUtf8 => array
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .is_some_and(|a| !a.is_null(idx) && a.value(idx).trim().is_empty()),
+        DataType::Utf8View => array
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .is_some_and(|a| !a.is_null(idx) && a.value(idx).trim().is_empty()),
+        DataType::Dictionary(key_dt, _) => match key_dt.as_ref() {
+            DataType::Int8 => is_blank_dict_at::<Int8Type>(array, idx),
+            DataType::Int16 => is_blank_dict_at::<Int16Type>(array, idx),
+            DataType::Int32 => is_blank_dict_at::<Int32Type>(array, idx),
+            DataType::Int64 => is_blank_dict_at::<Int64Type>(array, idx),
+            DataType::UInt8 => is_blank_dict_at::<UInt8Type>(array, idx),
+            DataType::UInt16 => is_blank_dict_at::<UInt16Type>(array, idx),
+            DataType::UInt32 => is_blank_dict_at::<UInt32Type>(array, idx),
+            DataType::UInt64 => is_blank_dict_at::<UInt64Type>(array, idx),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_blank_dict_at<K: ArrowDictionaryKeyType>(array: &dyn Array, idx: usize) -> bool {
+    let Some(dict) = array.as_any().downcast_ref::<DictionaryArray<K>>() else {
+        return false;
+    };
+    if dict.is_null(idx) {
+        return false;
+    }
+    let key = dict.keys().value(idx).as_usize();
+    is_blank_string_at(dict.values().as_ref(), key)
 }
 
 fn visit_f64_values(array: &dyn Array, mut f: impl FnMut(Option<f64>)) -> bool {
@@ -3997,5 +4371,211 @@ forbid_values = ["-999", "UNKNOWN"]
         let forbid_rule = by_id[&("contract.forbid_values", Some("code"))];
         assert!(!forbid_rule.passed);
         assert_eq!(forbid_rule.failed_count, 2);
+    }
+
+    #[tokio::test]
+    async fn null_requires_non_null_passes_fails_and_missing_companion() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("data.parquet");
+        let pass_contract = dir.path().join("pass.toml");
+        let fail_contract = dir.path().join("fail.toml");
+        let missing_contract = dir.path().join("missing.toml");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("alt_id", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![Some(1), None, None, None])),
+                Arc::new(StringArray::from(vec![None, Some("ok"), None, Some("   ")])),
+            ],
+        )
+        .unwrap();
+        write_parquet(&data_path, &batch);
+
+        // Passing table where null id always has non-blank alt_id
+        let pass_data_path = dir.path().join("pass_data.parquet");
+        let pass_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("alt_id", DataType::Utf8, true),
+        ]));
+        let pass_batch = RecordBatch::try_new(
+            pass_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![Some(1), None])),
+                Arc::new(StringArray::from(vec![None, Some("ok")])),
+            ],
+        )
+        .unwrap();
+        write_parquet(&pass_data_path, &pass_batch);
+
+        std::fs::write(
+            &pass_contract,
+            "[columns.id]\nnull_requires_non_null = \"alt_id\"\n",
+        )
+        .unwrap();
+        let src_pass = open_source(pass_data_path.to_str().unwrap()).await.unwrap();
+        let report_pass = check(
+            src_pass.as_ref(),
+            &CheckOptions {
+                contract_path: Some(pass_contract),
+                contract_object: None,
+                baseline: None,
+                save_profile: None,
+                budget: Arc::new(MemoryBudget::default()),
+                vector_columns: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report_pass.outcome, ExitOutcome::Clean);
+        let nr_pass = report_pass
+            .rules
+            .iter()
+            .find(|r| r.rule_id == "contract.null_requires_non_null")
+            .unwrap();
+        assert!(nr_pass.passed);
+        assert_eq!(nr_pass.failed_count, 0);
+
+        std::fs::write(
+            &fail_contract,
+            "[columns.id]\nnull_requires_non_null = \"alt_id\"\n",
+        )
+        .unwrap();
+        let src_fail = open_source(data_path.to_str().unwrap()).await.unwrap();
+        let report_fail = check(
+            src_fail.as_ref(),
+            &CheckOptions {
+                contract_path: Some(fail_contract),
+                contract_object: None,
+                baseline: None,
+                save_profile: None,
+                budget: Arc::new(MemoryBudget::default()),
+                vector_columns: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report_fail.outcome, ExitOutcome::Finding);
+        let nr_fail = report_fail
+            .rules
+            .iter()
+            .find(|r| r.rule_id == "contract.null_requires_non_null")
+            .unwrap();
+        assert!(!nr_fail.passed);
+        assert_eq!(nr_fail.failed_count, 2); // null+null and null+"   "
+
+        std::fs::write(
+            &missing_contract,
+            "[columns.id]\nnull_requires_non_null = \"nonexistent\"\n",
+        )
+        .unwrap();
+        let report_missing = check(
+            src_fail.as_ref(),
+            &CheckOptions {
+                contract_path: Some(missing_contract),
+                contract_object: None,
+                baseline: None,
+                save_profile: None,
+                budget: Arc::new(MemoryBudget::default()),
+                vector_columns: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report_missing.outcome, ExitOutcome::Finding);
+        assert!(report_missing.rules.iter().any(|r| {
+            r.rule_id == "contract.missing_column"
+                && r.column.as_deref() == Some("nonexistent")
+                && !r.passed
+        }));
+    }
+
+    #[tokio::test]
+    async fn exact_numeric_bounds_int64_uint64_decimal128_and_nan() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("exact.parquet");
+        let contract_path = dir.path().join("exact.toml");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("i64_col", DataType::Int64, false),
+            Field::new("u64_col", DataType::UInt64, false),
+            Field::new("dec_col", DataType::Decimal128(38, 18), false),
+            Field::new("f64_col", DataType::Float64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    9_007_199_254_740_992_i64,
+                    9_007_199_254_740_993_i64,
+                    9_007_199_254_740_993_i64,
+                ])),
+                Arc::new(arrow_array::UInt64Array::from(vec![
+                    9_007_199_254_740_992_u64,
+                    9_007_199_254_740_993_u64,
+                    9_007_199_254_740_992_u64,
+                ])),
+                Arc::new(
+                    Decimal128Array::from(vec![-1_i128, 0_i128, 1_i128])
+                        .with_precision_and_scale(38, 18)
+                        .unwrap(),
+                ),
+                Arc::new(Float64Array::from(vec![1.0, f64::NAN, 2.0])),
+            ],
+        )
+        .unwrap();
+        write_parquet(&data_path, &batch);
+
+        std::fs::write(
+            &contract_path,
+            r#"
+[columns.i64_col]
+min = 9007199254740993
+
+[columns.u64_col]
+max = 9007199254740992
+
+[columns.dec_col]
+exclusive_min = 0.0
+max = "0.000000000000000001"
+
+[columns.f64_col]
+min = 0.0
+"#,
+        )
+        .unwrap();
+
+        let src = open_source(data_path.to_str().unwrap()).await.unwrap();
+        let report = check(
+            src.as_ref(),
+            &CheckOptions {
+                contract_path: Some(contract_path),
+                contract_object: None,
+                baseline: None,
+                save_profile: None,
+                budget: Arc::new(MemoryBudget::default()),
+                vector_columns: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let by_id: HashMap<(&str, Option<&str>), &RuleResult> = report
+            .rules
+            .iter()
+            .map(|r| ((r.rule_id.as_str(), r.column.as_deref()), r))
+            .collect();
+
+        assert_eq!(by_id[&("contract.min", Some("i64_col"))].failed_count, 1);
+        assert_eq!(by_id[&("contract.max", Some("u64_col"))].failed_count, 1);
+        assert_eq!(
+            by_id[&("contract.exclusive_min", Some("dec_col"))].failed_count,
+            2
+        );
+        assert!(by_id[&("contract.max", Some("dec_col"))].passed);
+        assert_eq!(by_id[&("contract.min", Some("f64_col"))].failed_count, 1);
     }
 }

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.1
+
+- Wired baseline row-count (`BaselineInput::RowCount`, zero extra RSS/scan) and full drift/schema baseline (`BaselineInput::Source`) into `lakediff suite` contract checks so `max_row_count_drop_pct`, `max_psi`, `max_w1_sigma`, and `max_ndv_change_pct` evaluate properly against the left source.
+- Added right-only `[[tables]]` contract checks, `MissingLeft` with `allow_missing = true` contract evaluation, and `Option<bool>` `keyless` inheritance so per-table `keyless = false` can override `defaults.keyless = true`.
+- Split `duplicate_pk_count` in `DiffReport` into `left_duplicate_pk_count` and `right_duplicate_pk_count` while preserving `duplicate_pk_count` as their sum.
+- Added `null_requires_non_null` cross-column contract rule and exact `NumericBound` comparisons for `Int64`/`UInt64` (> 2^53) and `Decimal32`/`64`/`128`/`256` without `f64` precision loss.
+- Switched `.github/workflows/release.yml` to publish non-draft releases (`draft: false`) with `SHA256SUMS.txt`.
+
 ## 0.6.0
 
 - Added Delta Lake `O(Δ)` source via `delta_kernel 0.31.0` (`delta://` URIs and `_delta_log` auto-detection, Deletion Vectors, V2 checkpoints + sidecars, strict `columnMapping` `name`/`id` binding, and fail-closed `readerFeatures` & corrupt JSON handling).

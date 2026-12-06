@@ -1,6 +1,7 @@
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 
-use crate::contract::{ColumnContract, Contract};
+use crate::contract::{ColumnContract, Contract, NumericBound};
 use crate::error::{LakeDiffError, Result};
 
 const MAX_YAML_DEPTH: usize = 64;
@@ -59,6 +60,14 @@ impl YamlValue {
         match self {
             Self::Int(i) => Some(*i as f64),
             Self::Float(f) => Some(*f),
+            _ => None,
+        }
+    }
+
+    fn as_numeric_bound(&self) -> Option<NumericBound> {
+        match self {
+            Self::Int(i) => Some(NumericBound::Int(*i)),
+            Self::Float(f) => Some(NumericBound::Float(*f)),
             _ => None,
         }
     }
@@ -1446,13 +1455,13 @@ fn translate_logical_type_options(
         )));
     };
 
-    let apply_bound = |bound_val: Option<f64>,
+    let apply_bound = |bound_val: Option<NumericBound>,
                        ex_val: Option<&YamlValue>,
                        bound_key: &str,
                        ex_key: &str,
                        is_lower: bool,
-                       inclusive_out: &mut Option<f64>,
-                       exclusive_out: &mut Option<f64>,
+                       inclusive_out: &mut Option<NumericBound>,
+                       exclusive_out: &mut Option<NumericBound>,
                        diagnostics: &mut Vec<OdcsDiagnostic>| {
         match ex_val {
             Some(YamlValue::Bool(true)) => {
@@ -1471,9 +1480,14 @@ fn translate_logical_type_options(
                 }
             }
             Some(num_val) => {
-                if let Some(m) = num_val.as_f64() {
-                    let keep_inclusive =
-                        bound_val.is_some_and(|incl| if is_lower { incl > m } else { incl < m });
+                if let Some(m) = num_val.as_numeric_bound() {
+                    let keep_inclusive = bound_val.is_some_and(|incl| {
+                        if is_lower {
+                            incl.partial_cmp_bound(&m) == Some(Ordering::Greater)
+                        } else {
+                            incl.partial_cmp_bound(&m) == Some(Ordering::Less)
+                        }
+                    });
                     if keep_inclusive {
                         *inclusive_out = bound_val;
                     } else {
@@ -1490,7 +1504,7 @@ fn translate_logical_type_options(
     };
 
     apply_bound(
-        val.get("minimum").and_then(YamlValue::as_f64),
+        val.get("minimum").and_then(YamlValue::as_numeric_bound),
         val.get("exclusiveMinimum"),
         "minimum",
         "exclusiveMinimum",
@@ -1500,7 +1514,7 @@ fn translate_logical_type_options(
         diagnostics,
     );
     apply_bound(
-        val.get("maximum").and_then(YamlValue::as_f64),
+        val.get("maximum").and_then(YamlValue::as_numeric_bound),
         val.get("exclusiveMaximum"),
         "maximum",
         "exclusiveMaximum",
@@ -2039,10 +2053,22 @@ schema:
             ]
         );
         assert_eq!(contract.columns["amount"].min, None);
-        assert_eq!(contract.columns["amount"].exclusive_min, Some(0.0));
-        assert_eq!(contract.columns["amount"].max, Some(1000.0));
-        assert_eq!(contract.columns["discount"].exclusive_min, Some(0.0));
-        assert_eq!(contract.columns["discount"].exclusive_max, Some(100.0));
+        assert_eq!(
+            contract.columns["amount"].exclusive_min,
+            Some(NumericBound::Int(0))
+        );
+        assert_eq!(
+            contract.columns["amount"].max,
+            Some(NumericBound::Int(1000))
+        );
+        assert_eq!(
+            contract.columns["discount"].exclusive_min,
+            Some(NumericBound::Int(0))
+        );
+        assert_eq!(
+            contract.columns["discount"].exclusive_max,
+            Some(NumericBound::Int(100))
+        );
         assert_eq!(contract.columns["status"].max_null_rate, Some(0.025));
         assert_eq!(
             contract.columns["status"].allowed_values,
@@ -2118,7 +2144,7 @@ schema:
         let (contract, diags) = parse_odcs_yaml_str(yaml, Some("orders")).unwrap();
         assert!(contract.columns["id"].not_null);
         assert!(contract.columns["id"].unique);
-        assert_eq!(contract.columns["score"].min, Some(10.0));
+        assert_eq!(contract.columns["score"].min, Some(NumericBound::Int(10)));
         assert_eq!(contract.columns["score"].exclusive_min, None);
         assert!(diags.iter().any(|d| d.path.contains("mustBeGreaterThan")));
 

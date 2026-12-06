@@ -743,6 +743,8 @@ mod tests {
             spill_triggered: false,
             l2_spill_triggered: false,
             duplicate_pk_count: 0,
+            left_duplicate_pk_count: 0,
+            right_duplicate_pk_count: 0,
             canonicalized_float_count: 0,
             baseline_hash_only: false,
             schema_diff: SchemaDiff {

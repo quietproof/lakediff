@@ -390,6 +390,10 @@ pub struct DiffReport {
     pub spill_triggered: bool,
     pub l2_spill_triggered: bool,
     pub duplicate_pk_count: u64,
+    #[serde(default)]
+    pub left_duplicate_pk_count: u64,
+    #[serde(default)]
+    pub right_duplicate_pk_count: u64,
     pub canonicalized_float_count: u64,
     pub baseline_hash_only: bool,
     pub schema_diff: SchemaDiff,

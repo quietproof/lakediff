@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "lakediff"
-version = "0.6.0"
+version = "0.6.1"
 description = "Pure-Rust, bounded-RAM lakehouse diff, contract, drift, and AI-dataset verification CLI"
 readme = "../../README.md"
 license = { text = "Apache-2.0 OR MIT" }
