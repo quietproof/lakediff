@@ -234,9 +234,37 @@ async fn dirty_keys_identical_in_memory_vs_forced_spill_and_ndjson() {
         keys_by_mode.push(lines);
     }
     assert_eq!(keys_by_mode[0], keys_by_mode[1]);
+    // The exact key set, derived from the generator rule (not from lakediff): every id appears
+    // once with the right kind, so a substituted or duplicated key cannot hide behind the count.
+    let mut expected: Vec<(i64, String, Option<Vec<String>>)> = (0..n)
+        .filter_map(|i| match i % 5 {
+            0 => Some((i, "removed".to_owned(), None)),
+            1 => Some((i, "modified".to_owned(), Some(vec!["v".to_owned()]))),
+            _ => None,
+        })
+        .chain((n..n + 100).map(|i| (i, "added".to_owned(), None)))
+        .collect();
+    expected.sort();
+    let mut got: Vec<(i64, String, Option<Vec<String>>)> = keys_by_mode[0]
+        .iter()
+        .map(|line| {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            let cols = v["changed_columns"].as_array().map(|a| {
+                a.iter()
+                    .map(|c| c.as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            });
+            (
+                v["id"].as_i64().unwrap(),
+                v["change_kind"].as_str().unwrap().to_owned(),
+                cols,
+            )
+        })
+        .collect();
+    got.sort();
     assert!(
-        keys_by_mode[0]
-            .contains(&r#"{"id":1,"change_kind":"modified","changed_columns":["v"]}"#.to_owned())
+        got == expected,
+        "dirty-key set differs from the generator rule"
     );
 }
 
@@ -1042,4 +1070,69 @@ async fn duplicate_stats_are_per_side_and_identical_across_spill() {
         );
     }
     assert!(rendered.windows(2).all(|w| w[0] == w[1]));
+}
+
+#[tokio::test]
+async fn suite_masks_redacted_columns_in_diff_samples_and_keeps_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let mk = |secret: &[&str], plain: &[i64]| {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("secret", DataType::Utf8, false),
+            Field::new("plain", DataType::Int64, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(secret.to_vec())),
+                Arc::new(Int64Array::from(plain.to_vec())),
+            ],
+        )
+        .unwrap()
+    };
+    let (left, right) = (dir.path().join("left"), dir.path().join("right"));
+    write_batch(
+        &left.join("t").join("p.parquet"),
+        &mk(&["s3cr3t-old", "same"], &[10, 20]),
+        None,
+    );
+    write_batch(
+        &right.join("t").join("p.parquet"),
+        &mk(&["s3cr3t-new", "same"], &[11, 20]),
+        None,
+    );
+    let contract = dir.path().join("c.toml");
+    fs::write(&contract, "[columns.secret]\nredact_samples = true\n").unwrap();
+    let cfg_path = dir.path().join("suite.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[[tables]]\nname = \"t\"\npath = \"t\"\nkey = [\"id\"]\ncontract = '{}'\n",
+            contract.display()
+        ),
+    )
+    .unwrap();
+    let cfg = SuiteConfig::from_file(&cfg_path).unwrap();
+    let rep = run_suite(
+        left.to_str().unwrap(),
+        right.to_str().unwrap(),
+        &cfg,
+        &suite_opts(&cfg_path, 256),
+    )
+    .await
+    .unwrap();
+    let json = serde_json::to_string(&rep).unwrap();
+    assert!(!json.contains("s3cr3t"), "redacted values leaked: {json}");
+    let diff = rep.tables[0].diff_report.as_ref().unwrap();
+    let sample = diff.samples.iter().find(|s| s.key == "1").unwrap();
+    assert_eq!(
+        sample.changed_columns.get("secret"),
+        Some(&("<redacted>".to_owned(), "<redacted>".to_owned()))
+    );
+    // Positive control: unredacted columns keep their real values.
+    assert_eq!(
+        sample.changed_columns.get("plain"),
+        Some(&("10".to_owned(), "11".to_owned()))
+    );
 }
