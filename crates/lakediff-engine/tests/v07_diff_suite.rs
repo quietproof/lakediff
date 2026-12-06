@@ -912,3 +912,134 @@ async fn skip_if_same_inputs_does_not_equate_a_hive_directory_with_its_file_list
         "the directory adds a `region` column the file list lacks"
     );
 }
+
+#[tokio::test]
+async fn dirty_keys_respect_float_tolerance_per_column() {
+    use arrow_array::Float64Array;
+    let dir = tempfile::tempdir().unwrap();
+    let mk = |f: Vec<f64>, s: Vec<&str>| {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("f", DataType::Float64, false),
+            Field::new("s", DataType::Utf8, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(Float64Array::from(f)),
+                Arc::new(StringArray::from(s)),
+            ],
+        )
+        .unwrap()
+    };
+    let left = dir.path().join("l.parquet");
+    let right = dir.path().join("r.parquet");
+    write_batch(
+        &left,
+        &mk(vec![1.0, 1.0, 1.0, 1.0], vec!["a", "a", "a", "a"]),
+        None,
+    );
+    // id 1: float drift inside tolerance; id 2: float change beyond it; id 3: text change only;
+    // id 4: drift inside tolerance plus a text change.
+    write_batch(
+        &right,
+        &mk(
+            vec![1.000_000_1, 2.0, 1.0, 1.000_000_1],
+            vec!["a", "a", "b", "b"],
+        ),
+        None,
+    );
+    let out = dir.path().join("nested").join("deeper").join("dk.ndjson");
+    let mut o = opts(64);
+    o.float_abs_tol = Some(1e-3);
+    o.write_dirty_keys = Some(out.clone());
+    let l = open_source(left.to_str().unwrap()).await.unwrap();
+    let r = open_source(right.to_str().unwrap()).await.unwrap();
+    let rep = tier2_diff(Some(l.as_ref()), r.as_ref(), &o).await.unwrap();
+    assert_eq!(rep.modified, 3, "id 1 is within tolerance");
+    let mut rows: Vec<(i64, Vec<String>)> = fs::read_to_string(&out)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["change_kind"], "modified", "{line}");
+            let cols = v["changed_columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c.as_str().unwrap().to_owned())
+                .collect();
+            (v["id"].as_i64().unwrap(), cols)
+        })
+        .collect();
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![
+            (2, vec!["f".to_owned()]),
+            (3, vec!["s".to_owned()]),
+            (4, vec!["s".to_owned()]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn duplicate_stats_are_per_side_and_identical_across_spill() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut l_ids: Vec<i64> = (0..40_000).collect();
+    l_ids.extend([5, 5]); // key 5 x3 on the left only
+    let mut r_ids: Vec<i64> = (0..40_000).collect();
+    r_ids.extend([7, 7, 7, 9]); // key 7 x4 and key 9 x2 on the right only
+    let left = dir.path().join("l.parquet");
+    let right = dir.path().join("r.parquet");
+    let vals = |n: usize| (0..n as i64).collect::<Vec<_>>();
+    write_batch(&left, &id_val(&l_ids, &vals(l_ids.len())), Some(4096));
+    write_batch(&right, &id_val(&r_ids, &vals(r_ids.len())), Some(4096));
+    let l = open_source(left.to_str().unwrap()).await.unwrap();
+    let r = open_source(right.to_str().unwrap()).await.unwrap();
+    let mut rendered = Vec::new();
+    // In-memory, single-worker spill, and multi-worker spill (per-worker accumulators merged).
+    for (force_spill, budget) in [(false, 256), (true, 16), (true, 512)] {
+        let mut o = opts(budget);
+        o.force_spill = force_spill;
+        o.on_dup = OnDupPolicy::Warn;
+        let rep = tier2_diff(Some(l.as_ref()), r.as_ref(), &o).await.unwrap();
+        let ls = rep.left_duplicate_stats.clone().unwrap();
+        let rs = rep.right_duplicate_stats.clone().unwrap();
+        assert_eq!(
+            (
+                ls.total_rows,
+                ls.duplicate_pk_rows,
+                ls.participating_rows,
+                ls.distinct_duplicate_keys
+            ),
+            (40_002, 2, 3, 1),
+            "spill={force_spill}"
+        );
+        assert_eq!(
+            (
+                rs.total_rows,
+                rs.duplicate_pk_rows,
+                rs.participating_rows,
+                rs.distinct_duplicate_keys
+            ),
+            (40_004, 4, 6, 2),
+            "spill={force_spill}"
+        );
+        assert!((ls.observed_pct - 2.0 / 40_002.0 * 100.0).abs() < 1e-12);
+        assert!((rs.observed_pct - 4.0 / 40_004.0 * 100.0).abs() < 1e-12);
+        assert_eq!(rep.left_duplicate_pk_count, 2);
+        assert_eq!(rep.right_duplicate_pk_count, 4);
+        rendered.push(
+            serde_json::to_string(&(
+                &ls,
+                &rs,
+                &rep.left_duplicate_pk_samples,
+                &rep.right_duplicate_pk_samples,
+            ))
+            .unwrap(),
+        );
+    }
+    assert!(rendered.windows(2).all(|w| w[0] == w[1]));
+}
