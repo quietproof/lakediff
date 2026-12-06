@@ -25,6 +25,8 @@ use parquet::schema::types::SchemaDescriptor;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+use crate::row_counts::{file_rows, file_rows_hint, row_group_rows};
+
 /// Trustworthiness of column min/max statistics for pruning and reporting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StatsStatus {
@@ -796,12 +798,15 @@ pub fn normalize_strong_32hex_md5_etag(raw: &str) -> Option<String> {
 /// Extract per-row-group typed [`RowGroupKeyBounds`] for `phys_key_col`, reusing
 /// `build_column_stats_meta` validation and excluding `Float16`/`Float32`/`Float64` from
 /// [`ExactKeyInterval`].
-#[must_use]
+///
+/// # Errors
+/// Returns an error naming `file` if a row group's footer `num_rows` is negative.
 pub fn extract_exact_key_bounds_from_metadata(
     meta: &ParquetMetaData,
     arrow_schema: &Schema,
     phys_key_col: &str,
-) -> Vec<RowGroupKeyBounds> {
+    file: impl std::fmt::Display,
+) -> Result<Vec<RowGroupKeyBounds>> {
     let schema_descr = meta.file_metadata().schema_descr();
     let leaf_cols = schema_descr.columns();
     let col_idx = leaf_cols
@@ -818,7 +823,7 @@ pub fn extract_exact_key_bounds_from_metadata(
 
     let mut out = Vec::with_capacity(meta.num_row_groups());
     for (rg_idx, rg) in meta.row_groups().iter().enumerate() {
-        let rg_num_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
+        let rg_num_rows = row_group_rows(rg, &file)?;
         let Some(idx) = col_idx else {
             out.push(RowGroupKeyBounds {
                 rg_idx,
@@ -902,7 +907,7 @@ pub fn extract_exact_key_bounds_from_metadata(
             interval,
         });
     }
-    out
+    Ok(out)
 }
 
 fn stats_bytes_bounds(stats: &Statistics) -> Option<(&[u8], &[u8])> {
@@ -1069,9 +1074,10 @@ pub(crate) struct RowGroupSelectionPlan {
 pub(crate) fn build_row_group_selection(
     parquet_meta: &ParquetMetaData,
     sorted_deduped_offsets: &[u32],
-) -> Option<RowGroupSelectionPlan> {
+    file: impl std::fmt::Display,
+) -> Result<Option<RowGroupSelectionPlan>> {
     if sorted_deduped_offsets.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let mut selected_row_groups = Vec::new();
@@ -1083,7 +1089,7 @@ pub(crate) fn build_row_group_selection(
     let mut selected_base_row = 0_usize;
 
     for (rg_idx, rg) in parquet_meta.row_groups().iter().enumerate() {
-        let rg_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
+        let rg_rows = row_group_rows(rg, &file)?;
         let rg_end_row = rg_start_row.saturating_add(rg_rows);
 
         while cursor < sorted_deduped_offsets.len()
@@ -1123,19 +1129,19 @@ pub(crate) fn build_row_group_selection(
     }
 
     if ranges.is_empty() || valid_offsets.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let selection = RowSelection::from_consecutive_ranges(ranges.into_iter(), selected_base_row);
     if !selection.selects_any() {
-        return None;
+        return Ok(None);
     }
 
-    Some(RowGroupSelectionPlan {
+    Ok(Some(RowGroupSelectionPlan {
         selected_row_groups,
         valid_offsets,
         selection,
-    })
+    }))
 }
 
 /// Resolve top-level column names using `ProjectionMask::roots` so literal `.` in column names works,
@@ -1245,9 +1251,7 @@ fn build_schema_hint_inner(
     let schema_descr = parquet_meta.file_metadata().schema_descr();
     let pq_fields = schema_descr.root_schema().get_fields();
     let leaf_cols = schema_descr.columns();
-    let total_rows = u64::try_from(parquet_meta.file_metadata().num_rows())
-        .unwrap_or(0)
-        .max(1);
+    let total_rows = file_rows_hint(parquet_meta.file_metadata()).max(1);
     let row_groups = parquet_meta.row_groups();
 
     let mut changed = false;
@@ -1506,7 +1510,7 @@ pub(crate) fn estimate_parquet_scan_footprint(
 ) -> (u64, usize) {
     let schema_descr = parquet_meta.file_metadata().schema_descr();
     let leaf_cols = schema_descr.columns();
-    let total_rows = u64::try_from(parquet_meta.file_metadata().num_rows()).unwrap_or(0);
+    let total_rows = file_rows_hint(parquet_meta.file_metadata());
 
     let mut max_est_reader_bytes = 0_u64;
     let mut total_proj_uncompressed = 0_u64;
@@ -1696,7 +1700,7 @@ pub(crate) fn extract_file_meta(
     file_size_bytes: Option<u64>,
     parquet_meta: &ParquetMetaData,
     arrow_schema: &Schema,
-) -> FileMeta {
+) -> Result<FileMeta> {
     extract_file_meta_inner(path, file_size_bytes, parquet_meta, arrow_schema, true)
 }
 
@@ -1705,7 +1709,7 @@ pub(crate) fn extract_file_meta_for_diff(
     file_size_bytes: Option<u64>,
     parquet_meta: &ParquetMetaData,
     arrow_schema: &Schema,
-) -> FileMeta {
+) -> Result<FileMeta> {
     extract_file_meta_inner(path, file_size_bytes, parquet_meta, arrow_schema, false)
 }
 
@@ -1715,8 +1719,9 @@ fn extract_file_meta_inner(
     parquet_meta: &ParquetMetaData,
     arrow_schema: &Schema,
     include_col_stats: bool,
-) -> FileMeta {
+) -> Result<FileMeta> {
     let file_meta = parquet_meta.file_metadata();
+    let num_rows = file_rows(file_meta, &path)?;
     let schema_descr = file_meta.schema_descr();
     let leaf_cols = schema_descr.columns();
 
@@ -1725,7 +1730,7 @@ fn extract_file_meta_inner(
 
     let mut row_groups = Vec::with_capacity(parquet_meta.num_row_groups());
     for (rg_idx, rg) in parquet_meta.row_groups().iter().enumerate() {
-        let rg_num_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
+        let rg_num_rows = row_group_rows(rg, &path)?;
         let rg_page_index = parquet_meta.page_index_for_row_group(rg_idx);
         let mut columns = Vec::with_capacity(rg.num_columns());
 
@@ -1819,15 +1824,15 @@ fn extract_file_meta_inner(
         });
     }
 
-    FileMeta {
+    Ok(FileMeta {
         path,
-        num_rows: u64::try_from(file_meta.num_rows()).unwrap_or(0),
+        num_rows,
         num_row_groups: parquet_meta.num_row_groups(),
         file_size_bytes,
         row_groups,
         max_estimated_page_bytes,
         max_estimated_page_column,
-    }
+    })
 }
 
 fn estimate_chunk_max_page_bytes(
@@ -3225,13 +3230,17 @@ mod tests {
             Field::new("name", DataType::Utf8, false),
         ]);
 
-        let id_bounds = extract_exact_key_bounds_from_metadata(&pq_meta, &arrow_schema, "id");
+        let id_bounds =
+            extract_exact_key_bounds_from_metadata(&pq_meta, &arrow_schema, "id", "t.parquet")
+                .unwrap();
         assert_eq!(id_bounds.len(), 1);
         assert_eq!(id_bounds[0].status, StatsStatus::Exact);
         assert_eq!(id_bounds[0].distinct_count, Some(11));
         assert_eq!(id_bounds[0].interval, Some(ExactKeyInterval::Int(10, 20)));
 
-        let ts_bounds = extract_exact_key_bounds_from_metadata(&pq_meta, &arrow_schema, "ts");
+        let ts_bounds =
+            extract_exact_key_bounds_from_metadata(&pq_meta, &arrow_schema, "ts", "t.parquet")
+                .unwrap();
         assert_eq!(
             ts_bounds[0].interval,
             Some(ExactKeyInterval::Timestamp {
@@ -3241,16 +3250,22 @@ mod tests {
             })
         );
 
-        let flt_bounds = extract_exact_key_bounds_from_metadata(&pq_meta, &arrow_schema, "flt");
+        let flt_bounds =
+            extract_exact_key_bounds_from_metadata(&pq_meta, &arrow_schema, "flt", "t.parquet")
+                .unwrap();
         assert_eq!(flt_bounds[0].interval, None);
 
-        let str_bounds = extract_exact_key_bounds_from_metadata(&pq_meta, &arrow_schema, "name");
+        let str_bounds =
+            extract_exact_key_bounds_from_metadata(&pq_meta, &arrow_schema, "name", "t.parquet")
+                .unwrap();
         assert_eq!(
             str_bounds[0].interval,
             Some(ExactKeyInterval::Bytes(b"aa".to_vec(), b"zz".to_vec()))
         );
 
-        let missing = extract_exact_key_bounds_from_metadata(&pq_meta, &arrow_schema, "absent");
+        let missing =
+            extract_exact_key_bounds_from_metadata(&pq_meta, &arrow_schema, "absent", "t.parquet")
+                .unwrap();
         assert_eq!(missing[0].status, StatsStatus::Unknown);
         assert_eq!(missing[0].interval, None);
     }
@@ -3514,7 +3529,8 @@ mod tests {
             vec![rg.clone()],
         );
         let fm_no_oi =
-            extract_file_meta("no_oi.parquet".to_owned(), None, &meta_no_oi, &arrow_schema);
+            extract_file_meta("no_oi.parquet".to_owned(), None, &meta_no_oi, &arrow_schema)
+                .unwrap();
         assert_eq!(fm_no_oi.max_estimated_page_bytes, 4_000);
         assert_eq!(
             fm_no_oi.max_estimated_page_column.as_deref(),
@@ -3559,7 +3575,8 @@ mod tests {
             None,
             &meta_with_oi,
             &arrow_schema,
-        );
+        )
+        .unwrap();
         assert_eq!(fm_with_oi.max_estimated_page_bytes, 3_500);
         assert_eq!(
             fm_with_oi.max_estimated_page_column.as_deref(),

@@ -25,6 +25,7 @@ use parquet::schema::types::SchemaDescriptor;
 use tokio::sync::{Semaphore, mpsc};
 use twox_hash::xxhash3_128::Hasher as Xxh3_128;
 
+use crate::row_counts::{row_group_rows, row_group_rows_hint};
 use crate::traits::{
     ChunkHashOutcome, ExactKeyInterval, FileContentIdentity, HashedBatchChunk, HydratedBatch,
     HydrationRequest, INLINED_FILE_IDX_BIT, IndexedBatch, LakeSource, LeafChunkDescriptor,
@@ -789,8 +790,7 @@ impl LocalParquetSource {
                                 )
                             })?;
                             rg_offsets.push((rg_idx, start_u32));
-                            row_acc =
-                                row_acc.saturating_add(u64::try_from(rg.num_rows()).unwrap_or(0));
+                            row_acc = row_acc.saturating_add(row_group_rows(rg, path.display())?);
                         }
                         file_rgs.push((file_idx, path, rg_offsets));
                     }
@@ -1162,7 +1162,7 @@ fn accumulate_meta_footprint(
         if skip_rgs.is_some_and(|s| s.contains(&rg_idx)) {
             continue;
         }
-        let rg_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
+        let rg_rows = row_group_rows_hint(rg);
         total_rows = total_rows.saturating_add(rg_rows);
         total_uncompressed =
             total_uncompressed.saturating_add(u64::try_from(rg.total_byte_size()).unwrap_or(0));
@@ -1349,7 +1349,7 @@ fn inspect_hashed_scan_plan(
         let mut active_rgs = Vec::with_capacity(meta.num_row_groups());
         let mut row_acc = 0_u64;
         for (rg_idx, rg) in meta.row_groups().iter().enumerate() {
-            let rg_rows_u64 = u64::try_from(rg.num_rows()).unwrap_or(0);
+            let rg_rows_u64 = row_group_rows(rg, path.display())?;
             let start_u32 = u32::try_from(row_acc).map_err(|_| {
                 LakeDiffError::InvalidContract("file row offset exceeds u32::MAX".to_owned())
             })?;
@@ -1451,10 +1451,11 @@ fn open_local_rg_reader(
     src: &LocalRgSource<'_>,
     span: &LocalRgSpan<'_>,
 ) -> Result<Option<(ParquetRecordBatchReader, LocalRgOffsetCursor)>> {
-    let rg_rows = usize::try_from(src.arrow_meta.metadata().row_group(span.rg_idx).num_rows())
-        .map_err(|_| {
-            LakeDiffError::InvalidContract("row group row count exceeds usize".to_owned())
-        })?;
+    let rg_rows = usize::try_from(row_group_rows(
+        src.arrow_meta.metadata().row_group(span.rg_idx),
+        src.path.display(),
+    )?)
+    .map_err(|_| LakeDiffError::InvalidContract("row group row count exceeds usize".to_owned()))?;
     let (selection, explicit_offsets) = match span.skip_row_ranges {
         Some(skipped) if !skipped.is_empty() => {
             build_kept_row_selection_and_offsets(rg_rows, span.rg_start_offset, skipped)?
@@ -1636,7 +1637,7 @@ fn hash_local_file_path_a(
         let skip_rgs = opts.skip_row_groups.get(&file_idx);
         let mut row_acc = 0_u64;
         for (rg_idx, rg) in arrow_meta.metadata().row_groups().iter().enumerate() {
-            let rg_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
+            let rg_rows = row_group_rows(rg, path.display())?;
             let start_u32 = u32::try_from(row_acc).map_err(|_| {
                 LakeDiffError::InvalidContract("file row offset exceeds u32::MAX".to_owned())
             })?;
@@ -1974,13 +1975,11 @@ fn hash_local_file_path_b(
     let prelim_descr = prelim_meta.metadata().file_metadata().schema_descr();
     let phys_cols = collect_plan_physical_columns(hash_plan, prelim_descr);
 
-    let max_rg_rows = prelim_meta
-        .metadata()
-        .row_groups()
-        .iter()
-        .map(|rg| usize::try_from(rg.num_rows()).unwrap_or(0))
-        .max()
-        .unwrap_or(0);
+    let mut max_rg_rows = 0_usize;
+    for rg in prelim_meta.metadata().row_groups() {
+        let rows = row_group_rows(rg, path.display())?;
+        max_rg_rows = max_rg_rows.max(usize::try_from(rows).unwrap_or(usize::MAX));
+    }
     let need_page_index =
         opts.max_window_rows.is_some() || max_rg_rows > opts.budget.path_b_floor_rows();
     let page_index_cols = if need_page_index {
@@ -2016,8 +2015,7 @@ fn hash_local_file_path_b(
     let mut row_acc = 0_u64;
     let num_rgs = arrow_meta.metadata().num_row_groups();
     for rg_idx in 0..num_rgs {
-        let rg_rows_u64 =
-            u64::try_from(arrow_meta.metadata().row_group(rg_idx).num_rows()).unwrap_or(0);
+        let rg_rows_u64 = row_group_rows(arrow_meta.metadata().row_group(rg_idx), path.display())?;
         let rg_start_u32 = u32::try_from(row_acc).map_err(|_| {
             LakeDiffError::InvalidContract("file row offset exceeds u32::MAX".to_owned())
         })?;
@@ -2225,7 +2223,8 @@ fn compute_local_exact_key_bounds(
                 pq_meta,
                 arrow_meta.schema(),
                 key_column,
-            ));
+                path.display(),
+            )?);
             continue;
         }
 
@@ -2241,7 +2240,7 @@ fn compute_local_exact_key_bounds(
         if let Some(val_opt) = hive_val {
             let mut bounds = Vec::with_capacity(pq_meta.num_row_groups());
             for (rg_idx, rg) in pq_meta.row_groups().iter().enumerate() {
-                let rg_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
+                let rg_rows = row_group_rows(rg, path.display())?;
                 let (null_count, distinct_count, is_sorted_asc, interval) = match &val_opt {
                     Some(s) => {
                         let b = s.as_bytes().to_vec();
@@ -2270,7 +2269,8 @@ fn compute_local_exact_key_bounds(
                 pq_meta,
                 arrow_meta.schema(),
                 key_column,
-            ));
+                path.display(),
+            )?);
         }
     }
     Ok(out)
@@ -2351,7 +2351,7 @@ fn compute_local_row_group_chunk_hashes(
         }
 
         let rg = parquet_meta.row_group(rg_idx);
-        let num_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
+        let num_rows = row_group_rows(rg, path.display())?;
         let mut ranges: Vec<Range<u64>> = Vec::with_capacity(leaf_indices.len());
         let mut leaves: Vec<LeafChunkDescriptor> = Vec::with_capacity(leaf_indices.len());
         let mut quirk_reason: Option<String> = None;
@@ -2488,14 +2488,14 @@ fn read_local_snapshot_meta(
                 file_size,
                 arrow_meta.metadata(),
                 &annotated_schema,
-            )
+            )?
         } else {
             crate::traits::extract_file_meta_for_diff(
                 path.display().to_string(),
                 file_size,
                 arrow_meta.metadata(),
                 &annotated_schema,
-            )
+            )?
         };
         if file_meta.max_estimated_page_bytes > max_estimated_page_bytes {
             max_estimated_page_bytes = file_meta.max_estimated_page_bytes;
@@ -2740,7 +2740,7 @@ fn scan_single_local_file(
     } else if file_skip_ranges.is_some_and(|m| !m.is_empty()) {
         let mut row_acc = 0_u64;
         for (rg_idx, rg) in arrow_meta.metadata().row_groups().iter().enumerate() {
-            let rg_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
+            let rg_rows = row_group_rows(rg, path.display())?;
             let start_u32 = u32::try_from(row_acc).map_err(|_| {
                 LakeDiffError::InvalidContract("file row offset exceeds u32::MAX".to_owned())
             })?;
@@ -3166,11 +3166,11 @@ pub fn plan_local_page_skips(
     for rg_idx in 0..num_rgs {
         let l_rg = left_meta.row_group(rg_idx);
         let r_rg = right_meta.row_group(rg_idx);
-        let Ok(l_rows) = u64::try_from(l_rg.num_rows()) else {
+        let Ok(l_rows) = row_group_rows(l_rg, left_path.display()) else {
             first_rg_fallback.get_or_insert("negative_row_group_rows");
             continue;
         };
-        let Ok(r_rows) = u64::try_from(r_rg.num_rows()) else {
+        let Ok(r_rows) = row_group_rows(r_rg, right_path.display()) else {
             first_rg_fallback.get_or_insert("negative_row_group_rows");
             continue;
         };
@@ -3435,7 +3435,11 @@ fn hydrate_with_meta(
     budget: &MemoryBudget,
     max_concurrent: usize,
 ) -> Result<Vec<HydratedBatch>> {
-    let Some(plan) = build_row_group_selection(arrow_meta.metadata(), sorted_deduped_offsets)
+    let Some(plan) = build_row_group_selection(
+        arrow_meta.metadata(),
+        sorted_deduped_offsets,
+        path.display(),
+    )?
     else {
         return Ok(Vec::new());
     };
@@ -3770,7 +3774,7 @@ fn hydrate_single_local_file_one_col_cached(
     let mut cursor = 0_usize;
     let mut rg_start_row = 0_u64;
     for (rg_idx, rg) in arrow_meta.metadata().row_groups().iter().enumerate() {
-        let rg_rows_u64 = u64::try_from(rg.num_rows()).unwrap_or(0);
+        let rg_rows_u64 = row_group_rows(rg, path.display())?;
         let rg_rows = usize::try_from(rg_rows_u64).unwrap_or(usize::MAX);
         let rg_end_row = rg_start_row.saturating_add(rg_rows_u64);
 

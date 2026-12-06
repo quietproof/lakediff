@@ -32,6 +32,7 @@ use tokio::sync::{OnceCell, Semaphore, mpsc};
 use url::Url;
 
 use crate::parquet_remote::{ObjectStoreReader, build_store_from_uri};
+use crate::row_counts::row_group_rows;
 use crate::traits::{
     ColumnStatsMeta, FileContentIdentity, FileMeta, HydratedBatch, HydrationRequest, IndexedBatch,
     LakeSource, RowGroupMeta, RowOffsetOrigin, ScanOptions, StatsStatus, StoreKind,
@@ -536,13 +537,7 @@ impl LakeSource for DeltaSource {
                 let has_dv = !af.deleted_positions.is_empty();
 
                 for (rg_idx, rg) in pq_meta.row_groups().iter().enumerate() {
-                    let raw_rows = u64::try_from(rg.num_rows()).map_err(|_| {
-                        LakeDiffError::Parquet(format!(
-                            "negative row group row count {} in `{}`",
-                            rg.num_rows(),
-                            af.relative_path
-                        ))
-                    })?;
+                    let raw_rows = row_group_rows(rg, &af.relative_path)?;
                     let rg_end = rg_start_row.saturating_add(raw_rows);
                     let deleted_in_rg = if has_dv {
                         af.deleted_positions
@@ -738,13 +733,7 @@ impl LakeSource for DeltaSource {
 
                 let mut rg_start = 0_u64;
                 for (rg_idx, rg) in pq_meta.row_groups().iter().enumerate() {
-                    let rg_rows_u64 = u64::try_from(rg.num_rows()).map_err(|_| {
-                        LakeDiffError::Parquet(format!(
-                            "negative row group row count {} in `{}`",
-                            rg.num_rows(),
-                            af.relative_path
-                        ))
-                    })?;
+                    let rg_rows_u64 = row_group_rows(rg, &af.relative_path)?;
                     let rg_end = rg_start.saturating_add(rg_rows_u64);
                     let local_offsets: Vec<usize> = sorted_offsets
                         .iter()
@@ -854,13 +843,7 @@ async fn scan_single_delta_file(
 
     let mut rg_start = 0_u64;
     for (rg_idx, rg) in pq_meta.row_groups().iter().enumerate() {
-        let rg_rows_u64 = u64::try_from(rg.num_rows()).map_err(|_| {
-            LakeDiffError::Parquet(format!(
-                "negative row group row count {} in `{}`",
-                rg.num_rows(),
-                af.relative_path
-            ))
-        })?;
+        let rg_rows_u64 = row_group_rows(rg, &af.relative_path)?;
         let rg_end = rg_start.saturating_add(rg_rows_u64);
         if skip_rgs.is_some_and(|s| s.contains(&rg_idx)) {
             rg_start = rg_end;

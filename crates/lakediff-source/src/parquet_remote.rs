@@ -32,6 +32,7 @@ use tokio::sync::{OnceCell, Semaphore, mpsc};
 use twox_hash::xxhash3_128::Hasher as Xxh3_128;
 
 use crate::parquet_local::check_parquet_magic_bytes;
+use crate::row_counts::{row_group_rows, row_group_rows_hint, validate_footer_row_counts};
 use crate::traits::{
     ChunkHashOutcome, FileContentIdentity, HashedBatchChunk, HydratedBatch, HydrationRequest,
     INLINED_FILE_IDX_BIT, IndexedBatch, LakeSource, LeafChunkDescriptor, PathBWindowPlan,
@@ -560,6 +561,7 @@ impl LakeSource for RemoteParquetSource {
                 let arrow_meta = ArrowReaderMetadata::load_async(&mut spawned, options)
                     .await
                     .map_err(|e| map_parquet_error(&obj.location, e))?;
+                validate_footer_row_counts(arrow_meta.metadata(), &obj.location)?;
                 let stripped = strip_page_index(arrow_meta.metadata());
                 let cached_meta =
                     ArrowReaderMetadata::try_new(Arc::new(stripped), ArrowReaderOptions::new())
@@ -572,7 +574,7 @@ impl LakeSource for RemoteParquetSource {
                     obj.size,
                     arrow_meta.metadata(),
                     arrow_meta.schema(),
-                );
+                )?;
                 if file_meta.max_estimated_page_bytes > max_estimated_page_bytes {
                     max_estimated_page_bytes = file_meta.max_estimated_page_bytes;
                     max_estimated_page_column.clone_from(&file_meta.max_estimated_page_column);
@@ -804,7 +806,7 @@ impl LakeSource for RemoteParquetSource {
                     });
                     continue;
                 };
-                let Ok(rg_num_rows) = u64::try_from(rg.num_rows()) else {
+                let Ok(rg_num_rows) = row_group_rows(rg, &obj.location) else {
                     outcomes.push(ChunkHashOutcome::NotPrunable {
                         rg_idx,
                         reason: "negative row group row count".to_owned(),
@@ -950,7 +952,8 @@ impl LakeSource for RemoteParquetSource {
                     meta.metadata(),
                     meta.schema(),
                     &key_col,
-                ));
+                    &obj.location,
+                )?);
             }
             Ok(out)
         })
@@ -1481,7 +1484,7 @@ fn compute_remote_table_footprint(
             .collect();
 
         for rg in parquet_meta.row_groups() {
-            let rg_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
+            let rg_rows = row_group_rows_hint(rg);
             total_rows = total_rows.saturating_add(rg_rows);
             total_uncompressed =
                 total_uncompressed.saturating_add(u64::try_from(rg.total_byte_size()).unwrap_or(0));
@@ -1539,7 +1542,7 @@ fn max_active_proj_chunk_compressed_bytes(
     let leaf_cols = schema_descr.columns();
     let mut max_compressed = 0_u64;
     for (rg_idx, rg) in parquet_meta.row_groups().iter().enumerate() {
-        if rg.num_rows() <= 0 || skipped_rgs.is_some_and(|s| s.contains(&rg_idx)) {
+        if row_group_rows_hint(rg) == 0 || skipped_rgs.is_some_and(|s| s.contains(&rg_idx)) {
             continue;
         }
         for (col_idx, col_chunk) in rg.columns().iter().enumerate() {
@@ -1611,9 +1614,11 @@ async fn load_metadata_with_page_index(
         let page_opts = ArrowReaderOptions::new()
             .with_page_index_policy(PageIndexPolicy::Optional)
             .with_page_index_mask(mask);
-        return ArrowReaderMetadata::load_async(&mut spawned, page_opts)
+        let loaded = ArrowReaderMetadata::load_async(&mut spawned, page_opts)
             .await
-            .map_err(|e| map_parquet_error(&obj.location, e));
+            .map_err(|e| map_parquet_error(&obj.location, e))?;
+        validate_footer_row_counts(loaded.metadata(), &obj.location)?;
+        return Ok(loaded);
     }
 
     check_remote_parquet_magic_pinned(store, obj, uri_display).await?;
@@ -1625,6 +1630,7 @@ async fn load_metadata_with_page_index(
     let loaded = ArrowReaderMetadata::load_async(&mut spawned, page_opts)
         .await
         .map_err(|e| map_parquet_error(&obj.location, e))?;
+    validate_footer_row_counts(loaded.metadata(), &obj.location)?;
     let stripped = strip_page_index(loaded.metadata());
     if let Ok(cached) = ArrowReaderMetadata::try_new(Arc::new(stripped), ArrowReaderOptions::new())
     {
@@ -1648,6 +1654,7 @@ async fn load_or_get_footer_meta(
             let meta = ArrowReaderMetadata::load_async(&mut spawned, ArrowReaderOptions::new())
                 .await
                 .map_err(|e| map_parquet_error(&obj.location, e))?;
+            validate_footer_row_counts(meta.metadata(), &obj.location)?;
             Ok(Arc::new(meta))
         })
         .await
@@ -1845,7 +1852,7 @@ async fn hashed_scan_path_a_object(
     if skipped_rgs.is_some_and(|s| !s.is_empty()) {
         let mut row_acc = 0_u64;
         for (rg_idx, rg) in arrow_meta.metadata().row_groups().iter().enumerate() {
-            let rg_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
+            let rg_rows = row_group_rows(rg, &obj.location)?;
             let rg_start_offset = u32::try_from(row_acc).map_err(|_| {
                 LakeDiffError::InvalidContract(
                     "remote object row offset exceeds u32::MAX".to_owned(),
@@ -2127,7 +2134,7 @@ async fn hashed_scan_path_b_object(
     let rg_count = arrow_meta.metadata().num_row_groups();
     for rg_idx in 0..rg_count {
         let rg = arrow_meta.metadata().row_group(rg_idx);
-        let rg_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
+        let rg_rows = row_group_rows(rg, &obj.location)?;
         let rg_start_offset = u32::try_from(row_acc).map_err(|_| {
             LakeDiffError::InvalidContract("remote object row offset exceeds u32::MAX".to_owned())
         })?;
@@ -2390,7 +2397,8 @@ async fn hydrate_single_remote_object(
         load_metadata_with_page_index(&store, &obj, uri_display, projected_columns).await?;
     let arrow_meta = apply_hydration_schema_hint(page_meta, Some(projected_columns));
 
-    let Some(plan) = build_row_group_selection(arrow_meta.metadata(), sorted_deduped_offsets)
+    let Some(plan) =
+        build_row_group_selection(arrow_meta.metadata(), sorted_deduped_offsets, &obj.location)?
     else {
         return Ok(Vec::new());
     };
@@ -2477,7 +2485,9 @@ async fn hydrate_chunk_one_col_at_a_time(
     target_cols: &[(usize, String)],
     chunk_offsets: &[u32],
 ) -> Result<Option<HydratedBatch>> {
-    let Some(chunk_plan) = build_row_group_selection(arrow_meta.metadata(), chunk_offsets) else {
+    let Some(chunk_plan) =
+        build_row_group_selection(arrow_meta.metadata(), chunk_offsets, &obj.location)?
+    else {
         return Ok(None);
     };
     let expected_rows = chunk_plan.valid_offsets.len();
@@ -2550,7 +2560,9 @@ async fn hydrate_single_remote_col_chunk_streaming(
     chunk_offsets: &[u32],
     out: &mut Vec<HydratedBatch>,
 ) -> Result<()> {
-    let Some(chunk_plan) = build_row_group_selection(arrow_meta.metadata(), chunk_offsets) else {
+    let Some(chunk_plan) =
+        build_row_group_selection(arrow_meta.metadata(), chunk_offsets, &obj.location)?
+    else {
         return Ok(());
     };
     let expected_rows = chunk_plan.valid_offsets.len();
@@ -2615,7 +2627,8 @@ async fn hydrate_single_remote_object_cached(
         load_metadata_with_page_index(&store, &obj, uri_display, projected_columns).await?;
     let arrow_meta = apply_hydration_schema_hint(page_meta, Some(projected_columns));
 
-    let Some(plan) = build_row_group_selection(arrow_meta.metadata(), sorted_deduped_offsets)
+    let Some(plan) =
+        build_row_group_selection(arrow_meta.metadata(), sorted_deduped_offsets, &obj.location)?
     else {
         return Ok(Vec::new());
     };

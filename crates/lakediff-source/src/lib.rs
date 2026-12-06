@@ -3,6 +3,7 @@ pub mod ducklake;
 pub mod parquet_local;
 pub mod parquet_remote;
 pub mod puffin;
+pub mod row_counts;
 pub mod traits;
 pub mod uri;
 
@@ -537,5 +538,147 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(rem_tagged_err, LakeDiffError::InvalidContract(_)));
+    }
+
+    /// Writes 1000 rows of a two-element list column, then flips the footer's file and
+    /// row-group `num_rows` (thrift i64 `1000`) to `-1000`. The list column keeps
+    /// `num_values = 2000`, so only the row counts change.
+    fn write_parquet_with_negative_num_rows(path: &Path) {
+        use arrow_array::ListArray;
+        use arrow_array::types::Int64Type;
+
+        let rows: Vec<Option<Vec<Option<i64>>>> = (0..1000)
+            .map(|i| Some(vec![Some(i), Some(i + 1)]))
+            .collect();
+        let list = ListArray::from_iter_primitive::<Int64Type, _, _>(rows);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "xs",
+            list.data_type().clone(),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(list)]).unwrap();
+        write_parquet_file(path, &batch, false);
+
+        let mut bytes = std::fs::read(path).unwrap();
+        let n = bytes.len();
+        let footer_len =
+            usize::try_from(u32::from_le_bytes(bytes[n - 8..n - 4].try_into().unwrap())).unwrap();
+        let footer = n - 8 - footer_len..n - 8;
+        // Compact-protocol field header (delta 1, i64) + zigzag varint: 1000 -> D0 0F, -1000 -> CF 0F.
+        let mut patched = 0;
+        let mut i = footer.start;
+        while i + 3 <= footer.end {
+            if bytes[i..i + 3] == [0x16, 0xD0, 0x0F] {
+                bytes[i + 1] = 0xCF;
+                patched += 1;
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        assert_eq!(
+            patched, 2,
+            "expected file + row-group num_rows in the footer"
+        );
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_parquet_negative_footer_num_rows_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("neg.parquet");
+        write_parquet_with_negative_num_rows(&path);
+        let uri = path.to_str().unwrap();
+
+        let mut failures = Vec::new();
+        match open_source(uri).await {
+            Err(e) => assert!(
+                e.to_string().contains("num_rows is -1000"),
+                "open_source: {e}"
+            ),
+            Ok(src) => {
+                match src.snapshot_meta().await {
+                    Ok(m) => failures.push(format!("snapshot_meta: total_rows = {}", m.total_rows)),
+                    Err(e) if e.to_string().contains("num_rows is -1000") => {}
+                    Err(e) => failures.push(format!("snapshot_meta: unexpected error {e}")),
+                }
+                let scan =
+                    src.open_scan(ScanOptions::with_budget(Arc::new(MemoryBudget::default())));
+                match scan {
+                    Err(e) if e.to_string().contains("num_rows is -1000") => {}
+                    Err(e) => failures.push(format!("open_scan: unexpected error {e}")),
+                    Ok(mut rx) => {
+                        let mut rows = 0;
+                        let mut err = None;
+                        while let Some(item) = rx.recv().await {
+                            match item {
+                                Ok(b) => rows += b.num_rows(),
+                                Err(e) => {
+                                    err = Some(e.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                        match err {
+                            Some(e) if e.contains("num_rows is -1000") => {}
+                            Some(e) => failures.push(format!("open_scan: unexpected error {e}")),
+                            None => failures.push(format!("open_scan: read {rows} rows")),
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn remote_parquet_negative_footer_num_rows_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("neg.parquet");
+        write_parquet_with_negative_num_rows(&path);
+        let bytes = std::fs::read(&path).unwrap();
+        let store = Arc::new(InMemory::new());
+        store
+            .put(&ObjectPath::from("p/neg.parquet"), PutPayload::from(bytes))
+            .await
+            .unwrap();
+        let src = || {
+            RemoteParquetSource::with_store(
+                "mem://p/neg.parquet".to_owned(),
+                Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+                "p/neg.parquet".to_owned(),
+            )
+        };
+
+        // A plain scan on a fresh source (no snapshot_meta first) must reject the footer too.
+        let mut failures = Vec::new();
+        match src().open_scan(ScanOptions::with_budget(Arc::new(MemoryBudget::default()))) {
+            Err(e) if e.to_string().contains("num_rows is -1000") => {}
+            Err(e) => failures.push(format!("open_scan: unexpected error {e}")),
+            Ok(mut rx) => {
+                let mut rows = 0;
+                let mut err = None;
+                while let Some(item) = rx.recv().await {
+                    match item {
+                        Ok(b) => rows += b.num_rows(),
+                        Err(e) => {
+                            err = Some(e.to_string());
+                            break;
+                        }
+                    }
+                }
+                match err {
+                    Some(e) if e.contains("num_rows is -1000") => {}
+                    Some(e) => failures.push(format!("open_scan: unexpected error {e}")),
+                    None => failures.push(format!("open_scan: read {rows} rows")),
+                }
+            }
+        }
+        match src().snapshot_meta().await {
+            Err(e) if e.to_string().contains("num_rows is -1000") => {}
+            Err(e) => failures.push(format!("snapshot_meta: unexpected error {e}")),
+            Ok(m) => failures.push(format!("snapshot_meta: total_rows = {}", m.total_rows)),
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

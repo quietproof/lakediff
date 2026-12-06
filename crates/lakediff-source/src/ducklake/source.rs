@@ -39,6 +39,7 @@ use crate::ducklake::schema::{
 use crate::parquet_local::{check_parquet_magic_bytes, compute_local_reader_cap};
 use crate::parquet_remote::{ObjectStoreReader, build_store_from_uri, check_remote_parquet_magic};
 use crate::puffin::decode_puffin_dvs;
+use crate::row_counts::{file_rows, row_group_rows};
 use crate::traits::{
     ColumnStatsMeta, DuckLakeDataFileDiffMeta, DuckLakeDiffMetadata, DuckLakeFileColumnStat,
     DuckLakeInlinedTableDiffMeta, FileMeta, HashedBatchChunk, HydratedBatch, HydrationRequest,
@@ -696,10 +697,10 @@ impl LakeSource for DuckLakeSource {
                 }
 
                 total_parquet_rows = total_parquet_rows
-                    .saturating_add(u64::try_from(pq_meta.file_metadata().num_rows()).unwrap_or(0));
+                    .saturating_add(file_rows(pq_meta.file_metadata(), &df.resolved_path)?);
 
                 for rg in pq_meta.row_groups() {
-                    let rg_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
+                    let rg_rows = row_group_rows(rg, &df.resolved_path)?;
                     total_file_uncompressed = total_file_uncompressed
                         .saturating_add(u64::try_from(rg.total_byte_size()).unwrap_or(0));
                     if rg_rows == 0 {
@@ -1361,7 +1362,9 @@ async fn read_snapshot_id_column(
                 "partial_max file `{path}` missing `{INTERNAL_SNAPSHOT_ID_NAME}` column"
             ))
         })?;
-        let Some(plan) = build_row_group_selection(arrow_meta.metadata(), &offsets) else {
+        let Some(plan) =
+            build_row_group_selection(arrow_meta.metadata(), &offsets, &df.resolved_path)?
+        else {
             return Ok(Vec::new());
         };
         let proj = ProjectionMask::roots(
@@ -1418,7 +1421,8 @@ async fn read_snapshot_id_column(
                     p.display()
                 ))
             })?;
-            let Some(plan) = build_row_group_selection(arrow_meta.metadata(), &offsets) else {
+            let Some(plan) = build_row_group_selection(arrow_meta.metadata(), &offsets, &path)?
+            else {
                 return Ok(Vec::new());
             };
             let proj = ProjectionMask::roots(
@@ -2150,11 +2154,12 @@ fn collect_rg_active_offsets(
     pq_meta: &parquet::file::metadata::ParquetMetaData,
     surviving_opt: Option<&[u32]>,
     skip_rgs: Option<&HashSet<usize>>,
+    file: &str,
 ) -> Result<Vec<u32>> {
     let mut offsets = Vec::new();
     let mut rg_start = 0_u64;
     for (rg_idx, rg) in pq_meta.row_groups().iter().enumerate() {
-        let rg_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
+        let rg_rows = row_group_rows(rg, file)?;
         let this_start = rg_start;
         rg_start = rg_start.saturating_add(rg_rows);
         if skip_rgs.is_some_and(|s| s.contains(&rg_idx)) || rg_rows == 0 {
@@ -2276,7 +2281,8 @@ fn scan_local_path_a(
             .scan_batch_size(est_row_bytes, max_readers, opts.scan_budget_bytes);
 
     if proj_plan.parquet_root_indices.is_empty() {
-        let offsets = collect_rg_active_offsets(pq_meta, surviving_opt, skip_rgs)?;
+        let offsets =
+            collect_rg_active_offsets(pq_meta, surviving_opt, skip_rgs, &df.resolved_path)?;
         for chunk in offsets.chunks(batch_size.max(1)) {
             if tx.is_closed() {
                 break;
@@ -2303,7 +2309,9 @@ fn scan_local_path_a(
             .with_projection(proj)
             .with_batch_size(batch_size);
         let explicit_offsets = if let Some(surviving) = surviving_opt {
-            let Some(rg_plan) = build_row_group_selection(builder.metadata(), surviving) else {
+            let Some(rg_plan) =
+                build_row_group_selection(builder.metadata(), surviving, &df.resolved_path)?
+            else {
                 return Ok(());
             };
             builder = builder
@@ -2370,7 +2378,7 @@ fn scan_local_path_a(
 
     let mut rg_start = 0_u64;
     for (rg_idx, rg) in pq_meta.row_groups().iter().enumerate() {
-        let rg_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
+        let rg_rows = row_group_rows(rg, &df.resolved_path)?;
         let this_rg_start = rg_start;
         rg_start = rg_start.saturating_add(rg_rows);
         if skip_rgs.is_some_and(|s| s.contains(&rg_idx)) || rg_rows == 0 {
@@ -2473,7 +2481,7 @@ fn scan_local_path_b(
     let mut rg_start = 0_u64;
 
     for (rg_idx, rg) in pq_meta.row_groups().iter().enumerate() {
-        let rg_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
+        let rg_rows = row_group_rows(rg, &df.resolved_path)?;
         let this_rg_start = rg_start;
         rg_start = rg_start.saturating_add(rg_rows);
         if skip_rgs.is_some_and(|s| s.contains(&rg_idx)) {
@@ -3010,7 +3018,8 @@ async fn scan_remote_path_a(
     let mut acc_slot = Some(ColumnMajorAccumulator::default());
 
     if proj_plan.parquet_root_indices.is_empty() {
-        let offsets = collect_rg_active_offsets(pq_meta, surviving_opt, skip_rgs)?;
+        let offsets =
+            collect_rg_active_offsets(pq_meta, surviving_opt, skip_rgs, &df.resolved_path)?;
         for chunk in offsets.chunks(batch_size.max(1)) {
             if tx.is_closed() {
                 break;
@@ -3048,7 +3057,9 @@ async fn scan_remote_path_a(
             .with_projection(proj)
             .with_batch_size(batch_size);
         let explicit_offsets = if let Some(surviving) = surviving_opt {
-            let Some(rg_plan) = build_row_group_selection(builder.metadata(), surviving) else {
+            let Some(rg_plan) =
+                build_row_group_selection(builder.metadata(), surviving, &df.resolved_path)?
+            else {
                 return Ok(());
             };
             builder = builder
@@ -3117,7 +3128,7 @@ async fn scan_remote_path_a(
 
     let mut rg_start = 0_u64;
     for (rg_idx, rg) in pq_meta.row_groups().iter().enumerate() {
-        let rg_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
+        let rg_rows = row_group_rows(rg, &df.resolved_path)?;
         let this_rg_start = rg_start;
         rg_start = rg_start.saturating_add(rg_rows);
         if skip_rgs.is_some_and(|s| s.contains(&rg_idx)) || rg_rows == 0 {
@@ -3226,7 +3237,7 @@ async fn scan_remote_path_b(
     let mut rg_start = 0_u64;
 
     for (rg_idx, rg) in pq_meta.row_groups().iter().enumerate() {
-        let rg_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
+        let rg_rows = row_group_rows(rg, &df.resolved_path)?;
         let this_rg_start = rg_start;
         rg_start = rg_start.saturating_add(rg_rows);
         if skip_rgs.is_some_and(|s| s.contains(&rg_idx)) {
@@ -3842,7 +3853,7 @@ fn scan_local_ducklake_file(
         initial_defaults,
     )?;
 
-    let total_rows = u64::try_from(base_meta.metadata().file_metadata().num_rows()).unwrap_or(0);
+    let total_rows = file_rows(base_meta.metadata().file_metadata(), &df.resolved_path)?;
     let total_bytes: u64 = base_meta
         .metadata()
         .row_groups()
@@ -3902,7 +3913,9 @@ fn scan_local_ducklake_file(
         .with_batch_size(batch_size);
 
     let explicit_offsets = if let Some(surviving) = surviving_opt {
-        let Some(rg_plan) = build_row_group_selection(builder.metadata(), &surviving) else {
+        let Some(rg_plan) =
+            build_row_group_selection(builder.metadata(), &surviving, &df.resolved_path)?
+        else {
             return Ok(());
         };
         builder = builder
@@ -4000,7 +4013,7 @@ async fn scan_remote_ducklake_file(
         initial_defaults,
     )?;
 
-    let total_rows = u64::try_from(base_meta.metadata().file_metadata().num_rows()).unwrap_or(0);
+    let total_rows = file_rows(base_meta.metadata().file_metadata(), &df.resolved_path)?;
     let total_bytes: u64 = base_meta
         .metadata()
         .row_groups()
@@ -4067,7 +4080,9 @@ async fn scan_remote_ducklake_file(
             .with_batch_size(batch_size);
 
     let explicit_offsets = if let Some(surviving) = surviving_opt {
-        let Some(rg_plan) = build_row_group_selection(builder.metadata(), &surviving) else {
+        let Some(rg_plan) =
+            build_row_group_selection(builder.metadata(), &surviving, &df.resolved_path)?
+        else {
             return Ok(());
         };
         builder = builder
@@ -4183,7 +4198,9 @@ async fn hydrate_ducklake_data_file(
         initial_defaults,
     )?;
 
-    let Some(rg_plan) = build_row_group_selection(base_meta.metadata(), &filtered_offsets) else {
+    let Some(rg_plan) =
+        build_row_group_selection(base_meta.metadata(), &filtered_offsets, &df.resolved_path)?
+    else {
         return Ok(Vec::new());
     };
 
@@ -4436,7 +4453,8 @@ async fn hydrate_ducklake_data_file_cached(
         initial_defaults,
     )?;
 
-    let Some(full_rg_plan) = build_row_group_selection(base_meta.metadata(), &filtered_offsets)
+    let Some(full_rg_plan) =
+        build_row_group_selection(base_meta.metadata(), &filtered_offsets, &df.resolved_path)?
     else {
         return Ok(Vec::new());
     };
@@ -4474,7 +4492,8 @@ async fn hydrate_ducklake_data_file_cached(
 
     let mut out = Vec::new();
     for chunk_offsets in full_rg_plan.valid_offsets.chunks(chunk_size) {
-        let Some(chunk_rg_plan) = build_row_group_selection(base_meta.metadata(), chunk_offsets)
+        let Some(chunk_rg_plan) =
+            build_row_group_selection(base_meta.metadata(), chunk_offsets, &df.resolved_path)?
         else {
             continue;
         };

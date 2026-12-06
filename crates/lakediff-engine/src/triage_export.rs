@@ -431,7 +431,9 @@ mod tests {
         let file = std::fs::File::open(&path).expect("open parquet");
         let builder = ParquetRecordBatchReaderBuilder::try_new(file).expect("parquet builder");
         let metadata = builder.metadata().clone();
-        assert_eq!(metadata.file_metadata().num_rows(), 2);
+        let rows = lakediff_source::row_counts::file_rows(metadata.file_metadata(), path.display())
+            .expect("footer row count");
+        assert_eq!(rows, 2);
         let compression = metadata.row_group(0).column(0).compression();
         assert!(matches!(compression, parquet::basic::Compression::ZSTD(_)));
 

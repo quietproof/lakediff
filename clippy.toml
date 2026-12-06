@@ -1,0 +1,7 @@
+# A Parquet footer's `num_rows` is a signed i64 read from untrusted bytes. Converting it with
+# `try_from(..).unwrap_or(0)` turned a corrupt negative count into "0 rows" and silently skipped
+# data. Read counts only through the checked helpers, which fail closed and name the file.
+disallowed-methods = [
+    { path = "parquet::file::metadata::RowGroupMetaData::num_rows", reason = "use lakediff_source::row_counts::row_group_rows (fails closed on a negative count)" },
+    { path = "parquet::file::metadata::FileMetaData::num_rows", reason = "use lakediff_source::row_counts::file_rows (fails closed on a negative count)" },
+]

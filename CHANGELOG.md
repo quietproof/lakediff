@@ -14,6 +14,7 @@
 - **Fix:** a Parquet directory that mixes dictionary-encoded and plain string files now reads as one logical column instead of failing with `schema incompatible`. Applies to `hash`, `diff`, `check`, and `suite`.
 - **Docs:** `forbid_future`, `min_date`, and `max_date` pass on an all-null column (no value is out of bounds); only `max_age_days` fails when there is no value. The release-gates reference now says so.
 - **DuckLake catalogs fail closed on NULL required columns:** a NULL id, snapshot, schema version, name, path, `record_count`, or inlined/positional delete key in the catalog is now an error naming the table and column (exit 2). Previously it became `0`/`""`, which could skip a data file as empty, attach deletes to file 0, or drop an inlined table, so a diff or check read clean.
+- **Negative Parquet footer row counts fail closed:** a negative file or row-group `num_rows` (a corrupt footer) is now a `parquet error` naming the file (exit 2) on every path that reads, offsets, hydrates, prunes, or reports rows. Previously it read as 0 rows, so `snapshot_meta` reported `total_rows = 0` for a 1000-row file and row offsets shifted. Workspace `clippy.toml` bans raw `RowGroupMetaData::num_rows` / `FileMetaData::num_rows` outside `lakediff_source::row_counts`.
 
 ## 0.7.0
 
