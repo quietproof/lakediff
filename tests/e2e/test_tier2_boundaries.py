@@ -8,6 +8,7 @@ import pyarrow as pa
 from e2e_harness import (
     REGISTRY,
     RunContext,
+    assert_lkdfsnap_header,
     assert_markdown_summary,
     assert_markdown_table,
     assert_snap_hash_only_removed,
@@ -374,9 +375,8 @@ def test_t2_f2_03_attribution_above_4096(ctx: RunContext) -> None:
         assert extract_attribution_mode(rep_e) == "exact"
         assert extract_diff_counts(rep_e) == oracle.counts
         col_attr = extract_column_attribution(rep_e)
-        if col_attr:
-            assert col_attr.get("v1") == 3000
-            assert col_attr.get("v2") == 2000
+        assert col_attr.get("v1") == 3000, f"Unexpected v1 attribution: {col_attr}"
+        assert col_attr.get("v2") == 2000, f"Unexpected v2 attribution: {col_attr}"
 
 
 @REGISTRY.register(
@@ -516,10 +516,19 @@ def test_t2_f3_02_strict_lossy_numeric(ctx: RunContext) -> None:
         ["diff", str(lp), str(rp), "--key", "id", "--strict"],
         expected_exit=2,
     )
-    ctx.run_lakediff(
-        ["diff", str(lp), str(rp), "--key", "id"],
-        expected_exit=(0, 1),
+    res_evolve = ctx.run_lakediff(
+        ["diff", str(lp), str(rp), "--key", "id", "--format", "json"],
+        expected_exit=1,
     )
+    if not res_evolve.skipped:
+        rep = parse_json_report(res_evolve.stdout)
+        changed = rep["schema_diff"]["changed"]
+        assert any(
+            c["name"] == "amt" and c["compat"] == "LossyNumeric" for c in changed
+        ), f"Missing LossyNumeric schema change: {changed}"
+        assert any(
+            f["rule_id"] == "diff.lossy_numeric" for f in rep.get("findings", [])
+        ), f"Missing diff.lossy_numeric finding: {rep.get('findings')}"
 
 
 @REGISTRY.register(
@@ -775,8 +784,13 @@ def test_t2_f4_05_snapshot_all_formats(ctx: RunContext) -> None:
             expected_exit=0,
         )
         if not res.skipped:
+            _ver, snap_rows = assert_lkdfsnap_header(snap)
+            assert snap_rows == 40
             if fmt == "json":
-                parse_json_report(res.stdout)
+                rep = parse_json_report(res.stdout)
+                assert rep["row_count"] == 40
+                assert rep["key_columns"] == ["id"]
+                assert rep["outcome"] == "clean"
             elif fmt == "sarif":
                 validate_sarif_2_1_0(parse_json_report(res.stdout))
             elif fmt == "markdown":

@@ -95,11 +95,13 @@ jobs:
     needs: [build-binaries, build-wheels]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
 
-      - name: Generate SHA256SUMS
+      - name: Generate SHA256SUMS and Homebrew formula
         shell: bash
         run: |
           mkdir -p release-assets
@@ -111,6 +113,30 @@ jobs:
             done
             sha256sum * | grep -v '\.sha256$' > SHA256SUMS.txt
           )
+          python3 - <<'PY'
+          import pathlib, re, os
+          tag = os.environ["GITHUB_REF_NAME"]
+          ver = tag.removeprefix("v")
+          sums = {}
+          for line in pathlib.Path("release-assets/SHA256SUMS.txt").read_text().splitlines():
+              digest, name = line.split(None, 1)
+              sums[name.strip()] = digest
+          rb = pathlib.Path("packaging/homebrew/lakediff.rb").read_text()
+          rb = re.sub(r'version "[^"]+"', f'version "{ver}"', rb)
+          rb = re.sub(r'/releases/download/v[^/]+/', f'/releases/download/{tag}/', rb)
+          for target in (
+              "aarch64-apple-darwin",
+              "x86_64-apple-darwin",
+              "aarch64-unknown-linux-gnu",
+              "x86_64-unknown-linux-gnu",
+          ):
+              fname = f"lakediff-{target}.tar.gz"
+              digest = sums[fname]
+              pattern = rf'(url "[^"]*{re.escape(fname)}"\n\s*sha256 ")[^"]+(")'
+              rb, n = re.subn(pattern, rf'\g<1>{digest}\2', rb, count=1)
+              assert n == 1, f"Missing formula entry for {fname}"
+          pathlib.Path("release-assets/lakediff.rb").write_text(rb)
+          PY
 
       - uses: softprops/action-gh-release@v2
         with:

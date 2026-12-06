@@ -10,7 +10,7 @@
   </picture>
 </p>
 
-See [BENCHMARKS.md](BENCHMARKS.md) for the full 5-run benchmark table, cold-start latency (`3.45 ms`), threshold-boundary Peak RSS gates, hardware details, and tradeoffs.
+See [BENCHMARKS.md](BENCHMARKS.md) for the full 5-run benchmark table, cold-start latency (`4.01 ms` median `--help`), threshold-boundary Peak RSS gates, hardware details, and tradeoffs.
 
 ## What it does
 
@@ -38,12 +38,12 @@ flowchart LR
 
 ## Benchmarks summary (`2026-12-06`, Apple M5 Pro, `10M x 15` Parquet diff, 5 runs)
 
-| Engine | Wall time | Peak RSS | Status |
+| Engine | Median wall time (`min..max`) | Peak RSS | Status |
 | :--- | :---: | :---: | :---: |
-| `lakediff` (`--memory-limit 128MiB`) | `1.960 s` | `87.31 MiB` | `PASS` |
-| `duckdb` (`128MB`, `4T`) | `OOM / FAIL (exit 1)` | `231.89 MiB` | `FAIL` |
-| `duckdb` (default) | `0.358 s` | `2,777.78 MiB` | `PASS` |
-| `pyarrow` | `1.259 s` | `9,324.67 MiB` | `PASS` |
+| `lakediff` (`--memory-limit 128MiB`) | `2.087 s` (`1.994..2.126 s`) | `103.52 MiB` (`90.55..103.52`) | `PASS` |
+| `duckdb` (`128MB`, `4T`) | `OOM / FAIL (exit 1)` | `251.16 MiB` | `FAIL` |
+| `duckdb` (default) | `0.469 s` (`0.431..0.538 s`) | `2,757.73 MiB` | `PASS` |
+| `pyarrow` | `1.594 s` (`1.528..1.814 s`) | `9,212.23 MiB` | `PASS` |
 
 Default DuckDB is faster when given gigabytes of RAM. `lakediff` keeps Peak RSS under `128 MiB` in constrained CI runners while bundling contract checks, drift sketches, and SARIF reporting in one binary. Full 5-scale gate results (`1m`, `2.2m`, `2.45m`, `2.6m`, `10m`) and methodology live in [BENCHMARKS.md](BENCHMARKS.md).
 

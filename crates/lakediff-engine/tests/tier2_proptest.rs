@@ -482,6 +482,7 @@ proptest! {
 
             let right_schema = Arc::new(Schema::new(vec![
                 Field::new("only_right", DataType::Int64, true),
+                Field::new("only_right_default", DataType::Int64, true),
                 Field::new("renamed_shared", DataType::Int64, true),
                 Field::new("id", DataType::Int64, false),
             ]));
@@ -490,6 +491,9 @@ proptest! {
                 vec![
                     Arc::new(Int64Array::from_iter((0..m).map(|i| {
                         if only_right_null[i] { None } else { Some(42) }
+                    }))),
+                    Arc::new(Int64Array::from_iter((0..m).map(|i| {
+                        if added_use_default[i] { Some(7) } else { None }
                     }))),
                     Arc::new(Int64Array::from_iter(shared_vals[..m].iter().copied())),
                     Arc::new(Int64Array::from_iter_values(uniq_ids.iter().copied())),
@@ -508,8 +512,10 @@ proptest! {
             let mut renames = BTreeMap::new();
             renames.insert("renamed_shared".to_owned(), "shared".to_owned());
 
-            // 1. Evolve: `only_left` is NULL on both; `only_right` differs whenever `!only_right_null[i]`.
-            let expected_modified = (0..m).filter(|&i| !only_right_null[i]).count() as u64;
+            // 1. Evolve: `only_left` is NULL on both; `only_right` or `only_right_default` differs when non-null.
+            let expected_modified = (0..m)
+                .filter(|&i| !only_right_null[i] || added_use_default[i])
+                .count() as u64;
             let mut evolve_opts = DiffOptions::with_budget(Arc::new(MemoryBudget::default()));
             evolve_opts.key_columns = vec!["id".to_owned()];
             evolve_opts.schema_mode = SchemaMode::Evolve;

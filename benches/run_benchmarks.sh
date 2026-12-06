@@ -25,16 +25,56 @@ bytes_to_mib() {
 	awk -v b="$1" 'BEGIN { printf "%.2f", b / (1024 * 1024) }'
 }
 
+# Cross-platform child Peak RSS measurement in bytes (macOS `/usr/bin/time -l`,
+# Linux GNU `/usr/bin/time -v`, or Python `resource.getrusage` fallback).
+measure_cmd_rss() {
+	local _out_var="$1"
+	local _stderr_log="$2"
+	shift 2
+
+	local _rc=0
+	local _measured_rss=""
+	if [[ "$(uname -s)" == "Darwin" && -x /usr/bin/time ]]; then
+		/usr/bin/time -l "$@" 2>"$_stderr_log" || _rc=$?
+		_measured_rss="$(awk '/maximum resident set size/ { print $1 }' "$_stderr_log")"
+	elif [[ -x /usr/bin/time ]] && /usr/bin/time -v true >/dev/null 2>&1; then
+		/usr/bin/time -v "$@" 2>"$_stderr_log" || _rc=$?
+		local _rss_kb
+		_rss_kb="$(awk -F: '/Maximum resident set size/ { gsub(/^[ \t]+/, "", $2); print $2 }' "$_stderr_log")"
+		if [[ -n "$_rss_kb" && "$_rss_kb" =~ ^[0-9]+$ ]]; then
+			_measured_rss=$((_rss_kb * 1024))
+		fi
+	else
+		local _rss_tmp="${_stderr_log}.rss"
+		python3 -c '
+import resource, subprocess, sys
+err_path, rss_path = sys.argv[1], sys.argv[2]
+with open(err_path, "wb") as errf:
+    p = subprocess.run(sys.argv[3:], stderr=errf)
+ru = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+rss = ru if sys.platform == "darwin" else ru * 1024
+with open(rss_path, "w", encoding="utf-8") as rf:
+    rf.write(str(rss))
+raise SystemExit(p.returncode)
+' "$_stderr_log" "$_rss_tmp" "$@" || _rc=$?
+		_measured_rss="$(cat "$_rss_tmp" 2>/dev/null || echo 0)"
+		rm -f "$_rss_tmp"
+	fi
+
+	printf -v "$_out_var" '%s' "${_measured_rss:-0}"
+	return "$_rc"
+}
+
 extract_hyperfine_ms() {
 	local hf_json="$1"
 	python3 -c '
 import json, sys
-data = json.load(open(sys.argv[1], encoding="utf-8"))
-wc = data["results"][0]["summary"]["time_wall_clock"]
-mean_ms = wc["mean"] * 1000.0
-min_ms = wc["min"] * 1000.0
-max_ms = wc["max"] * 1000.0
-print(f"{mean_ms:.2f} ms (min {min_ms:.2f} ms, max {max_ms:.2f} ms)")
+res = json.load(open(sys.argv[1], encoding="utf-8"))["results"][0]
+wc = res.get("summary", {}).get("time_wall_clock") or res
+med = wc["median"] * 1000.0
+lo = wc["min"] * 1000.0
+hi = wc["max"] * 1000.0
+print(f"{med:.2f} ms (range {lo:.2f}..{hi:.2f} ms)")
 ' "$hf_json"
 }
 
@@ -42,11 +82,12 @@ extract_hyperfine_s() {
 	local hf_json="$1"
 	python3 -c '
 import json, sys
-data = json.load(open(sys.argv[1], encoding="utf-8"))
-wc = data["results"][0]["summary"]["time_wall_clock"]
-mean_s = wc["mean"]
-min_s = wc["min"]
-print(f"{mean_s:.3f} s (min {min_s:.3f} s)")
+res = json.load(open(sys.argv[1], encoding="utf-8"))["results"][0]
+wc = res.get("summary", {}).get("time_wall_clock") or res
+med = wc["median"]
+lo = wc["min"]
+hi = wc["max"]
+print(f"{med:.3f} s ({lo:.3f}..{hi:.3f} s)")
 ' "$hf_json"
 }
 
@@ -60,10 +101,12 @@ measure_lakediff_rss() {
 	local time_log="${SCRATCH_DIR}/time_${scale}.log"
 	local json_out="${SCRATCH_DIR}/report_${scale}.json"
 	local rc=0
+	local rss_bytes=0
 
-	/usr/bin/time -l "$BIN" diff "$left_dir" "$right_dir" \
+	measure_cmd_rss rss_bytes "$time_log" \
+		"$BIN" diff "$left_dir" "$right_dir" \
 		--key id --memory-limit 128MiB --format json \
-		>"$json_out" 2>"$time_log" || rc=$?
+		>"$json_out" || rc=$?
 
 	if [[ "$rc" -ne 0 && "$rc" -ne 1 ]]; then
 		echo "ERROR: lakediff exited with code $rc at scale $scale" >&2
@@ -71,10 +114,8 @@ measure_lakediff_rss() {
 		exit 1
 	fi
 
-	local rss_bytes
-	rss_bytes="$(awk '/maximum resident set size/ { print $1 }' "$time_log")"
-	if [[ -z "$rss_bytes" || ! "$rss_bytes" =~ ^[0-9]+$ ]]; then
-		echo "ERROR: failed to parse maximum resident set size for scale $scale" >&2
+	if [[ -z "$rss_bytes" || ! "$rss_bytes" =~ ^[0-9]+$ || "$rss_bytes" -eq 0 ]]; then
+		echo "ERROR: failed to measure Peak RSS for scale $scale" >&2
 		cat "$time_log" >&2
 		exit 1
 	fi
@@ -322,25 +363,31 @@ for scale in 1m 10m; do
 	ld_time="$(extract_hyperfine_s "$hf_ld")"
 	ld_time_log="${SCRATCH_DIR}/time_bench_ld_${scale}.log"
 	ld_rss_b=0
+	ld_rss_min_b=0
 	for _run in $(seq 1 "$RUNS"); do
 		ld_rc=0
-		/usr/bin/time -l "$BIN" diff "$left_dir" "$right_dir" --key id --memory-limit 128MiB --format json >/dev/null 2>"$ld_time_log" || ld_rc=$?
+		run_rss_b=0
+		measure_cmd_rss run_rss_b "$ld_time_log" \
+			"$BIN" diff "$left_dir" "$right_dir" --key id --memory-limit 128MiB --format json >/dev/null || ld_rc=$?
 		if [[ "$ld_rc" -ne 0 && "$ld_rc" -ne 1 ]]; then
 			echo "ERROR: lakediff exited with $ld_rc during ${scale} benchmark" >&2
 			exit 1
 		fi
-		run_rss_b="$(awk '/maximum resident set size/ { print $1 }' "$ld_time_log")"
 		if ((run_rss_b >= RSS_LIMIT_BYTES)); then
 			run_rss_mib="$(bytes_to_mib "$run_rss_b")"
 			echo "FAIL: lakediff ${scale} run ${_run}/${RUNS} Peak RSS ${run_rss_b} B (${run_rss_mib} MiB) >= ${RSS_LIMIT_BYTES} B" >&2
 			exit 1
+		fi
+		if ((ld_rss_min_b == 0 || run_rss_b < ld_rss_min_b)); then
+			ld_rss_min_b="$run_rss_b"
 		fi
 		if ((run_rss_b > ld_rss_b)); then
 			ld_rss_b="$run_rss_b"
 		fi
 	done
 	ld_rss_mib="$(bytes_to_mib "$ld_rss_b")"
-	SUMMARY_ROWS+=("${scale}|lakediff (128MiB)|${ld_time}|${ld_rss_mib} MiB (${ld_rss_b} B)|PASS")
+	ld_rss_min_mib="$(bytes_to_mib "$ld_rss_min_b")"
+	SUMMARY_ROWS+=("${scale}|lakediff (128MiB)|${ld_time}|${ld_rss_mib} MiB (${ld_rss_min_mib}..${ld_rss_mib})|PASS")
 
 	# 2. DuckDB v2.0.1 (matched 128MB / 4 threads)
 	duck_tmp_matched="${SCRATCH_DIR}/duck_tmp_matched_${scale}"
@@ -350,8 +397,9 @@ for scale in 1m 10m; do
 	duck_matched_csv="${SCRATCH_DIR}/duck_matched_${scale}.csv"
 	duck_matched_tlog="${SCRATCH_DIR}/duck_matched_${scale}.time"
 	duck_matched_rc=0
-	/usr/bin/time -l duckdb :memory: -csv -noheader -f "$sql_matched" >"$duck_matched_csv" 2>"$duck_matched_tlog" || duck_matched_rc=$?
-	duck_matched_rss_b="$(awk '/maximum resident set size/ { print $1 }' "$duck_matched_tlog")"
+	duck_matched_rss_b=0
+	measure_cmd_rss duck_matched_rss_b "$duck_matched_tlog" \
+		duckdb :memory: -csv -noheader -f "$sql_matched" >"$duck_matched_csv" || duck_matched_rc=$?
 	duck_matched_rss_mib="$(bytes_to_mib "${duck_matched_rss_b:-0}")"
 	if [[ "$duck_matched_rc" -eq 0 ]]; then
 		verify_duckdb_counts "$duck_matched_csv" "$manifest" "matched-${scale}"
@@ -374,8 +422,9 @@ for scale in 1m 10m; do
 	duck_default_csv="${SCRATCH_DIR}/duck_default_${scale}.csv"
 	duck_default_tlog="${SCRATCH_DIR}/duck_default_${scale}.time"
 	duck_default_rc=0
-	/usr/bin/time -l duckdb :memory: -csv -noheader -f "$sql_default" >"$duck_default_csv" 2>"$duck_default_tlog" || duck_default_rc=$?
-	duck_default_rss_b="$(awk '/maximum resident set size/ { print $1 }' "$duck_default_tlog")"
+	duck_default_rss_b=0
+	measure_cmd_rss duck_default_rss_b "$duck_default_tlog" \
+		duckdb :memory: -csv -noheader -f "$sql_default" >"$duck_default_csv" || duck_default_rc=$?
 	duck_default_rss_mib="$(bytes_to_mib "${duck_default_rss_b:-0}")"
 	if [[ "$duck_default_rc" -eq 0 ]]; then
 		verify_duckdb_counts "$duck_default_csv" "$manifest" "default-${scale}"
@@ -394,8 +443,9 @@ for scale in 1m 10m; do
 	if command -v venn >/dev/null 2>&1; then
 		venn_tlog="${SCRATCH_DIR}/venn_${scale}.time"
 		venn_rc=0
-		/usr/bin/time -l venn diff "$left_dir" "$right_dir" --key id >/dev/null 2>"$venn_tlog" || venn_rc=$?
-		venn_rss_b="$(awk '/maximum resident set size/ { print $1 }' "$venn_tlog")"
+		venn_rss_b=0
+		measure_cmd_rss venn_rss_b "$venn_tlog" \
+			venn diff "$left_dir" "$right_dir" --key id >/dev/null || venn_rc=$?
 		venn_rss_mib="$(bytes_to_mib "${venn_rss_b:-0}")"
 		if [[ "$venn_rc" -eq 0 || "$venn_rc" -eq 1 ]]; then
 			hf_venn="${SCRATCH_DIR}/hf_venn_${scale}.json"
@@ -428,10 +478,11 @@ for scale in 1m 10m; do
 	if [[ -n "$PYARROW_CMD" ]]; then
 		pa_out="${SCRATCH_DIR}/pa_${scale}.csv"
 		pa_tlog="${SCRATCH_DIR}/pa_${scale}.time"
+		pa_rss_b=0
 		# shellcheck disable=SC2086
-		/usr/bin/time -l $PYARROW_CMD "$PYARROW_SCRIPT" "$left_dir" "$right_dir" >"$pa_out" 2>"$pa_tlog"
+		measure_cmd_rss pa_rss_b "$pa_tlog" \
+			$PYARROW_CMD "$PYARROW_SCRIPT" "$left_dir" "$right_dir" >"$pa_out"
 		verify_duckdb_counts "$pa_out" "$manifest" "pyarrow-${scale}"
-		pa_rss_b="$(awk '/maximum resident set size/ { print $1 }' "$pa_tlog")"
 		pa_rss_mib="$(bytes_to_mib "$pa_rss_b")"
 		hf_pa="${SCRATCH_DIR}/hf_pa_${scale}.json"
 		hyperfine --warmup 1 --runs "$RUNS" --style basic --export-json "$hf_pa" \

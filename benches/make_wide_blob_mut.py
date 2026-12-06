@@ -19,9 +19,6 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-DEFAULT_README_CACHE = Path(
-    "/Volumes/Developer Drive/repo-radar/data/lake/releases/2026-12-03-owners-221755-2c2334/readme_cache.parquet"
-)
 WIDE_BLOB_ROWS = 3_000
 WIDE_BLOB_BYTES_PER_ROW = 48_234  # ~138 MiB across 3,000 rows
 MUTATE_INDICES = tuple(range(0, WIDE_BLOB_ROWS, WIDE_BLOB_ROWS // 10))[:10]
@@ -33,7 +30,7 @@ def default_out_dir() -> Path:
 
 
 def _make_blob_payload(row_idx: int, salt: str) -> str:
-    digest = hashlib.blake2b(f"{salt}:{row_idx}".encode("utf-8"), digest_size=32).hexdigest()
+    digest = hashlib.blake2b(f"{salt}:{row_idx}".encode(), digest_size=32).hexdigest()
     prefix = f"row={row_idx:05d};salt={salt};sha={digest};"
     # Tile pseudo-random ASCII chunk so each row is distinct (~48.2 KiB) and realistic.
     chunk = (
@@ -105,7 +102,9 @@ def generate_wide_blob_pair(out_dir: Path) -> tuple[Path, Path]:
     return base_path, mut_path
 
 
-def generate_readme_cache_mut(src_path: Path, out_dir: Path) -> Path | None:
+def generate_readme_cache_mut(src_path: Path | None, out_dir: Path) -> Path | None:
+    if src_path is None:
+        return None
     if not src_path.is_file():
         print(f"Skipping readme_cache_mut.parquet (source missing: {src_path})")
         return None
@@ -221,8 +220,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--readme-cache",
         type=Path,
-        default=DEFAULT_README_CACHE,
-        help="Optional path to repo-radar readme_cache.parquet",
+        default=None,
+        help="Optional local Parquet path containing readme_struct_score and sanitized_markdown columns",
     )
     return parser.parse_args()
 

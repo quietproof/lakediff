@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1
+
+- Hardened E2E verification (`--select`, ODCS rules, asymmetric `--keyless`, `--on-dup` page-skip interaction, Linux/macOS MCP `< 128 MiB` RSS + symlink escape bounds, and exact attribution checks) and proptest schema evolution coverage.
+- Added cross-platform Peak RSS measurement (`macOS`, `Linux`, and Python `getrusage` fallback) and `median (min..max)` variance reporting in [BENCHMARKS.md](BENCHMARKS.md) and [benches/run_benchmarks.sh](benches/run_benchmarks.sh).
+- Added `windows-latest` (`cargo clippy`, DuckDB `v2.0.1` + `duckdb_oracle`, and `cargo test --workspace --all-features`) to GitHub Actions CI.
+- Fixed Linux download targets (`*-unknown-linux-gnu.tar.gz`) in [packaging/homebrew/lakediff.rb](packaging/homebrew/lakediff.rb) and automated Homebrew formula SHA-256 updates in the release workflow.
+
 ## 0.5.0
 
 - Added streaming vector diff (`--vector-col`, `--min-cosine`, `--norm-tol`) for `f16le`, `f32le`, `f64le` binary embeddings and Arrow float lists.

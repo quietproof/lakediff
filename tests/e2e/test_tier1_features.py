@@ -762,6 +762,10 @@ def test_t1_f4_01_format_term(ctx: RunContext) -> None:
     )
     if not res.skipped:
         assert_term_output(res.stdout)
+        low = res.stdout.lower()
+        assert "added: 2" in low and "removed: 1" in low and "modified: 2" in low, (
+            f"Term output missing expected counts: {res.stdout}"
+        )
 
 
 @REGISTRY.register("T1-F4-02", 1, "F4", "--format json renders valid JSON")
@@ -793,6 +797,12 @@ def test_t1_f4_03_format_markdown(ctx: RunContext) -> None:
     )
     if not res.skipped:
         assert_markdown_table(res.stdout)
+        low = res.stdout.lower()
+        assert (
+            "| added | 2 |" in low
+            and "| removed | 1 |" in low
+            and "| modified | 2 |" in low
+        ), f"Markdown output missing expected counts: {res.stdout}"
 
 
 @REGISTRY.register("T1-F4-04", 1, "F4", "--format sarif emits valid SARIF 2.1.0")
@@ -808,6 +818,12 @@ def test_t1_f4_04_format_sarif(ctx: RunContext) -> None:
     if not res.skipped:
         sarif = parse_json_report(res.stdout)
         validate_sarif_2_1_0(sarif, require_results=True)
+        results = sarif["runs"][0]["results"]
+        assert any(
+            r.get("ruleId") == "diff.row_changes"
+            and "added=2, removed=1, modified=2" in r["message"]["text"]
+            for r in results
+        ), f"SARIF missing diff.row_changes counts: {results}"
 
 
 @REGISTRY.register(
@@ -1490,7 +1506,14 @@ def test_t1_f8_05_nonexistent_key_column(ctx: RunContext) -> None:
     "v0.4 --select, --expect, --shapley, and --format agent-brief (<= 4096B)",
 )
 def test_t1_f9_01_v04_select_expect_shapley_agent_brief(ctx: RunContext) -> None:
-    l_tbl, r_tbl = make_pk_tables(40, n_added=2, n_removed=1, n_modified=4)
+    l_base, r_base = make_pk_tables(40, n_added=2, n_removed=1, n_modified=4)
+    l_tbl = l_base.append_column(
+        "other_col", pa.array(list(range(l_base.num_rows)), type=pa.int64())
+    )
+    r_tbl = r_base.append_column(
+        "other_col",
+        pa.array([10_000 + i for i in range(r_base.num_rows)], type=pa.int64()),
+    )
     lp = write_parquet(ctx.tmp_dir / "left.parquet", l_tbl)
     rp = write_parquet(ctx.tmp_dir / "right.parquet", r_tbl)
     expect_path = ctx.tmp_dir / "expect.toml"
@@ -1538,8 +1561,13 @@ def test_t1_f9_01_v04_select_expect_shapley_agent_brief(ctx: RunContext) -> None
     )
     if not res_json.skipped:
         rep = parse_json_report(res_json.stdout)
-        assert rep.get("shapley_attributions"), "expected non-empty --shapley attributions"
+        assert rep.get("shapley_attributions"), (
+            "expected non-empty --shapley attributions"
+        )
         assert "other_col" not in rep["schema_diff"]["shared_columns"]
+        assert (rep["added"], rep["removed"], rep["modified"]) == (2, 1, 4), (
+            f"--select failed to exclude other_col changes: {(rep['added'], rep['removed'], rep['modified'])}"
+        )
 
 
 @REGISTRY.register("T1-F9-02", 1, "F9", "v0.4 lakediff init generates valid suite.toml")
@@ -1627,8 +1655,38 @@ schema:
     )
 
     res_ok = ctx.run_lakediff(
-        ["check", str(pp), "--contract", str(odcs_path), "--object", "orders"],
+        [
+            "check",
+            str(pp),
+            "--contract",
+            str(odcs_path),
+            "--object",
+            "orders",
+            "--format",
+            "json",
+        ],
         expected_exit=0,
+    )
+    bad_tbl = pa.table(
+        {
+            "id": pa.array([1, 1] + list(range(3, 15)), type=pa.int64()),
+            "val": pa.array([10] * 14, type=pa.int64()),
+            "tag": pa.array(["x"] * 14, type=pa.string()),
+        }
+    )
+    bp = write_parquet(ctx.tmp_dir / "orders_bad.parquet", bad_tbl)
+    res_bad = ctx.run_lakediff(
+        [
+            "check",
+            str(bp),
+            "--contract",
+            str(odcs_path),
+            "--object",
+            "orders",
+            "--format",
+            "json",
+        ],
+        expected_exit=1,
     )
     res_strict = ctx.run_lakediff(
         [
@@ -1642,7 +1700,19 @@ schema:
         ],
         expected_exit=2,
     )
-    if not res_ok.skipped and not res_strict.skipped:
+    if not res_ok.skipped and not res_bad.skipped and not res_strict.skipped:
+        rep_ok = parse_json_report(res_ok.stdout)
+        assert rep_ok["outcome"] == "clean"
+        ok_rules = {r["rule_id"]: r["passed"] for r in rep_ok["rules"]}
+        assert ok_rules.get("contract.unique") is True
+        assert ok_rules.get("contract.not_null") is True
+        assert ok_rules.get("contract.row_count_min") is True
+        rep_bad = parse_json_report(res_bad.stdout)
+        assert rep_bad["outcome"] == "finding"
+        assert any(
+            r["rule_id"] == "contract.unique" and r["passed"] is False
+            for r in rep_bad["rules"]
+        ), f"Expected ODCS unique rule failure: {rep_bad['rules']}"
         assert (
             "odcs" in res_strict.stdout.lower() or "odcs" in res_strict.stderr.lower()
         )
@@ -1656,88 +1726,162 @@ schema:
 )
 def test_t1_f9_04_v04_mcp_20_calls(ctx: RunContext) -> None:
     import json as _json
+    import os as _os
+    import re as _re
+    import resource as _resource
     import subprocess as _sp
+    import sys as _sys
+    import tempfile as _tf
 
     if ctx.dry_run or ctx.lakediff_bin is None:
         return
 
     tbl, _ = make_pk_tables(25)
     pp = write_parquet(ctx.tmp_dir / "items.parquet", tbl)
+    outside_fd, outside_name = _tf.mkstemp(suffix=".parquet")
+    _os.close(outside_fd)
+    outside_path = Path(outside_name)
+    symlink_escape = ctx.tmp_dir / "escape.parquet"
+    try:
+        outside_path.write_bytes(pp.read_bytes())
+        symlink_escape.symlink_to(outside_path)
 
-    requests = [
-        {"jsonrpc": "2.0", "id": 1, "method": "server/discover"},
-        {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "ping",
-            "params": {
-                "_meta": {"io.modelcontextprotocol/protocolVersion": "1999-01-01"}
-            },
-        },
-        {
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "initialize",
-            "params": {"protocolVersion": "2025-11-25"},
-        },
-        {
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "lakediff_inspect",
-                "arguments": {"uri": "s3://bucket/a.parquet"},
-            },
-        },
-    ]
-    for idx in range(5, 25):
-        requests.append(
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "server/discover"},
             {
                 "jsonrpc": "2.0",
-                "id": idx,
+                "id": 2,
+                "method": "ping",
+                "params": {
+                    "_meta": {"io.modelcontextprotocol/protocolVersion": "1999-01-01"}
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25"},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
                 "method": "tools/call",
                 "params": {
-                    "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"},
                     "name": "lakediff_inspect",
-                    "arguments": {"uri": str(pp)},
+                    "arguments": {"uri": "s3://bucket/a.parquet"},
                 },
-            }
-        )
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "lakediff_inspect",
+                    "arguments": {"uri": str(ctx.tmp_dir / ".." / outside_path.name)},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "lakediff_inspect",
+                    "arguments": {"uri": str(symlink_escape)},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "lakediff_diff",
+                    "arguments": {
+                        "left_uri": str(pp),
+                        "right_uri": str(pp),
+                        "key": ["id"],
+                    },
+                },
+            },
+        ]
+        for idx in range(8, 28):
+            requests.append(
+                {
+                    "jsonrpc": "2.0",
+                    "id": idx,
+                    "method": "tools/call",
+                    "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+                        },
+                        "name": "lakediff_inspect",
+                        "arguments": {"uri": str(pp)},
+                    },
+                }
+            )
 
-    payload = "\n".join(_json.dumps(r) for r in requests) + "\n"
-    import re as _re
-    import sys as _sys
+        payload = "\n".join(_json.dumps(r) for r in requests) + "\n"
+        base_cmd = [
+            str(ctx.lakediff_bin),
+            "mcp",
+            "--allow-root",
+            str(ctx.tmp_dir),
+            "--memory-limit",
+            "128MiB",
+        ]
+        rss_bytes: int | None = None
+        if _sys.platform == "darwin" and Path("/usr/bin/time").is_file():
+            proc = _sp.run(
+                ["/usr/bin/time", "-l", *base_cmd],
+                input=payload,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            m = _re.search(r"(\d+)\s+maximum resident set size", proc.stderr)
+            assert m is not None, f"missing macOS RSS output: {proc.stderr}"
+            rss_bytes = int(m.group(1))
+        elif Path("/usr/bin/time").is_file():
+            proc = _sp.run(
+                ["/usr/bin/time", "-v", *base_cmd],
+                input=payload,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            m = _re.search(
+                r"Maximum resident set size \(kbytes\):\s*(\d+)", proc.stderr
+            )
+            if m is not None:
+                rss_bytes = int(m.group(1)) * 1024
+        else:
+            proc = _sp.run(
+                base_cmd,
+                input=payload,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
 
-    mcp_cmd = [
-        str(ctx.lakediff_bin),
-        "mcp",
-        "--allow-root",
-        str(ctx.tmp_dir),
-        "--memory-limit",
-        "128MiB",
-    ]
-    if _sys.platform == "darwin":
-        mcp_cmd = ["/usr/bin/time", "-l", *mcp_cmd]
-    proc = _sp.run(
-        mcp_cmd,
-        input=payload,
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    if _sys.platform == "darwin":
-        m = _re.search(r"(\d+)\s+maximum resident set size", proc.stderr)
-        assert m is not None, f"missing RSS output: {proc.stderr}"
-        assert int(m.group(1)) < 128 * 1024 * 1024, f"RSS exceeded 128MiB: {m.group(1)}"
-    lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
-    assert len(lines) == 24
-    responses = [_json.loads(ln) for ln in lines]
-    assert "2026-07-28" in responses[0]["result"]["protocolVersions"]
-    assert responses[1]["error"]["code"] == -32022
-    assert responses[2]["result"]["protocolVersion"] == "2025-11-25"
-    assert responses[3]["result"]["isError"] is True
-    for resp in responses[4:]:
-        assert resp["result"]["isError"] is False
+        if rss_bytes is None:
+            ru_max = _resource.getrusage(_resource.RUSAGE_CHILDREN).ru_maxrss
+            rss_bytes = int(ru_max if _sys.platform == "darwin" else ru_max * 1024)
+        assert rss_bytes < 128 * 1024 * 1024, f"RSS exceeded 128MiB: {rss_bytes}"
+
+        lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+        assert len(lines) == len(requests)
+        responses = [_json.loads(ln) for ln in lines]
+        assert "2026-07-28" in responses[0]["result"]["protocolVersions"]
+        assert responses[1]["error"]["code"] == -32022
+        assert responses[2]["result"]["protocolVersion"] == "2025-11-25"
+        assert responses[3]["result"]["isError"] is True
+        assert responses[4]["result"]["isError"] is True
+        assert responses[5]["result"]["isError"] is True
+        assert responses[6]["result"]["isError"] is False
+        for resp in responses[7:]:
+            assert resp["result"]["isError"] is False
+    finally:
+        symlink_escape.unlink(missing_ok=True)
+        outside_path.unlink(missing_ok=True)
         brief = _json.loads(resp["result"]["content"][0]["text"])
         assert brief["command"] == "inspect"
 
@@ -1785,6 +1929,33 @@ def test_t1_f10_01_v05_keyless_iblt_and_fallback(ctx: RunContext) -> None:
         assert rep_fb["iblt_fast_path"] is False
         assert rep_fb["added"] == 1600
         assert rep_fb["removed"] == 0
+
+    # Asymmetric duplicate multiset multiplicity check (id=1: 2 left vs 1 right; id=2: 1 left vs 3 right)
+    asym_l = pa.table(
+        {
+            "id": pa.array([1, 1, 2], type=pa.int64()),
+            "val": pa.array([10, 10, 20], type=pa.int64()),
+        }
+    )
+    asym_r = pa.table(
+        {
+            "id": pa.array([1, 2, 2, 2], type=pa.int64()),
+            "val": pa.array([10, 20, 20, 20], type=pa.int64()),
+        }
+    )
+    lp_asym = write_parquet(ctx.tmp_dir / "asym_left.parquet", asym_l)
+    rp_asym = write_parquet(ctx.tmp_dir / "asym_right.parquet", asym_r)
+    res_asym = ctx.run_lakediff(
+        ["diff", str(lp_asym), str(rp_asym), "--keyless", "--format", "json"],
+        expected_exit=1,
+    )
+    if not res_asym.skipped:
+        rep_asym = parse_json_report(res_asym.stdout)
+        assert (rep_asym["added"], rep_asym["removed"], rep_asym["modified"]) == (
+            2,
+            1,
+            0,
+        ), f"Asymmetric keyless counts mismatch: {rep_asym}"
 
 
 @REGISTRY.register(
@@ -1947,6 +2118,68 @@ def test_t1_f10_03_v05_page_skip_equivalence(ctx: RunContext) -> None:
                 rep_full["modified"],
             )
 
+    # Duplicate PK interaction with page skipping across --on-dup policies
+    dup_ids = [0, *list(range(n_rows))]
+    dup_vals = ["v_000000", *[f"v_{i:06d}" for i in range(n_rows)]]
+    r_dup_vals = [
+        "v_000000",
+        *["CHANGED" if i == n_rows - 1 else f"v_{i:06d}" for i in range(n_rows)],
+    ]
+    lp_dup = ctx.tmp_dir / "left_dup_p.parquet"
+    rp_dup = ctx.tmp_dir / "right_dup_p.parquet"
+    for p, vals in ((lp_dup, dup_vals), (rp_dup, r_dup_vals)):
+        pq.write_table(
+            pa.table(
+                {
+                    "id": pa.array(dup_ids, type=pa.int64()),
+                    "val": pa.array(vals, type=pa.string()),
+                }
+            ),
+            p,
+            write_page_index=True,
+            data_page_size=256,
+            write_batch_size=100,
+            use_dictionary=False,
+        )
+    for policy, exp_rc in (("error", 2), ("warn", 1), ("match", 1)):
+        res_dp = ctx.run_lakediff(
+            [
+                "diff",
+                str(lp_dup),
+                str(rp_dup),
+                "--key",
+                "id",
+                "--on-dup",
+                policy,
+                "--format",
+                "json",
+            ],
+            expected_exit=exp_rc,
+        )
+        res_dp_full = ctx.run_lakediff(
+            [
+                "diff",
+                str(lp_dup),
+                str(rp_dup),
+                "--key",
+                "id",
+                "--on-dup",
+                policy,
+                "--no-content-prune",
+                "--format",
+                "json",
+            ],
+            expected_exit=exp_rc,
+        )
+        if exp_rc == 1 and not res_dp.skipped and not res_dp_full.skipped:
+            r1 = parse_json_report(res_dp.stdout)
+            r2 = parse_json_report(res_dp_full.stdout)
+            assert (r1["added"], r1["removed"], r1["modified"]) == (
+                r2["added"],
+                r2["removed"],
+                r2["modified"],
+            )
+
 
 @REGISTRY.register(
     "T1-F10-04",
@@ -2078,15 +2311,19 @@ def test_t1_f10_05_sw2_and_stitching_drift(ctx: RunContext) -> None:
             "--format",
             "json",
         ],
-        expected_exit=(0, 1),
+        expected_exit=0,
     )
     if not res_save.skipped and not res_check.skipped:
         rep = parse_json_report(res_check.stdout)
+        assert rep.get("outcome") == "clean"
         vec_drifts = rep.get("vector_drift", [])
         assert len(vec_drifts) == 1, f"rep={rep}"
-        assert vec_drifts[0]["sw2"]["metric_name"] == "sw2_64_rademacher"
-        assert vec_drifts[0]["sw2"]["estimate"] > 0.1
-        assert len(rep.get("stitching_drift", [])) >= 1
+        sw2 = vec_drifts[0]["sw2"]
+        assert sw2["metric_name"] == "sw2_64_rademacher"
+        assert sw2["lower_bound"] <= sw2["estimate"] <= sw2["upper_bound"]
+        assert sw2["estimate"] > 0.1
+        stitch = rep.get("stitching_drift", [])
+        assert len(stitch) >= 1 and stitch[0]["cjsd_bits"] > 0.5
 
 
 @REGISTRY.register(
@@ -2112,7 +2349,12 @@ def test_t1_f10_06_variant_canonical_diff(ctx: RunContext) -> None:
 
     var_field = pa.field(
         "doc",
-        pa.struct([pa.field("metadata", pa.binary(), False), pa.field("value", pa.binary(), True)]),
+        pa.struct(
+            [
+                pa.field("metadata", pa.binary(), False),
+                pa.field("value", pa.binary(), True),
+            ]
+        ),
         nullable=True,
         metadata={b"ARROW:extension:name": b"arrow.parquet.variant"},
     )

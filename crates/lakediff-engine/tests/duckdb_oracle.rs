@@ -20,8 +20,13 @@ fn find_duckdb_binary() -> PathBuf {
         }
     }
     if let Some(path_var) = std::env::var_os("PATH") {
+        let exe_name = if cfg!(windows) {
+            "duckdb.exe"
+        } else {
+            "duckdb"
+        };
         for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("duckdb");
+            let candidate = dir.join(exe_name);
             if candidate.is_file() {
                 return candidate;
             }

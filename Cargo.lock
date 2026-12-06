@@ -1259,7 +1259,7 @@ dependencies = [
 
 [[package]]
 name = "lakediff-cli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "clap",
  "lakediff-core",
@@ -1274,7 +1274,7 @@ dependencies = [
 
 [[package]]
 name = "lakediff-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1294,7 +1294,7 @@ dependencies = [
 
 [[package]]
 name = "lakediff-engine"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1313,7 +1313,7 @@ dependencies = [
 
 [[package]]
 name = "lakediff-source"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
