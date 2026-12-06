@@ -61,13 +61,13 @@ pub struct ExportModifiedPair {
 }
 
 #[derive(Clone)]
-struct ExportColPlan {
-    canonical_name: String,
-    left: ColumnAlignSource,
-    right: ColumnAlignSource,
-    key_type: Option<DataType>,
-    left_type: DataType,
-    right_type: DataType,
+pub(crate) struct ExportColPlan {
+    pub(crate) canonical_name: String,
+    pub(crate) left: ColumnAlignSource,
+    pub(crate) right: ColumnAlignSource,
+    pub(crate) key_type: Option<DataType>,
+    pub(crate) left_type: DataType,
+    pub(crate) right_type: DataType,
 }
 
 /// Streaming Parquet diff writer outputting bounded chunks with ZSTD compression.
@@ -760,7 +760,7 @@ pub async fn write_diff_parquet(
     writer.finish()
 }
 
-fn collect_projected_columns(plan: &SchemaAlignmentPlan, use_left: bool) -> Vec<String> {
+pub(crate) fn collect_projected_columns(plan: &SchemaAlignmentPlan, use_left: bool) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut cols = Vec::new();
     for col in plan.key_columns.iter().chain(plan.value_columns.iter()) {
@@ -774,7 +774,7 @@ fn collect_projected_columns(plan: &SchemaAlignmentPlan, use_left: bool) -> Vec<
     cols
 }
 
-fn build_hydration_requests(locs: &[RowLoc]) -> Vec<HydrationRequest> {
+pub(crate) fn build_hydration_requests(locs: &[RowLoc]) -> Vec<HydrationRequest> {
     if locs.is_empty() {
         return Vec::new();
     }
@@ -798,7 +798,7 @@ fn build_hydration_requests(locs: &[RowLoc]) -> Vec<HydrationRequest> {
         .collect()
 }
 
-fn index_hydrated(batches: &[HydratedBatch]) -> HashMap<(u32, u32), (usize, usize)> {
+pub(crate) fn index_hydrated(batches: &[HydratedBatch]) -> HashMap<(u32, u32), (usize, usize)> {
     let mut map = HashMap::new();
     for (b_idx, hb) in batches.iter().enumerate() {
         for (r_idx, &row_offset) in hb.row_offsets.iter().enumerate() {
@@ -808,7 +808,7 @@ fn index_hydrated(batches: &[HydratedBatch]) -> HashMap<(u32, u32), (usize, usiz
     map
 }
 
-fn resolve_key_plans(
+pub(crate) fn resolve_key_plans(
     key_cols: &[AlignedColumn],
     left_schema: Option<&Schema>,
     right_schema: &Schema,
@@ -834,7 +834,7 @@ fn resolve_key_plans(
     Ok(out)
 }
 
-fn resolve_value_plans(
+pub(crate) fn resolve_value_plans(
     val_cols: &[AlignedColumn],
     left_schema: Option<&Schema>,
     right_schema: &Schema,
@@ -1176,7 +1176,7 @@ fn hash_single_default_scalar(
     Ok(hasher.hash_columns_with_defaults(&one_row, &[spec])?[0])
 }
 
-fn hash_col_across_batches(
+pub(crate) fn hash_col_across_batches(
     batches: &[HydratedBatch],
     idx_map: &HashMap<(u32, u32), (usize, usize)>,
     canonical_name: &str,
@@ -1237,7 +1237,7 @@ enum CellSource<'a> {
     Scalar(&'a DefaultScalar),
 }
 
-fn gather_from_batches(
+pub(crate) fn gather_from_batches(
     batches: &[HydratedBatch],
     idx_map: &HashMap<(u32, u32), (usize, usize)>,
     col_src: &ColumnAlignSource,

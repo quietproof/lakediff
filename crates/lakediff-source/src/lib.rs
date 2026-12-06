@@ -63,6 +63,100 @@ pub async fn open_source(uri: &str) -> Result<Box<dyn LakeSource>> {
     }
 }
 
+/// Open a dataset composed of an explicit list of Parquet files (manifest-pinned file sets).
+///
+/// Every entry must be a local path (or `file://`) or every entry must be an object URI in the
+/// same bucket/container. Entries are verified to exist (fail closed), de-duplicated (duplicates
+/// are an error), and sorted; nothing else in the containing directory/prefix is scanned.
+pub async fn open_source_files(
+    uri_display: String,
+    files: &[String],
+) -> Result<Box<dyn LakeSource>> {
+    if files.is_empty() {
+        return Err(lakediff_core::LakeDiffError::InvalidUri {
+            uri: uri_display,
+            reason: "explicit file list is empty".to_owned(),
+        });
+    }
+    let parsed: Vec<SourceUri> = files
+        .iter()
+        .map(|f| SourceUri::parse(f))
+        .collect::<Result<_>>()?;
+    if parsed.iter().all(|u| matches!(u, SourceUri::LocalPath(_))) {
+        let paths: Vec<std::path::PathBuf> = parsed
+            .into_iter()
+            .filter_map(|u| match u {
+                SourceUri::LocalPath(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        return Ok(Box::new(LocalParquetSource::from_files(
+            uri_display,
+            &paths,
+        )?));
+    }
+    if parsed
+        .iter()
+        .any(|u| matches!(u, SourceUri::LocalPath(_) | SourceUri::DuckLake { .. }))
+    {
+        return Err(lakediff_core::LakeDiffError::InvalidUri {
+            uri: uri_display,
+            reason: "explicit file lists cannot mix local paths, DuckLake catalogs, and object-store URIs"
+                .to_owned(),
+        });
+    }
+    Ok(Box::new(RemoteParquetSource::from_explicit_uris(
+        uri_display,
+        &parsed,
+    )?))
+}
+
+/// Read an `@filelist` file: one path/URI per line, `#` comments and blank lines ignored, and
+/// relative local entries resolved against the list file's directory.
+pub fn read_file_list(list_path: &std::path::Path) -> Result<Vec<String>> {
+    let content = std::fs::read_to_string(list_path).map_err(|e| {
+        lakediff_core::LakeDiffError::InvalidUri {
+            uri: list_path.display().to_string(),
+            reason: format!("cannot read file list: {e}"),
+        }
+    })?;
+    let base = list_path.parent().map(std::path::Path::to_path_buf);
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let entry = line.trim();
+        if entry.is_empty() || entry.starts_with('#') {
+            continue;
+        }
+        let is_uri = entry.contains("://");
+        let p = std::path::Path::new(entry);
+        if !is_uri
+            && p.is_relative()
+            && let Some(b) = &base
+            && !b.as_os_str().is_empty()
+        {
+            out.push(b.join(p).to_string_lossy().into_owned());
+        } else {
+            out.push(entry.to_owned());
+        }
+    }
+    if out.is_empty() {
+        return Err(lakediff_core::LakeDiffError::InvalidUri {
+            uri: list_path.display().to_string(),
+            reason: "file list contains no entries".to_owned(),
+        });
+    }
+    Ok(out)
+}
+
+/// Open `spec`: either a normal URI, or `@path/to/list.txt` naming an explicit file list.
+pub async fn open_source_spec(spec: &str) -> Result<Box<dyn LakeSource>> {
+    if let Some(list) = spec.strip_prefix('@') {
+        let files = read_file_list(std::path::Path::new(list))?;
+        return open_source_files(spec.to_owned(), &files).await;
+    }
+    open_source(spec).await
+}
+
 #[cfg(test)]
 #[cfg_attr(test, allow(clippy::unwrap_used))]
 mod tests {

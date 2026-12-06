@@ -202,6 +202,54 @@ impl LocalParquetSource {
         })
     }
 
+    /// Create a `LocalParquetSource` over an explicit, manifest-pinned list of Parquet files.
+    ///
+    /// Files are de-duplicated (duplicates are an error), sorted lexicographically for a stable
+    /// `file_idx` assignment, and must all exist as regular files. No directory globbing happens
+    /// and no Hive partition columns are synthesized (same as passing single files).
+    pub fn from_files(uri_display: String, files: &[PathBuf]) -> Result<Self> {
+        if files.is_empty() {
+            return Err(LakeDiffError::InvalidUri {
+                uri: uri_display,
+                reason: "explicit file list is empty".to_owned(),
+            });
+        }
+        let mut sorted: Vec<PathBuf> = Vec::with_capacity(files.len());
+        for f in files {
+            let meta = std::fs::metadata(f).map_err(|e| LakeDiffError::InvalidUri {
+                uri: f.display().to_string(),
+                reason: format!("listed file is missing or unreadable: {e}"),
+            })?;
+            if !meta.is_file() {
+                return Err(LakeDiffError::InvalidUri {
+                    uri: f.display().to_string(),
+                    reason: "listed path is not a regular file".to_owned(),
+                });
+            }
+            sorted.push(f.clone());
+        }
+        sorted.sort();
+        if let Some(w) = sorted.windows(2).find(|w| w[0] == w[1]) {
+            return Err(LakeDiffError::InvalidUri {
+                uri: uri_display,
+                reason: format!(
+                    "explicit file list contains `{}` more than once",
+                    w[0].display()
+                ),
+            });
+        }
+        let cached_hydration_meta = Arc::new((0..sorted.len()).map(|_| OnceLock::new()).collect());
+        let cached_file_identities = Arc::new((0..sorted.len()).map(|_| OnceLock::new()).collect());
+        Ok(Self {
+            uri_display,
+            root_dir: None,
+            files: sorted,
+            cached_footers: Arc::new(OnceLock::new()),
+            cached_hydration_meta,
+            cached_file_identities,
+        })
+    }
+
     fn compute_channel_cap(&self, opts: &ScanOptions) -> usize {
         if let Some(metas) = self.cached_footers.get() {
             let mut max_est_reader_bytes = 0_u64;

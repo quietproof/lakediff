@@ -56,10 +56,12 @@ use parquet::file::metadata::PageIndexPolicy;
 use tokio::sync::mpsc;
 
 use crate::diff_export::{DiffParquetWriter, ExportModifiedPair, ExportRemovedRow};
+use crate::dirty_keys::DirtyKeysWriter;
 use crate::report::{
     AttributionMode, ColumnAttributionDetail, ColumnTransitionSummary, DiffReport, DiffSample,
-    ExitOutcome, Finding, MaxDiffThreshold, OnDupPolicy, RuleResult, SampleKind,
-    SegmentAttribution, Severity, TransitionPair, VectorDiffSummary,
+    DuplicateKeySample, DuplicateKeyStats, ExitOutcome, Finding, MaxDiffThreshold, OnDupPolicy,
+    OrderedJsonMap, RuleResult, SampleKind, SegmentAttribution, Severity, TransitionPair,
+    VectorDiffSummary,
 };
 use crate::snapshot::DUCKLAKE_ROW_ID_COL;
 use crate::tier0_meta::compute_ducklake_prune_plan;
@@ -233,6 +235,50 @@ struct DupCandidate {
     pk_hash: u128,
     count: u64,
     loc: Option<RowLoc>,
+}
+
+/// Exact per-side duplicate accounting plus a bounded, deterministic top-N candidate list.
+#[derive(Clone, Debug, Default)]
+struct DupSideAcc {
+    participating_rows: u64,
+    distinct_keys: u64,
+    top: Vec<DupCandidate>,
+}
+
+impl DupSideAcc {
+    fn record(&mut self, cand: DupCandidate, limit: usize) {
+        self.participating_rows = self.participating_rows.saturating_add(cand.count);
+        self.distinct_keys = self.distinct_keys.saturating_add(1);
+        self.offer(cand, limit);
+    }
+
+    fn offer(&mut self, cand: DupCandidate, limit: usize) {
+        if limit == 0 {
+            return;
+        }
+        let rank = |c: &DupCandidate| (std::cmp::Reverse(c.count), c.pk_hash);
+        if self.top.len() >= limit
+            && self
+                .top
+                .last()
+                .is_some_and(|worst| rank(&cand) >= rank(worst))
+        {
+            return;
+        }
+        let pos = self.top.partition_point(|c| rank(c) < rank(&cand));
+        self.top.insert(pos, cand);
+        self.top.truncate(limit);
+    }
+
+    fn merge(&mut self, other: Self, limit: usize) {
+        self.participating_rows = self
+            .participating_rows
+            .saturating_add(other.participating_rows);
+        self.distinct_keys = self.distinct_keys.saturating_add(other.distinct_keys);
+        for cand in other.top {
+            self.offer(cand, limit);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -431,8 +477,8 @@ struct DiffAccumulator {
     duplicate_pk_count: u64,
     left_duplicate_pk_count: u64,
     right_duplicate_pk_count: u64,
-    left_dup_top: Vec<DupCandidate>,
-    right_dup_top: Vec<DupCandidate>,
+    left_dup_side: DupSideAcc,
+    right_dup_side: DupSideAcc,
     dup_sample_limit: usize,
     max_key_multiplicity: u64,
     on_dup: OnDupPolicy,
@@ -447,6 +493,8 @@ struct DiffAccumulator {
     export_added: Option<SpillableSeq<RowLoc, 8>>,
     export_removed: Option<SpillableSeq<ExportRemovedRow, 32>>,
     export_mod: Option<SpillableSeq<(RowLoc, RowLoc), 16>>,
+    /// `--against` snapshot mode: right locations of modified rows (dirty-key export only).
+    export_mod_snap: Option<SpillableSeq<RowLoc, 8>>,
     triage_limit: usize,
     triage_added_cands: Vec<(u128, RowLoc)>,
     triage_removed_cands: Vec<(u128, RowLoc)>,
@@ -465,7 +513,7 @@ impl DiffAccumulator {
         let tolerance_active = opts.float_abs_tol.is_some()
             || opts.float_rel_tol.is_some()
             || opts.min_cosine.is_some();
-        let write_diff_active = opts.write_diff.is_some();
+        let write_diff_active = opts.write_diff.is_some() || opts.write_dirty_keys.is_some();
         let live = opts.against_snap.is_none();
         let triage_limit = if opts.write_triage_pack.is_some() {
             effective_triage_limit(opts.triage_limit)
@@ -484,8 +532,8 @@ impl DiffAccumulator {
             duplicate_pk_count: 0,
             left_duplicate_pk_count: 0,
             right_duplicate_pk_count: 0,
-            left_dup_top: Vec::new(),
-            right_dup_top: Vec::new(),
+            left_dup_side: DupSideAcc::default(),
+            right_dup_side: DupSideAcc::default(),
             dup_sample_limit: opts.duplicate_sample_limit,
             max_key_multiplicity: 0,
             on_dup: opts.on_dup,
@@ -504,13 +552,22 @@ impl DiffAccumulator {
                 .then(|| SpillableSeq::new(encode_removed_row, decode_removed_row)),
             export_mod: (write_diff_active && live && !tolerance_active)
                 .then(|| SpillableSeq::new(encode_attr_pair, decode_attr_pair)),
+            export_mod_snap: (opts.write_dirty_keys.is_some() && !live)
+                .then(|| SpillableSeq::new(encode_row_loc, decode_row_loc)),
             triage_limit,
             triage_added_cands: Vec::with_capacity(triage_limit.min(64)),
             triage_removed_cands: Vec::with_capacity(triage_limit.min(64)),
         }
     }
 
-    fn record_dup(&mut self, pk_hash: u128, left_total: usize, right_total: usize) -> Result<()> {
+    fn record_dup(
+        &mut self,
+        pk_hash: u128,
+        left_total: usize,
+        right_total: usize,
+        left_loc: Option<RowLoc>,
+        right_loc: Option<RowLoc>,
+    ) -> Result<()> {
         if left_total > 1 || right_total > 1 {
             match self.on_dup {
                 OnDupPolicy::Error => {
@@ -532,10 +589,46 @@ impl DiffAccumulator {
                         .max_key_multiplicity
                         .max(left_total as u64)
                         .max(right_total as u64);
+                    if left_total > 1 {
+                        self.left_dup_side.record(
+                            DupCandidate {
+                                pk_hash,
+                                count: left_total as u64,
+                                loc: left_loc,
+                            },
+                            self.dup_sample_limit,
+                        );
+                    }
+                    if right_total > 1 {
+                        self.right_dup_side.record(
+                            DupCandidate {
+                                pk_hash,
+                                count: right_total as u64,
+                                loc: right_loc,
+                            },
+                            self.dup_sample_limit,
+                        );
+                    }
                 }
             }
         }
         Ok(())
+    }
+
+    fn merge_dup_sides_from(&mut self, other: &mut Self) {
+        let limit = self.dup_sample_limit;
+        self.left_dup_side
+            .merge(std::mem::take(&mut other.left_dup_side), limit);
+        self.right_dup_side
+            .merge(std::mem::take(&mut other.right_dup_side), limit);
+    }
+
+    fn reset_dups(&mut self) {
+        self.duplicate_pk_count = 0;
+        self.left_duplicate_pk_count = 0;
+        self.right_duplicate_pk_count = 0;
+        self.left_dup_side = DupSideAcc::default();
+        self.right_dup_side = DupSideAcc::default();
     }
 
     fn offer_added(&mut self, pk_hash: u128, loc: RowLoc) -> Result<()> {
@@ -597,6 +690,11 @@ impl DiffAccumulator {
         if self.mod_cands.len() < self.sample_limit {
             self.mod_cands.push((pk_hash, left_loc, right_loc));
         }
+        if left_loc.is_none()
+            && let Some(seq) = self.export_mod_snap.as_mut()
+        {
+            seq.push(right_loc)?;
+        }
         if !self.against_snap
             && let Some(l_loc) = left_loc
         {
@@ -645,6 +743,13 @@ impl DiffAccumulator {
             .transpose()
     }
 
+    fn take_export_mod_snap_stream(&mut self) -> Result<Option<SeqStream<RowLoc, 8>>> {
+        self.export_mod_snap
+            .take()
+            .map(SpillableSeq::into_stream)
+            .transpose()
+    }
+
     fn take_export_mod_stream(&mut self) -> Result<Option<SeqStream<(RowLoc, RowLoc), 16>>> {
         self.export_mod
             .take()
@@ -667,6 +772,15 @@ fn validate_tolerance_opts(opts: &DiffOptions) -> Result<Option<(f64, f64)>> {
         return Err(LakeDiffError::InvalidContract(
             "cannot specify both --key and --keyless".to_owned(),
         ));
+    }
+    if opts.keyless && opts.write_dirty_keys.is_some() {
+        return Err(LakeDiffError::InvalidContract(
+            "--write-dirty-keys requires a keyed diff and cannot be combined with --keyless"
+                .to_owned(),
+        ));
+    }
+    if let Some(path) = &opts.write_dirty_keys {
+        crate::dirty_keys::DirtyKeysFormat::from_path(path)?;
     }
     if opts.keyless && opts.against_snap.is_some() {
         return Err(LakeDiffError::InvalidContract(
@@ -695,46 +809,89 @@ fn validate_tolerance_opts(opts: &DiffOptions) -> Result<Option<(f64, f64)>> {
     }
 }
 
+/// Paths and row counts produced by the streamed `--write-diff` / `--write-dirty-keys` exports.
+#[derive(Default)]
+struct ExportOutcome {
+    diff: Option<(String, u64)>,
+    dirty: Option<(String, u64)>,
+}
+
+/// Location streams captured during the merge-join, consumed exactly once by every export.
+struct ExportStreams {
+    added: Option<SeqStream<RowLoc, 8>>,
+    removed: Option<SeqStream<ExportRemovedRow, 32>>,
+    modified: Option<SeqStream<(RowLoc, RowLoc), 16>>,
+    modified_snap: Option<SeqStream<RowLoc, 8>>,
+}
+
+/// Stream every requested row export in one bounded pass over the spillable location queues.
 #[allow(clippy::too_many_arguments)]
-async fn stream_export_diff_parquet(
-    export_path: &Path,
+async fn stream_exports(
+    opts: &DiffOptions,
     left: Option<&dyn LakeSource>,
     right: &dyn LakeSource,
     left_schema: Option<&Schema>,
     right_schema: &Schema,
     plan: &SchemaAlignmentPlan,
-    added_stream: Option<SeqStream<RowLoc, 8>>,
-    removed_stream: Option<SeqStream<ExportRemovedRow, 32>>,
-    modified_stream: Option<SeqStream<(RowLoc, RowLoc), 16>>,
-    budget: &MemoryBudget,
+    streams: ExportStreams,
     est_row_bytes: usize,
-) -> Result<(String, u64)> {
-    let mut writer = DiffParquetWriter::try_new(
-        export_path,
-        left_schema,
-        right_schema,
-        plan,
-        budget,
-        est_row_bytes,
-    )?;
+    tolerance: Option<(f64, f64)>,
+) -> Result<ExportOutcome> {
+    if opts.write_diff.is_none() && opts.write_dirty_keys.is_none() {
+        return Ok(ExportOutcome::default());
+    }
+    let budget = opts.budget.as_ref();
+    let mut diff_writer = match &opts.write_diff {
+        Some(path) => Some(DiffParquetWriter::try_new(
+            path,
+            left_schema,
+            right_schema,
+            plan,
+            budget,
+            est_row_bytes,
+        )?),
+        None => None,
+    };
+    let mut dirty_writer = match &opts.write_dirty_keys {
+        Some(path) => Some(DirtyKeysWriter::try_new(
+            path,
+            left_schema,
+            right_schema,
+            plan,
+            budget,
+            est_row_bytes,
+            tolerance,
+        )?),
+        None => None,
+    };
     let projected_cols = plan.key_columns.len() + plan.value_columns.len();
     let stream_chunk = budget
         .adaptive_hydration_chunk_size(est_row_bytes, projected_cols)
         .max(1);
 
-    if let Some(mut stream) = added_stream {
+    if let Some(mut stream) = streams.added {
         let mut buf = Vec::new();
         while stream.next_chunk(stream_chunk, &mut buf)? {
-            writer.write_added_chunk(right, &buf, budget).await?;
+            if let Some(w) = diff_writer.as_mut() {
+                w.write_added_chunk(right, &buf, budget).await?;
+            }
+            if let Some(w) = dirty_writer.as_mut() {
+                w.write_added_chunk(right, &buf, budget).await?;
+            }
         }
     }
-    if let Some(mut stream) = removed_stream {
+    if let Some(mut stream) = streams.removed {
         let mut buf = Vec::new();
         while stream.next_chunk(stream_chunk, &mut buf)? {
-            writer.write_removed_chunk(left, &buf, budget).await?;
+            if let Some(w) = diff_writer.as_mut() {
+                w.write_removed_chunk(left, &buf, budget).await?;
+            }
+            if let Some(w) = dirty_writer.as_mut() {
+                w.write_removed_chunk(left, &buf, budget).await?;
+            }
         }
     }
-    if let Some(mut stream) = modified_stream {
+    if let Some(mut stream) = streams.modified {
         let mut raw_buf = Vec::new();
         let mut pairs = Vec::new();
         while stream.next_chunk(stream_chunk, &mut raw_buf)? {
@@ -744,14 +901,38 @@ async fn stream_export_diff_parquet(
                     .iter()
                     .map(|&(l, r)| ExportModifiedPair { left: l, right: r }),
             );
-            writer
-                .write_modified_chunk(left, right, &pairs, budget)
-                .await?;
+            if let Some(w) = diff_writer.as_mut() {
+                w.write_modified_chunk(left, right, &pairs, budget).await?;
+            }
+            if let Some(w) = dirty_writer.as_mut() {
+                let left_src = left.ok_or_else(|| {
+                    LakeDiffError::InvalidContract(
+                        "cannot export modified dirty keys without the left source".to_owned(),
+                    )
+                })?;
+                w.write_modified_chunk(left_src, right, &pairs, budget)
+                    .await?;
+            }
+        }
+    }
+    if let Some(mut stream) = streams.modified_snap {
+        let mut buf = Vec::new();
+        while stream.next_chunk(stream_chunk, &mut buf)? {
+            if let Some(w) = dirty_writer.as_mut() {
+                w.write_modified_right_only_chunk(right, &buf, budget)
+                    .await?;
+            }
         }
     }
 
-    let exported_rows = writer.finish()?;
-    Ok((export_path.display().to_string(), exported_rows))
+    let mut out = ExportOutcome::default();
+    if let (Some(w), Some(path)) = (diff_writer, &opts.write_diff) {
+        out.diff = Some((path.display().to_string(), w.finish()?));
+    }
+    if let (Some(w), Some(path)) = (dirty_writer, &opts.write_dirty_keys) {
+        out.dirty = Some((path.display().to_string(), w.finish()?));
+    }
+    Ok(out)
 }
 
 /// Execute a Tier 2 primary-key diff between two [`LakeSource`]s or between a `.snap` baseline
@@ -1219,9 +1400,7 @@ pub async fn tier2_diff(
             )
             .await?;
         }
-        acc.duplicate_pk_count = 0;
-        acc.left_duplicate_pk_count = 0;
-        acc.right_duplicate_pk_count = 0;
+        acc.reset_dups();
     } else {
         let try_in_mem = !opts.force_spill
             && max_rows > 0
@@ -1350,25 +1529,66 @@ pub async fn tier2_diff(
         (None, 0)
     };
 
-    let (exported_diff_path, exported_diff_rows) = if let Some(export_path) = &opts.write_diff {
-        let (path_str, rows) = stream_export_diff_parquet(
-            export_path,
-            Some(left),
-            right,
-            Some(&align_left_schema),
-            &align_right_schema,
-            &plan,
-            acc.take_export_added_stream()?,
-            acc.take_export_removed_stream()?,
-            phase2.truly_modified_export,
-            &opts.budget,
-            est_row_bytes,
-        )
-        .await?;
-        (Some(path_str), rows)
-    } else {
-        (None, 0)
+    let exports = stream_exports(
+        opts,
+        Some(left),
+        right,
+        Some(&align_left_schema),
+        &align_right_schema,
+        &plan,
+        ExportStreams {
+            added: acc.take_export_added_stream()?,
+            removed: acc.take_export_removed_stream()?,
+            modified: phase2.truly_modified_export,
+            modified_snap: None,
+        },
+        est_row_bytes,
+        tol,
+    )
+    .await?;
+    let (exported_diff_path, exported_diff_rows) = match exports.diff {
+        Some((p, rows)) => (Some(p), rows),
+        None => (None, 0),
     };
+    let (dirty_keys_path, dirty_key_count) = match exports.dirty {
+        Some((p, rows)) => (Some(p), Some(rows)),
+        None => (None, None),
+    };
+    let left_dup_samples = hydrate_dup_samples(
+        Some(left),
+        &plan,
+        true,
+        &acc.left_dup_side.top,
+        &opts.budget,
+    )
+    .await?;
+    let right_dup_samples = hydrate_dup_samples(
+        Some(right),
+        &plan,
+        false,
+        &acc.right_dup_side.top,
+        &opts.budget,
+    )
+    .await?;
+    let (left_dup_stats, right_dup_stats) =
+        if opts.on_dup == OnDupPolicy::Error || is_keyless_multiset {
+            (None, None)
+        } else {
+            (
+                Some(dup_stats(
+                    &effective_keys,
+                    left_meta.total_rows,
+                    acc.left_duplicate_pk_count,
+                    &acc.left_dup_side,
+                )),
+                Some(dup_stats(
+                    &effective_keys,
+                    right_meta.total_rows,
+                    acc.right_duplicate_pk_count,
+                    &acc.right_dup_side,
+                )),
+            )
+        };
 
     let (shapley_attributions, global_metric_sums) = if run_shapley_observer {
         run_shapley_and_sum_observer(
@@ -1501,10 +1721,10 @@ pub async fn tier2_diff(
         duplicate_pk_count: acc.duplicate_pk_count,
         left_duplicate_pk_count: acc.left_duplicate_pk_count,
         right_duplicate_pk_count: acc.right_duplicate_pk_count,
-        left_duplicate_pk_samples: Vec::new(),
-        right_duplicate_pk_samples: Vec::new(),
-        left_duplicate_stats: None,
-        right_duplicate_stats: None,
+        left_duplicate_pk_samples: left_dup_samples,
+        right_duplicate_pk_samples: right_dup_samples,
+        left_duplicate_stats: left_dup_stats,
+        right_duplicate_stats: right_dup_stats,
         canonicalized_float_count,
         baseline_hash_only: false,
         schema_diff: report_schema_diff,
@@ -1524,8 +1744,8 @@ pub async fn tier2_diff(
         vector_diff: phase2.vector_diff,
         triage_pack_path,
         triage_pack_rows,
-        dirty_keys_path: None,
-        dirty_key_count: None,
+        dirty_keys_path,
+        dirty_key_count,
         findings,
         outcome,
     })
@@ -1943,36 +2163,52 @@ async fn diff_against_snap(
     )
     .await?;
 
-    let (exported_diff_path, exported_diff_rows) = if let Some(export_path) = &opts.write_diff {
-        if acc.modified > 0 {
-            return Err(LakeDiffError::InvalidContract(
-                "--write-diff cannot export modified rows in --against snapshot mode because baseline left values are not stored in .snap files"
-                    .to_owned(),
-            ));
-        }
-        let snap_est_row_bytes = if right_fp.est_row_bytes > 0 {
-            right_fp.est_row_bytes
-        } else {
-            right_meta.est_row_bytes
-        };
-        let (path_str, rows) = stream_export_diff_parquet(
-            export_path,
-            None,
-            right,
-            Some(&align_right_schema),
-            &align_right_schema,
-            &plan,
-            acc.take_export_added_stream()?,
-            acc.take_export_removed_stream()?,
-            None,
-            &opts.budget,
-            snap_est_row_bytes,
-        )
-        .await?;
-        (Some(path_str), rows)
+    if opts.write_diff.is_some() && acc.modified > 0 {
+        return Err(LakeDiffError::InvalidContract(
+            "--write-diff cannot export modified rows in --against snapshot mode because baseline left values are not stored in .snap files"
+                .to_owned(),
+        ));
+    }
+    let snap_est_row_bytes = if right_fp.est_row_bytes > 0 {
+        right_fp.est_row_bytes
     } else {
-        (None, 0)
+        right_meta.est_row_bytes
     };
+    let exports = stream_exports(
+        opts,
+        None,
+        right,
+        Some(&align_right_schema),
+        &align_right_schema,
+        &plan,
+        ExportStreams {
+            added: acc.take_export_added_stream()?,
+            removed: acc.take_export_removed_stream()?,
+            modified: None,
+            modified_snap: acc.take_export_mod_snap_stream()?,
+        },
+        snap_est_row_bytes,
+        None,
+    )
+    .await?;
+    let (exported_diff_path, exported_diff_rows) = match exports.diff {
+        Some((p, rows)) => (Some(p), rows),
+        None => (None, 0),
+    };
+    let (dirty_keys_path, dirty_key_count) = match exports.dirty {
+        Some((p, rows)) => (Some(p), Some(rows)),
+        None => (None, None),
+    };
+    let left_dup_samples =
+        hydrate_dup_samples(None, &plan, true, &acc.left_dup_side.top, &opts.budget).await?;
+    let right_dup_samples = hydrate_dup_samples(
+        Some(right),
+        &plan,
+        false,
+        &acc.right_dup_side.top,
+        &opts.budget,
+    )
+    .await?;
 
     if opts.on_dup == OnDupPolicy::Warn && acc.duplicate_pk_count > 0 {
         findings.push(Finding {
@@ -2088,6 +2324,25 @@ async fn diff_against_snap(
         },
     );
 
+    let (left_dup_stats, right_dup_stats) = if opts.on_dup == OnDupPolicy::Error {
+        (None, None)
+    } else {
+        (
+            Some(dup_stats(
+                &effective_keys,
+                left_rows,
+                acc.left_duplicate_pk_count,
+                &acc.left_dup_side,
+            )),
+            Some(dup_stats(
+                &effective_keys,
+                right_meta.total_rows,
+                acc.right_duplicate_pk_count,
+                &acc.right_dup_side,
+            )),
+        )
+    };
+
     Ok(DiffReport {
         left_uri: snap_path.display().to_string(),
         right_uri: right_meta.uri,
@@ -2115,10 +2370,10 @@ async fn diff_against_snap(
         duplicate_pk_count: acc.duplicate_pk_count,
         left_duplicate_pk_count: acc.left_duplicate_pk_count,
         right_duplicate_pk_count: acc.right_duplicate_pk_count,
-        left_duplicate_pk_samples: Vec::new(),
-        right_duplicate_pk_samples: Vec::new(),
-        left_duplicate_stats: None,
-        right_duplicate_stats: None,
+        left_duplicate_pk_samples: left_dup_samples,
+        right_duplicate_pk_samples: right_dup_samples,
+        left_duplicate_stats: left_dup_stats,
+        right_duplicate_stats: right_dup_stats,
         canonicalized_float_count,
         baseline_hash_only: true,
         schema_diff,
@@ -2138,8 +2393,8 @@ async fn diff_against_snap(
         vector_diff: Vec::new(),
         triage_pack_path: None,
         triage_pack_rows: 0,
-        dirty_keys_path: None,
-        dirty_key_count: None,
+        dirty_keys_path,
+        dirty_key_count,
         findings,
         outcome,
     })
@@ -2976,6 +3231,8 @@ fn merge_bucket_external_kway(
         };
         let has_l = next_l.is_some_and(|l| l.pk_hash == pk);
         let has_r = next_r.is_some_and(|r| r.pk_hash == pk);
+        let first_l_loc = next_l.filter(|l| l.pk_hash == pk).map(|l| l.loc);
+        let first_r_loc = next_r.filter(|r| r.pk_hash == pk).map(|r| r.loc);
 
         if has_l && has_r {
             let mut left_count = 0usize;
@@ -3019,7 +3276,7 @@ fn merge_bucket_external_kway(
                 }
             }
 
-            acc.record_dup(pk, left_count, right_count)?;
+            acc.record_dup(pk, left_count, right_count, first_l_loc, first_r_loc)?;
             drain_unmatched_loc_queues(acc, pk, unmatched_l, unmatched_r)?;
         } else if has_l {
             let mut left_count = 0usize;
@@ -3032,7 +3289,7 @@ fn merge_bucket_external_kway(
                 l_queue.push(lr.loc)?;
                 next_l = left_merger.pop_next_by(cmp_inflight_record)?;
             }
-            acc.record_dup(pk, left_count, 0)?;
+            acc.record_dup(pk, left_count, 0, first_l_loc, None)?;
             let mut l_iter = l_queue.into_reader()?;
             while let Some(loc) = l_iter.next_loc()? {
                 acc.offer_removed_loc(pk, loc)?;
@@ -3048,7 +3305,7 @@ fn merge_bucket_external_kway(
                 r_queue.push(rr.loc)?;
                 next_r = right_merger.pop_next_by(cmp_inflight_record)?;
             }
-            acc.record_dup(pk, 0, right_count)?;
+            acc.record_dup(pk, 0, right_count, None, first_r_loc)?;
             let mut r_iter = r_queue.into_reader()?;
             while let Some(loc) = r_iter.next_loc()? {
                 acc.offer_added(pk, loc)?;
@@ -3146,6 +3403,7 @@ fn run_parallel_bucket_pool(
         && (opts.attribution_exact
             || tolerance_active
             || opts.write_diff.is_some()
+            || opts.write_dirty_keys.is_some()
             || opts.write_triage_pack.is_some()
             || !opts.vector_columns.is_empty());
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
@@ -3241,6 +3499,7 @@ fn run_parallel_bucket_pool(
             .right_duplicate_pk_count
             .saturating_add(local_acc.right_duplicate_pk_count);
         acc.max_key_multiplicity = acc.max_key_multiplicity.max(local_acc.max_key_multiplicity);
+        acc.merge_dup_sides_from(local_acc);
         for (pk, loc) in std::mem::take(&mut local_acc.added_cands) {
             if acc.added_cands.len() < acc.sample_limit {
                 acc.added_cands.push((pk, loc));
@@ -3508,7 +3767,13 @@ fn process_pk_group(
     left_grp: &[InFlightRecord],
     right_grp: &[InFlightRecord],
 ) -> Result<()> {
-    acc.record_dup(pk_hash, left_total, right_total)?;
+    acc.record_dup(
+        pk_hash,
+        left_total,
+        right_total,
+        left_grp.first().map(|r| r.loc),
+        right_grp.first().map(|r| r.loc),
+    )?;
 
     if left_grp.len() == 1 && right_grp.len() == 1 {
         if left_grp[0].val_hash != right_grp[0].val_hash {
@@ -3727,7 +3992,13 @@ fn process_snap_group(
     snap_grp: &[SnapRecord],
     right_grp: &[InFlightRecord],
 ) -> Result<()> {
-    acc.record_dup(pk_hash, snap_grp.len(), right_grp.len())?;
+    acc.record_dup(
+        pk_hash,
+        snap_grp.len(),
+        right_grp.len(),
+        None,
+        right_grp.first().map(|r| r.loc),
+    )?;
 
     if snap_grp.len() == 1 && right_grp.len() == 1 {
         if snap_grp[0].val_hash != right_grp[0].val_hash {
@@ -3813,7 +4084,7 @@ struct Phase2AttrEval {
     triage_collector: Option<TriageCollector>,
 }
 
-fn is_float_data_type(dt: &DataType) -> bool {
+pub(crate) fn is_float_data_type(dt: &DataType) -> bool {
     match dt {
         DataType::Float16 | DataType::Float32 | DataType::Float64 => true,
         DataType::Dictionary(_, val_dt) => is_float_data_type(val_dt),
@@ -3849,7 +4120,7 @@ fn is_aligned_float_column(
     l_ok && r_ok && (l_concrete || r_concrete)
 }
 
-fn unwrap_arrow_float_value(arr: &dyn Array, row: usize) -> Option<f64> {
+pub(crate) fn unwrap_arrow_float_value(arr: &dyn Array, row: usize) -> Option<f64> {
     if row >= arr.len() || arr.is_null(row) {
         return None;
     }
@@ -3929,7 +4200,7 @@ fn extract_float_cell_value(
     }
 }
 
-fn float_values_within_tolerance(
+pub(crate) fn float_values_within_tolerance(
     l: Option<f64>,
     r: Option<f64>,
     abs_tol: f64,
@@ -4371,7 +4642,7 @@ async fn evaluate_phase2_attribution_and_tolerance(
     let mut within_tolerance_rows: u64 = 0;
     let mut truly_modified_cands: Vec<(u128, Option<RowLoc>, RowLoc)> = Vec::new();
     let mut truly_modified_export_acc: Option<SpillableSeq<(RowLoc, RowLoc), 16>> =
-        (tolerance_active && opts.write_diff.is_some())
+        (tolerance_active && (opts.write_diff.is_some() || opts.write_dirty_keys.is_some()))
             .then(|| SpillableSeq::new(encode_attr_pair, decode_attr_pair));
 
     let surviving_seg_cols: Vec<&SegmentColState> = seg_baseline
@@ -5261,6 +5532,99 @@ fn select_samples_round_robin(
     }
 
     (sel_added, sel_removed, sel_mod)
+}
+
+fn dup_stats(
+    key_columns: &[String],
+    total_rows: u64,
+    duplicate_pk_rows: u64,
+    side: &DupSideAcc,
+) -> DuplicateKeyStats {
+    let observed_pct = if total_rows == 0 {
+        0.0
+    } else {
+        (duplicate_pk_rows as f64 / total_rows as f64) * 100.0
+    };
+    DuplicateKeyStats {
+        key_columns: key_columns.to_vec(),
+        total_rows,
+        duplicate_pk_rows,
+        participating_rows: side.participating_rows,
+        distinct_duplicate_keys: side.distinct_keys,
+        observed_pct,
+        max_duplicate_key_pct: None,
+        reused_from_diff: false,
+    }
+}
+
+/// Materialize exact key tuples for the bounded top-N duplicate candidates of one side.
+///
+/// Candidates without a row location (snapshot baselines) or without a source are reported
+/// hash-only (`key = {}`, `pk_hash = Some(..)`).
+async fn hydrate_dup_samples(
+    source: Option<&dyn LakeSource>,
+    plan: &SchemaAlignmentPlan,
+    use_left: bool,
+    cands: &[DupCandidate],
+    budget: &MemoryBudget,
+) -> Result<Vec<DuplicateKeySample>> {
+    if cands.is_empty() {
+        return Ok(Vec::new());
+    }
+    let locs: Vec<RowLoc> = cands.iter().filter_map(|c| c.loc).collect();
+    let mut key_fields: Vec<String> = Vec::with_capacity(plan.key_columns.len());
+    for k in &plan.key_columns {
+        let src = if use_left { &k.left } else { &k.right };
+        if let ColumnAlignSource::Present { field_name, .. } = src
+            && !key_fields.contains(field_name)
+        {
+            key_fields.push(field_name.clone());
+        }
+    }
+    let batches = match source {
+        Some(src) if !locs.is_empty() => {
+            src.hydrate_rows_with_budget(&build_hydration_requests(&locs), &key_fields, budget)
+                .await?
+        }
+        _ => Vec::new(),
+    };
+    let idx = index_hydrated(&batches);
+    let mut out = Vec::with_capacity(cands.len());
+    for cand in cands {
+        let hit = cand
+            .loc
+            .and_then(|loc| idx.get(&(loc.file_idx, loc.row_offset)).copied());
+        let Some((b_idx, r_idx)) = hit else {
+            out.push(DuplicateKeySample {
+                key: OrderedJsonMap::default(),
+                count: cand.count,
+                pk_hash: Some(format!("0x{:032x}", cand.pk_hash)),
+            });
+            continue;
+        };
+        let batch = &batches[b_idx].batch;
+        let mut key = Vec::with_capacity(plan.key_columns.len());
+        for k in &plan.key_columns {
+            let src = if use_left { &k.left } else { &k.right };
+            let value = match src {
+                ColumnAlignSource::Present { field_name, .. } => batch
+                    .column_by_name(field_name)
+                    .map_or(serde_json::Value::Null, |col| {
+                        crate::arrow_fmt::arrow_cell_to_json(col.as_ref(), r_idx)
+                    }),
+                ColumnAlignSource::Default(scalar) => {
+                    serde_json::Value::String(format_default_scalar(scalar))
+                }
+            };
+            key.push((k.canonical_name.clone(), value));
+        }
+        out.push(DuplicateKeySample {
+            key: OrderedJsonMap(key),
+            count: cand.count,
+            pk_hash: None,
+        });
+    }
+    Ok(out)
 }
 
 fn build_hydration_requests(locs: &[RowLoc]) -> Vec<HydrationRequest> {
@@ -7995,6 +8359,7 @@ async fn try_keyless_iblt_diff(
             *canonicalized_float_count = canonicalized_float_count.saturating_add(iblt_float_count);
             let need_locs = opts.sample_limit > 0
                 || opts.write_diff.is_some()
+                || opts.write_dirty_keys.is_some()
                 || opts.write_triage_pack.is_some();
 
             resolve_iblt_locs(

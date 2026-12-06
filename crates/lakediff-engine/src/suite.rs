@@ -5,16 +5,19 @@ use std::sync::Arc;
 use lakediff_core::contract::Contract;
 use lakediff_core::expect::DiffExpectation;
 use lakediff_core::schema::SchemaMode;
+use lakediff_core::temporal::AsOf;
 use lakediff_core::vector_drift::VectorSpec;
 use lakediff_core::{LakeDiffError, MemoryBudget, Result};
-use lakediff_source::{LakeSource, SourceUri, open_source};
+use lakediff_source::{LakeSource, SourceUri, open_source, open_source_files};
 use serde::{Deserialize, Serialize};
 
+use crate::dirty_keys::DirtyKeysFormat;
 use crate::report::{
     CheckReport, DiffReport, ExitOutcome, Finding, MaxDiffThreshold, OnDupPolicy, Severity,
-    SuiteReport, SuiteTableReport, SuiteTableStatus,
+    SuiteFailure, SuiteReport, SuiteTableReport, SuiteTableStatus,
 };
 use crate::tier0_meta::{MetaDiffOptions, meta_diff};
+use crate::tier1_check::PrecomputedDuplicates;
 use crate::tier1_check::{BaselineInput, CheckOptions, check};
 use crate::tier2_diff::{DiffOptions, tier2_diff};
 
@@ -76,6 +79,12 @@ pub struct SuiteDefaults {
     pub vector_columns: Vec<String>,
     pub min_cosine: Option<f64>,
     pub norm_tol: Option<f64>,
+    /// Skip tables whose resolved left/right inputs are identical (default `false`).
+    pub skip_if_same_inputs: Option<bool>,
+    /// Still evaluate `contract` on tables skipped as identical (default `false`).
+    pub check_skipped: Option<bool>,
+    /// Write dirty keys for keyed tables when `--write-dirty-keys-dir` is set (default `true`).
+    pub write_dirty_keys: Option<bool>,
 }
 
 /// Per-table suite entry defining paths, keys, diff overrides, and optional contract.
@@ -116,6 +125,20 @@ pub struct SuiteTableConfig {
     pub vector_columns: Vec<String>,
     pub min_cosine: Option<f64>,
     pub norm_tol: Option<f64>,
+    /// Explicit left Parquet files (relative to `<LEFT_DIR>` or absolute); no directory globbing.
+    pub left_files: Option<Vec<String>>,
+    /// Explicit right Parquet files (relative to `<RIGHT_DIR>` or absolute); no directory globbing.
+    pub right_files: Option<Vec<String>>,
+    /// `LKDFSNAP` baseline replacing the left dataset (relative to `<LEFT_DIR>` or absolute).
+    pub left_snapshot: Option<String>,
+    pub skip_if_same_inputs: Option<bool>,
+    pub check_skipped: Option<bool>,
+    /// Caller-supplied content hash of the left input (compared only with `right_sha256`).
+    pub left_sha256: Option<String>,
+    /// Caller-supplied content hash of the right input (compared only with `left_sha256`).
+    pub right_sha256: Option<String>,
+    /// Per-table override of dirty-key export (default `true` when `--write-dirty-keys-dir` is set).
+    pub write_dirty_keys: Option<bool>,
 }
 
 /// Runtime options governing `run_suite` execution.
@@ -129,7 +152,43 @@ pub struct SuiteRunOptions {
     pub budget: Arc<MemoryBudget>,
     pub resolved_limit_bytes: usize,
     pub resolved_limit_source: String,
+    /// Directory receiving one dirty-key export per keyed table.
+    pub write_dirty_keys_dir: Option<PathBuf>,
+    /// Dirty-key export encoding for `write_dirty_keys_dir`.
+    pub dirty_keys_format: DirtyKeysFormat,
+    /// Concurrent table workers (`1` = sequential, the v0.6 behaviour).
+    pub jobs: usize,
+    /// Optional fixed per-table memory budget in bytes (must fit `jobs` times in the total).
+    pub per_table_memory_limit: Option<usize>,
+    /// Deterministic `--as-of` instant for freshness rules.
+    pub as_of: Option<AsOf>,
 }
+
+impl SuiteRunOptions {
+    /// Construct options with v0.6-compatible defaults for the new v0.7 fields.
+    #[must_use]
+    pub fn new(config_path: PathBuf, budget: Arc<MemoryBudget>) -> Self {
+        let bytes = budget.total_bytes();
+        Self {
+            config_path,
+            memory_limit_override: None,
+            strict_override: false,
+            fail_fast: false,
+            write_diff_dir: None,
+            budget,
+            resolved_limit_bytes: bytes,
+            resolved_limit_source: String::new(),
+            write_dirty_keys_dir: None,
+            dirty_keys_format: DirtyKeysFormat::Parquet,
+            jobs: 1,
+            per_table_memory_limit: None,
+            as_of: None,
+        }
+    }
+}
+
+/// Minimum per-worker budget when `--jobs > 1` splits `--memory-limit` across workers.
+pub const MIN_WORKER_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 
 impl SuiteConfig {
     /// Parse and validate a [`SuiteConfig`] from a TOML string.
@@ -156,24 +215,28 @@ impl SuiteConfig {
     ) -> Vec<(String, Option<PathBuf>)> {
         let mut out = Vec::with_capacity(self.tables.len() * 3);
         for table in &self.tables {
-            if is_right_only(table) {
-                if let Some(right_rel) = table.right_path.as_deref() {
-                    out.push((
-                        join_root_and_path(right_root, right_rel),
-                        Some(PathBuf::from(right_rel)),
-                    ));
+            let mut push = |root: &str, rel: &str| {
+                out.push((join_root_and_path(root, rel), Some(PathBuf::from(rel))));
+            };
+            if let Some(snap) = table.left_snapshot.as_deref() {
+                push(left_root, snap);
+            } else if let Some(files) = &table.left_files {
+                for f in files {
+                    push(left_root, f);
                 }
-            } else {
-                let left_rel = table.left_path.as_deref().unwrap_or(&table.path);
-                let right_rel = table.right_path.as_deref().unwrap_or(&table.path);
-                out.push((
-                    join_root_and_path(left_root, left_rel),
-                    Some(PathBuf::from(left_rel)),
-                ));
-                out.push((
-                    join_root_and_path(right_root, right_rel),
-                    Some(PathBuf::from(right_rel)),
-                ));
+            } else if let Some(left_rel) = table.left_path.as_deref() {
+                push(left_root, left_rel);
+            } else if !table.path.trim().is_empty() {
+                push(left_root, &table.path);
+            }
+            if let Some(files) = &table.right_files {
+                for f in files {
+                    push(right_root, f);
+                }
+            } else if let Some(right_rel) = table.right_path.as_deref() {
+                push(right_root, right_rel);
+            } else if !table.path.trim().is_empty() {
+                push(right_root, &table.path);
             }
             if let Some(contract_ref) = &table.contract {
                 let resolved = resolve_contract_path(config_path, contract_ref);
@@ -211,34 +274,82 @@ impl SuiteConfig {
         }
 
         for (idx, table) in self.tables.iter().enumerate() {
+            let non_empty = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
             let has_path = !table.path.trim().is_empty();
-            let has_left = table
-                .left_path
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
-            let has_right = table
-                .right_path
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
-            let valid_symmetric =
-                has_path && table.left_path.is_none() && table.right_path.is_none();
-            let valid_asymmetric = !has_path && has_left && has_right;
+            let has_left_path = non_empty(&table.left_path);
+            let has_right_path = non_empty(&table.right_path);
+            let has_left_snapshot = non_empty(&table.left_snapshot);
+            for (field, files) in [
+                ("left_files", &table.left_files),
+                ("right_files", &table.right_files),
+            ] {
+                if let Some(list) = files {
+                    if list.is_empty() || list.iter().any(|f| f.trim().is_empty()) {
+                        return Err(LakeDiffError::InvalidContract(format!(
+                            "tables[{idx}].{field} must list at least one non-empty file path"
+                        )));
+                    }
+                    let mut seen = std::collections::HashSet::new();
+                    for f in list {
+                        if !seen.insert(f.trim()) {
+                            return Err(LakeDiffError::InvalidContract(format!(
+                                "tables[{idx}].{field} lists `{f}` more than once"
+                            )));
+                        }
+                    }
+                }
+            }
+            let has_left_files = table.left_files.is_some();
+            let has_right_files = table.right_files.is_some();
+            let left_specific = usize::from(has_left_path)
+                + usize::from(has_left_files)
+                + usize::from(has_left_snapshot);
+            let right_specific = usize::from(has_right_path) + usize::from(has_right_files);
+            if left_specific > 1 {
+                return Err(LakeDiffError::InvalidContract(format!(
+                    "tables[{idx}]: `left_path`, `left_files`, and `left_snapshot` are mutually exclusive"
+                )));
+            }
+            if right_specific > 1 {
+                return Err(LakeDiffError::InvalidContract(format!(
+                    "tables[{idx}]: `right_path` and `right_files` are mutually exclusive"
+                )));
+            }
+            if (table.left_path.is_some() && !has_left_path)
+                || (table.right_path.is_some() && !has_right_path)
+                || (table.left_snapshot.is_some() && !has_left_snapshot)
+            {
+                return Err(LakeDiffError::InvalidContract(format!(
+                    "tables[{idx}] must set `path`, both `left_path` and `right_path`, or `right_path` with `contract`"
+                )));
+            }
+            if has_path && (has_left_path || has_left_files || right_specific > 0) {
+                return Err(LakeDiffError::InvalidContract(format!(
+                    "tables[{idx}] must set `path`, both `left_path` and `right_path`, or `right_path` with `contract` (`path` may only be combined with `left_snapshot`)"
+                )));
+            }
+            let left_resolved = has_path || left_specific == 1;
+            let right_resolved = has_path || right_specific == 1;
             let right_only = is_right_only(table);
             if right_only && table.contract.is_none() {
                 return Err(LakeDiffError::InvalidContract(format!(
-                    "tables[{idx}] sets only `right_path` (right-only mode) and requires `contract`"
+                    "tables[{idx}] sets only a right side (right-only mode) and requires `contract`"
                 )));
             }
-            let valid_right_only = right_only && table.contract.is_some();
-            if !(valid_symmetric || valid_asymmetric || valid_right_only) {
+            if !right_resolved || (!left_resolved && !right_only) {
                 return Err(LakeDiffError::InvalidContract(format!(
                     "tables[{idx}] must set `path`, both `left_path` and `right_path`, or `right_path` with `contract`"
                 )));
             }
             let keyless = table.keyless.or(self.defaults.keyless).unwrap_or(false);
-            if !valid_right_only && !keyless && !table.meta_only && table.key.is_empty() {
+            if !right_only && !keyless && !table.meta_only && table.key.is_empty() {
                 return Err(LakeDiffError::InvalidContract(format!(
                     "tables[{idx}] must specify `key` unless `keyless = true` or `meta_only = true`"
+                )));
+            }
+            if has_left_snapshot && (keyless || table.meta_only) {
+                return Err(LakeDiffError::InvalidContract(format!(
+                    "tables[{idx}].left_snapshot requires a keyed diff (not `keyless` or `meta_only`)"
                 )));
             }
             if table.key.iter().any(|k| k.trim().is_empty()) {
@@ -278,6 +389,18 @@ impl SuiteConfig {
             if let Some(expect) = &table.expect {
                 expect.validate()?;
             }
+            for (field, v) in [
+                ("left_sha256", &table.left_sha256),
+                ("right_sha256", &table.right_sha256),
+            ] {
+                if let Some(h) = v
+                    && (h.trim().is_empty() || !h.trim().chars().all(|c| c.is_ascii_hexdigit()))
+                {
+                    return Err(LakeDiffError::InvalidContract(format!(
+                        "tables[{idx}].{field} must be a non-empty hex digest"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -305,7 +428,14 @@ pub(crate) fn validate_optional_min_cosine(field: &str, value: Option<f64>) -> R
     Ok(())
 }
 
-/// Execute all configured tables sequentially so peak RSS stays bounded to one table at a time.
+/// Execute all configured tables and aggregate a [`SuiteReport`].
+///
+/// With `opts.jobs == 1` tables run sequentially (v0.6 behaviour, one table's peak RSS at a time).
+/// With `jobs > 1` up to `jobs` tables run concurrently on dedicated worker threads, each with its
+/// own runtime and a per-table [`MemoryBudget`] of `per_table_memory_limit` (or
+/// `total / workers`, floored at [`MIN_WORKER_MEMORY_BYTES`]), so the sum of active budgets never
+/// exceeds the suite `--memory-limit`. The `tables` array, `findings`, and `failures` are always
+/// emitted in `suite.toml` declaration order regardless of worker finish order.
 pub async fn run_suite(
     left_root: &str,
     right_root: &str,
@@ -335,49 +465,118 @@ pub async fn run_suite(
     if let Some(dir) = &opts.write_diff_dir {
         std::fs::create_dir_all(dir)?;
     }
+    if let Some(dir) = &opts.write_dirty_keys_dir {
+        std::fs::create_dir_all(dir)?;
+    }
+    if opts.as_of.is_none() {
+        prevalidate_as_of_requirements(config, &opts.config_path)?;
+    }
 
-    let mut tables = Vec::with_capacity(config.tables.len());
+    let total_bytes = budget.total_bytes();
+    let table_count = config.tables.len();
+    let requested_jobs = opts.jobs.max(1);
+    let (workers, per_table_bytes) = match opts.per_table_memory_limit {
+        Some(per) => {
+            if per > total_bytes {
+                return Err(LakeDiffError::InvalidContract(format!(
+                    "--per-table-memory-limit ({per} bytes) exceeds the suite --memory-limit ({total_bytes} bytes)"
+                )));
+            }
+            let fit = (total_bytes / per.max(1)).max(1);
+            (requested_jobs.min(fit).min(table_count.max(1)), Some(per))
+        }
+        None => {
+            let fit = (total_bytes / MIN_WORKER_MEMORY_BYTES).max(1);
+            let workers = requested_jobs.min(fit).min(table_count.max(1));
+            if workers <= 1 {
+                (1, None)
+            } else {
+                (workers, Some(total_bytes / workers))
+            }
+        }
+    };
+    let table_budget = match per_table_bytes {
+        Some(bytes) => Arc::new(MemoryBudget::new(bytes)),
+        None => Arc::clone(&budget),
+    };
+    let dirty_paths = plan_dirty_key_paths(config, opts);
+
+    let results: Vec<Option<SingleTableOutcome>> = if workers <= 1 {
+        let mut out = Vec::with_capacity(table_count);
+        for (idx, table) in config.tables.iter().enumerate() {
+            let res = run_single_table(
+                left_root,
+                right_root,
+                config,
+                table,
+                opts,
+                &table_budget,
+                dirty_paths[idx].as_deref(),
+            )
+            .await;
+            let stop = opts.fail_fast && res.report.outcome != ExitOutcome::Clean;
+            out.push(Some(res));
+            if stop {
+                break;
+            }
+        }
+        out
+    } else {
+        run_tables_parallel(
+            left_root,
+            right_root,
+            config,
+            opts,
+            &table_budget,
+            &dirty_paths,
+            workers,
+        )?
+    };
+
+    let mut tables = Vec::with_capacity(table_count);
     let mut findings = Vec::new();
+    let mut failures = Vec::new();
     let mut tables_clean = 0usize;
     let mut tables_with_findings = 0usize;
     let mut tables_errored = 0usize;
+    let mut tables_skipped = 0usize;
     let mut total_added = 0u64;
     let mut total_removed = 0u64;
     let mut total_modified = 0u64;
     let mut total_within_tolerance = 0u64;
     let mut suite_outcome = ExitOutcome::Clean;
 
-    for table in &config.tables {
-        let table_result =
-            run_single_table(left_root, right_root, config, table, opts, &budget).await;
-
+    for table_result in results.into_iter().flatten() {
         let table_outcome = table_result.report.outcome;
         suite_outcome = suite_outcome.max(table_outcome);
-
         match table_outcome {
             ExitOutcome::Clean => tables_clean += 1,
             ExitOutcome::Finding => tables_with_findings += 1,
             ExitOutcome::Error => tables_errored += 1,
         }
-
+        if table_result.report.status == SuiteTableStatus::SkippedIdentical {
+            tables_skipped += 1;
+        }
         total_added = total_added.saturating_add(table_result.report.added);
         total_removed = total_removed.saturating_add(table_result.report.removed);
         total_modified = total_modified.saturating_add(table_result.report.modified);
         total_within_tolerance =
             total_within_tolerance.saturating_add(table_result.report.within_tolerance_rows);
-
+        if table_outcome != ExitOutcome::Clean {
+            failures.extend(summarize_failures(
+                &table_result.report.name,
+                &table_result.findings,
+            ));
+        }
         findings.extend(table_result.findings);
+        let stop = opts.fail_fast && table_outcome != ExitOutcome::Clean;
         tables.push(table_result.report);
-
-        if opts.fail_fast && table_outcome != ExitOutcome::Clean {
+        if stop {
             break;
         }
     }
 
     Ok(SuiteReport {
-        tables_skipped: 0,
-        as_of: None,
-        failures: Vec::new(),
         left_root: left_root.to_owned(),
         right_root: right_root.to_owned(),
         config_path: opts.config_path.display().to_string(),
@@ -394,7 +593,217 @@ pub async fn run_suite(
         outcome: suite_outcome,
         memory_limit_resolved_bytes: resolved_limit_bytes,
         memory_limit_source: resolved_limit_source,
+        tables_skipped,
+        as_of: opts.as_of.as_ref().map(|a| a.rfc3339_utc.clone()),
+        failures,
     })
+}
+
+/// Run tables on `workers` OS threads (each with its own 2-thread Tokio runtime, mirroring the
+/// CLI's single-table runtime) and return results indexed by declaration order.
+fn run_tables_parallel(
+    left_root: &str,
+    right_root: &str,
+    config: &SuiteConfig,
+    opts: &SuiteRunOptions,
+    table_budget: &Arc<MemoryBudget>,
+    dirty_paths: &[Option<PathBuf>],
+    workers: usize,
+) -> Result<Vec<Option<SingleTableOutcome>>> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    let table_count = config.tables.len();
+    let slots: Vec<Mutex<Option<SingleTableOutcome>>> =
+        (0..table_count).map(|_| Mutex::new(None)).collect();
+    let next_idx = AtomicUsize::new(0);
+    // Smallest declaration index of a non-clean table (fail-fast cut-off); usize::MAX = none.
+    let first_failure = AtomicUsize::new(usize::MAX);
+    let worker_error: Mutex<Option<LakeDiffError>> = Mutex::new(None);
+
+    let run_workers = || {
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    let runtime = match tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => rt,
+                        Err(err) => {
+                            if let Ok(mut slot) = worker_error.lock() {
+                                slot.get_or_insert(LakeDiffError::External(format!(
+                                    "failed to start suite worker runtime: {err}"
+                                )));
+                            }
+                            return;
+                        }
+                    };
+                    loop {
+                        let idx = next_idx.fetch_add(1, AtomicOrdering::SeqCst);
+                        if idx >= table_count {
+                            break;
+                        }
+                        if opts.fail_fast && idx > first_failure.load(AtomicOrdering::SeqCst) {
+                            continue;
+                        }
+                        let table = &config.tables[idx];
+                        let res = runtime.block_on(run_single_table(
+                            left_root,
+                            right_root,
+                            config,
+                            table,
+                            opts,
+                            table_budget,
+                            dirty_paths[idx].as_deref(),
+                        ));
+                        if res.report.outcome != ExitOutcome::Clean {
+                            first_failure.fetch_min(idx, AtomicOrdering::SeqCst);
+                        }
+                        if let Ok(mut slot) = slots[idx].lock() {
+                            *slot = Some(res);
+                        }
+                    }
+                });
+            }
+        });
+    };
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(run_workers);
+    } else {
+        run_workers();
+    }
+
+    if let Some(err) = worker_error.lock().ok().and_then(|mut e| e.take()) {
+        return Err(err);
+    }
+    let mut out = Vec::with_capacity(table_count);
+    for (idx, slot) in slots.into_iter().enumerate() {
+        let res = slot.into_inner().map_err(|_| {
+            LakeDiffError::External(format!("suite worker panicked while running table #{idx}"))
+        })?;
+        out.push(res);
+    }
+    Ok(out)
+}
+
+/// Fail closed (exit 2) before scanning anything when a contract needs `--as-of` but none was
+/// given. Contracts that fail to load are left to the per-table run (reported as table errors).
+fn prevalidate_as_of_requirements(config: &SuiteConfig, config_path: &Path) -> Result<()> {
+    for table in &config.tables {
+        let Some(contract_ref) = &table.contract else {
+            continue;
+        };
+        let object = table
+            .contract_object
+            .as_deref()
+            .or(config.defaults.contract_object.as_deref());
+        let resolved = resolve_contract_path(config_path, contract_ref);
+        if let Ok((contract, _)) = Contract::from_file_with_object(&resolved, object)
+            && contract.needs_as_of()
+        {
+            return Err(LakeDiffError::InvalidContract(format!(
+                "[{}] contract `{}` uses relative freshness rules (max_age_days / forbid_future) and requires --as-of <RFC3339>; wall-clock time is never used",
+                resolve_table_name(table),
+                resolved.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic, collision-free dirty-key export paths in declaration order
+/// (`<slug>.<ext>`, then `<slug>-2.<ext>`, ...). `None` when the table cannot produce keys.
+fn plan_dirty_key_paths(config: &SuiteConfig, opts: &SuiteRunOptions) -> Vec<Option<PathBuf>> {
+    let Some(dir) = &opts.write_dirty_keys_dir else {
+        return vec![None; config.tables.len()];
+    };
+    let ext = match opts.dirty_keys_format {
+        DirtyKeysFormat::Parquet => "parquet",
+        DirtyKeysFormat::Ndjson => "ndjson",
+    };
+    let mut used: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    config
+        .tables
+        .iter()
+        .map(|table| {
+            let keyless = table.keyless.or(config.defaults.keyless).unwrap_or(false);
+            let enabled = table
+                .write_dirty_keys
+                .or(config.defaults.write_dirty_keys)
+                .unwrap_or(true);
+            if !enabled
+                || keyless
+                || table.meta_only
+                || is_right_only(table)
+                || table.key.is_empty()
+            {
+                return None;
+            }
+            let slug = sanitize_table_filename(&resolve_table_name(table));
+            let n = used.entry(slug.clone()).or_insert(0);
+            *n += 1;
+            let file = if *n == 1 {
+                format!("{slug}.{ext}")
+            } else {
+                format!("{slug}-{n}.{ext}")
+            };
+            Some(dir.join(file))
+        })
+        .collect()
+}
+
+/// Concise per-failure summary (Error-severity findings of one non-clean table).
+fn summarize_failures(table_name: &str, findings: &[Finding]) -> Vec<SuiteFailure> {
+    let prefix = format!("[{table_name}] ");
+    let mut out: Vec<SuiteFailure> = findings
+        .iter()
+        .filter(|f| f.severity == Severity::Error)
+        .map(|f| SuiteFailure {
+            table: table_name.to_owned(),
+            kind: failure_kind(&f.rule_id).to_owned(),
+            rule_id: f.rule_id.clone(),
+            message: f
+                .message
+                .strip_prefix(&prefix)
+                .unwrap_or(&f.message)
+                .to_owned(),
+        })
+        .collect();
+    if out.is_empty()
+        && let Some(f) = findings.first()
+    {
+        out.push(SuiteFailure {
+            table: table_name.to_owned(),
+            kind: failure_kind(&f.rule_id).to_owned(),
+            rule_id: f.rule_id.clone(),
+            message: f
+                .message
+                .strip_prefix(&prefix)
+                .unwrap_or(&f.message)
+                .to_owned(),
+        });
+    }
+    out
+}
+
+fn failure_kind(rule_id: &str) -> &'static str {
+    if rule_id == "suite.table_error" {
+        "error"
+    } else if rule_id.starts_with("suite.missing") {
+        "missing"
+    } else if rule_id.starts_with("contract.") || rule_id.starts_with("odcs") {
+        "contract"
+    } else if rule_id.contains("drift") {
+        "drift"
+    } else if rule_id.starts_with("expect.") {
+        "expect"
+    } else {
+        "diff"
+    }
 }
 
 struct SingleTableOutcome {
@@ -402,6 +811,260 @@ struct SingleTableOutcome {
     findings: Vec<Finding>,
 }
 
+/// Resolved input for one side of a suite table.
+enum SideInput {
+    /// A directory / file / object URI (directories are globbed for `*.parquet`).
+    Uri(String),
+    /// An explicit, manifest-pinned list of files.
+    Files { display: String, files: Vec<String> },
+    /// An `LKDFSNAP` baseline (left side only).
+    Snapshot(String),
+}
+
+impl SideInput {
+    fn display(&self) -> String {
+        match self {
+            Self::Uri(u) | Self::Snapshot(u) => u.clone(),
+            Self::Files { display, .. } => display.clone(),
+        }
+    }
+
+    /// `true` when the side is entirely absent (missing local path / every listed file missing).
+    fn is_missing(&self) -> bool {
+        match self {
+            Self::Uri(u) | Self::Snapshot(u) => is_missing_local_table(u),
+            Self::Files { files, .. } => files.iter().all(|f| is_missing_local_table(f)),
+        }
+    }
+
+    async fn open(&self) -> Result<Box<dyn LakeSource>> {
+        match self {
+            Self::Uri(u) => open_source(u).await,
+            Self::Files { display, files } => open_source_files(display.clone(), files).await,
+            Self::Snapshot(u) => Err(LakeDiffError::InvalidContract(format!(
+                "snapshot `{u}` cannot be opened as a dataset"
+            ))),
+        }
+    }
+
+    /// Canonical local file set (for `skip_if_same_inputs`); `None` when not resolvable locally.
+    fn canonical_local_files(&self) -> Option<Vec<PathBuf>> {
+        let paths: Vec<PathBuf> = match self {
+            Self::Snapshot(_) => return None,
+            Self::Uri(u) => match SourceUri::parse(u).ok()? {
+                SourceUri::LocalPath(p) => lakediff_source::resolve_local_parquet_files(&p).ok()?,
+                _ => return None,
+            },
+            Self::Files { files, .. } => {
+                let mut out = Vec::with_capacity(files.len());
+                for f in files {
+                    match SourceUri::parse(f).ok()? {
+                        SourceUri::LocalPath(p) => out.push(p),
+                        _ => return None,
+                    }
+                }
+                out
+            }
+        };
+        let mut canon = Vec::with_capacity(paths.len());
+        for p in paths {
+            canon.push(std::fs::canonicalize(p).ok()?);
+        }
+        canon.sort();
+        canon.dedup();
+        Some(canon)
+    }
+}
+
+fn files_display(root: &str, files: &[String]) -> String {
+    format!(
+        "{}[{} files]",
+        root.trim_end_matches(['/', '\\']),
+        files.len()
+    )
+}
+
+fn resolve_left_input(root: &str, table: &SuiteTableConfig) -> Option<SideInput> {
+    if let Some(snap) = table.left_snapshot.as_deref() {
+        return Some(SideInput::Snapshot(join_root_and_path(root, snap)));
+    }
+    if let Some(files) = &table.left_files {
+        let resolved: Vec<String> = files.iter().map(|f| join_root_or_abs(root, f)).collect();
+        return Some(SideInput::Files {
+            display: files_display(root, &resolved),
+            files: resolved,
+        });
+    }
+    if let Some(p) = table.left_path.as_deref() {
+        return Some(SideInput::Uri(join_root_and_path(root, p)));
+    }
+    if !table.path.trim().is_empty() {
+        return Some(SideInput::Uri(join_root_and_path(root, &table.path)));
+    }
+    None
+}
+
+fn resolve_right_input(root: &str, table: &SuiteTableConfig) -> SideInput {
+    if let Some(files) = &table.right_files {
+        let resolved: Vec<String> = files.iter().map(|f| join_root_or_abs(root, f)).collect();
+        return SideInput::Files {
+            display: files_display(root, &resolved),
+            files: resolved,
+        };
+    }
+    let rel = table.right_path.as_deref().unwrap_or(&table.path);
+    SideInput::Uri(join_root_and_path(root, rel))
+}
+
+/// Absolute local paths / URIs are kept as-is; relative entries are joined onto `root`.
+fn join_root_or_abs(root: &str, entry: &str) -> String {
+    let trimmed = entry.trim();
+    if trimmed.contains("://") || Path::new(trimmed).is_absolute() {
+        trimmed.to_owned()
+    } else {
+        join_root_and_path(root, trimmed)
+    }
+}
+
+fn status_for(outcome: ExitOutcome) -> SuiteTableStatus {
+    match outcome {
+        ExitOutcome::Clean => SuiteTableStatus::Clean,
+        ExitOutcome::Finding => SuiteTableStatus::Finding,
+        ExitOutcome::Error => SuiteTableStatus::Error,
+    }
+}
+
+fn empty_table_report(
+    name: String,
+    left_uri: String,
+    right_uri: String,
+    status: SuiteTableStatus,
+    outcome: ExitOutcome,
+) -> SuiteTableReport {
+    SuiteTableReport {
+        name,
+        left_uri,
+        right_uri,
+        status,
+        outcome,
+        added: 0,
+        removed: 0,
+        modified: 0,
+        within_tolerance_rows: 0,
+        pruned_files: 0,
+        pruned_row_groups: 0,
+        contract_passed: None,
+        top_changed_columns: Vec::new(),
+        error: None,
+        diff_report: None,
+        check_report: None,
+        dirty_keys_path: None,
+        dirty_key_count: None,
+    }
+}
+
+/// Build reusable duplicate counts when the keyed diff provably saw every right row on exactly
+/// the contract's duplicate key (no content/page/DuckLake pruning, no key renames).
+fn precomputed_from_diff(
+    diff: &DiffReport,
+    contract: &Contract,
+    renames: &BTreeMap<String, String>,
+) -> Option<PrecomputedDuplicates> {
+    let stats = diff.right_duplicate_stats.as_ref()?;
+    if diff.keyless
+        || diff.pruned_rows > 0
+        || diff.pruned_files > 0
+        || diff.pruned_row_groups > 0
+        || diff.page_skip.as_ref().is_some_and(|p| p.rows_skipped > 0)
+    {
+        return None;
+    }
+    let key_set: std::collections::BTreeSet<&str> =
+        diff.key_columns.iter().map(String::as_str).collect();
+    if renames
+        .iter()
+        .any(|(r, l)| key_set.contains(r.as_str()) || key_set.contains(l.as_str()))
+    {
+        return None;
+    }
+    let same_set = |cols: &[String]| {
+        cols.len() == key_set.len()
+            && cols
+                .iter()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>()
+                == key_set
+    };
+    let targets_match = (!contract.table.primary_key.is_empty()
+        && same_set(&contract.table.primary_key))
+        || contract.table.composite_unique.iter().any(|g| same_set(g));
+    if !targets_match {
+        return None;
+    }
+    Some(PrecomputedDuplicates {
+        key_columns: diff.key_columns.clone(),
+        total_rows: diff.right_rows,
+        duplicate_pk_rows: diff.right_duplicate_pk_count,
+        participating_rows: stats.participating_rows,
+        distinct_duplicate_keys: stats.distinct_duplicate_keys,
+        samples: diff.right_duplicate_pk_samples.clone(),
+    })
+}
+
+/// Mask cell values of `redact_samples` columns everywhere a diff report could echo them.
+fn redact_diff_report(diff: &mut DiffReport, columns: &[String]) {
+    if columns.is_empty() {
+        return;
+    }
+    const MASK: &str = "<redacted>";
+    let is_redacted = |c: &str| columns.iter().any(|r| r == c);
+    let key_redacted = diff.key_columns.iter().any(|k| is_redacted(k));
+    for sample in &mut diff.samples {
+        for (col, val) in &mut sample.values {
+            if is_redacted(col) {
+                MASK.clone_into(val);
+            }
+        }
+        for (col, (from, to)) in &mut sample.changed_columns {
+            if is_redacted(col) {
+                MASK.clone_into(from);
+                MASK.clone_into(to);
+            }
+        }
+        if key_redacted {
+            MASK.clone_into(&mut sample.key);
+        }
+    }
+    for summary in &mut diff.transition_matrix {
+        if is_redacted(&summary.column) {
+            for pair in &mut summary.pairs {
+                MASK.clone_into(&mut pair.from_val);
+                MASK.clone_into(&mut pair.to_val);
+            }
+        }
+    }
+    for seg in &mut diff.segment_attribution {
+        if is_redacted(&seg.column) {
+            MASK.clone_into(&mut seg.value);
+        }
+    }
+    for samples in [
+        &mut diff.left_duplicate_pk_samples,
+        &mut diff.right_duplicate_pk_samples,
+    ] {
+        for s in samples.iter_mut() {
+            for (col, val) in &mut s.key.0 {
+                if is_redacted(col) {
+                    *val = serde_json::Value::String(MASK.to_owned());
+                }
+            }
+        }
+    }
+    diff.shapley_attributions
+        .retain(|d| !is_redacted(&d.dimension));
+}
+
+#[allow(clippy::too_many_lines)]
 async fn run_single_table(
     left_root: &str,
     right_root: &str,
@@ -409,10 +1072,16 @@ async fn run_single_table(
     table: &SuiteTableConfig,
     opts: &SuiteRunOptions,
     budget: &Arc<MemoryBudget>,
+    dirty_keys_path: Option<&Path>,
 ) -> SingleTableOutcome {
     let table_name = resolve_table_name(table);
-    let left_rel = table.left_path.as_deref().unwrap_or(&table.path);
-    let right_rel = table.right_path.as_deref().unwrap_or(&table.path);
+    let left_input = resolve_left_input(left_root, table);
+    let right_input = resolve_right_input(right_root, table);
+    let left_uri = left_input
+        .as_ref()
+        .map(SideInput::display)
+        .unwrap_or_default();
+    let right_uri = right_input.display();
     let contract_object = table
         .contract_object
         .clone()
@@ -429,20 +1098,31 @@ async fn run_single_table(
     {
         Ok(v) => v,
         Err(err) => {
-            let left_uri = if is_right_only(table) {
-                String::new()
-            } else {
-                join_root_and_path(left_root, left_rel)
-            };
-            let right_uri = join_root_and_path(right_root, right_rel);
             return error_table_outcome(table_name, left_uri, right_uri, err.to_string(), None);
         }
     };
+    let resolved_contract = table
+        .contract
+        .as_ref()
+        .map(|c| resolve_contract_path(&opts.config_path, c));
+    let check_opts_for = |baseline: Option<BaselineInput>,
+                          precomputed: Option<PrecomputedDuplicates>|
+     -> Option<CheckOptions> {
+        resolved_contract.as_ref().map(|path| CheckOptions {
+            contract_path: Some(path.clone()),
+            contract_object: contract_object.clone(),
+            baseline,
+            save_profile: None,
+            budget: Arc::clone(budget),
+            vector_columns: parsed_vector_columns.clone(),
+            as_of: opts.as_of.clone(),
+            precomputed_duplicates: precomputed,
+        })
+    };
 
-    if is_right_only(table) {
-        let left_uri = String::new();
-        let right_uri = join_root_and_path(right_root, right_rel);
-        if is_missing_local_table(&right_uri) {
+    // Right-only (genesis) tables: contract check only.
+    let Some(left_input) = left_input else {
+        if right_input.is_missing() {
             return missing_table_outcome(
                 table_name,
                 left_uri,
@@ -453,13 +1133,7 @@ async fn run_single_table(
                 table.allow_missing,
             );
         }
-        let right_src: Box<dyn LakeSource> = match open_source(&right_uri).await {
-            Ok(src) => src,
-            Err(err) => {
-                return error_table_outcome(table_name, left_uri, right_uri, err.to_string(), None);
-            }
-        };
-        let Some(contract_ref) = &table.contract else {
+        let Some(check_opts) = check_opts_for(None, None) else {
             return error_table_outcome(
                 table_name,
                 left_uri,
@@ -468,132 +1142,33 @@ async fn run_single_table(
                 None,
             );
         };
-        let resolved_contract = resolve_contract_path(&opts.config_path, contract_ref);
-        let check_opts = CheckOptions {
-            as_of: None,
-            precomputed_duplicates: None,
-            contract_path: Some(resolved_contract),
-            contract_object,
-            baseline: None,
-            save_profile: None,
-            budget: Arc::clone(budget),
-            vector_columns: parsed_vector_columns,
-        };
-        return match check(right_src.as_ref(), &check_opts).await {
-            Ok(rep) => {
-                let outcome = rep.outcome;
-                let status = match outcome {
-                    ExitOutcome::Clean => SuiteTableStatus::Clean,
-                    ExitOutcome::Finding => SuiteTableStatus::Finding,
-                    ExitOutcome::Error => SuiteTableStatus::Error,
-                };
-                let mut suite_findings = Vec::new();
-                extend_tagged_findings(&mut suite_findings, &table_name, &right_uri, &rep.findings);
-                SingleTableOutcome {
-                    report: SuiteTableReport {
-                        name: table_name,
-                        left_uri,
-                        right_uri,
-                        status,
-                        outcome,
-                        added: 0,
-                        removed: 0,
-                        modified: 0,
-                        within_tolerance_rows: 0,
-                        pruned_files: 0,
-                        pruned_row_groups: 0,
-                        contract_passed: Some(outcome == ExitOutcome::Clean),
-                        top_changed_columns: Vec::new(),
-                        error: None,
-                        diff_report: None,
-                        check_report: Some(Box::new(rep)),
-                        dirty_keys_path: None,
-                        dirty_key_count: None,
-                    },
-                    findings: suite_findings,
-                }
-            }
-            Err(err) => error_table_outcome(table_name, left_uri, right_uri, err.to_string(), None),
-        };
-    }
+        return contract_only_outcome(
+            table_name,
+            left_uri,
+            right_uri,
+            &right_input,
+            &check_opts,
+            None,
+        )
+        .await;
+    };
 
-    let left_uri = join_root_and_path(left_root, left_rel);
-    let right_uri = join_root_and_path(right_root, right_rel);
-    let left_missing = is_missing_local_table(&left_uri);
-    let right_missing = is_missing_local_table(&right_uri);
-
+    let left_missing = left_input.is_missing();
+    let right_missing = right_input.is_missing();
     if left_missing {
         if !right_missing
             && table.allow_missing
-            && let Some(contract_ref) = &table.contract
+            && let Some(check_opts) = check_opts_for(None, None)
         {
-            let right_src: Box<dyn LakeSource> = match open_source(&right_uri).await {
-                Ok(src) => src,
-                Err(err) => {
-                    return error_table_outcome(
-                        table_name,
-                        left_uri,
-                        right_uri,
-                        err.to_string(),
-                        None,
-                    );
-                }
-            };
-            let resolved_contract = resolve_contract_path(&opts.config_path, contract_ref);
-            let check_opts = CheckOptions {
-                as_of: None,
-                precomputed_duplicates: None,
-                contract_path: Some(resolved_contract),
-                contract_object,
-                baseline: None,
-                save_profile: None,
-                budget: Arc::clone(budget),
-                vector_columns: parsed_vector_columns,
-            };
-            return match check(right_src.as_ref(), &check_opts).await {
-                Ok(rep) => {
-                    let outcome = rep.outcome;
-                    let passed = outcome == ExitOutcome::Clean;
-                    let status = match outcome {
-                        ExitOutcome::Clean => SuiteTableStatus::MissingLeft,
-                        ExitOutcome::Finding => SuiteTableStatus::Finding,
-                        ExitOutcome::Error => SuiteTableStatus::Error,
-                    };
-                    let mut suite_findings = Vec::new();
-                    extend_tagged_findings(
-                        &mut suite_findings,
-                        &table_name,
-                        &right_uri,
-                        &rep.findings,
-                    );
-                    SingleTableOutcome {
-                        report: SuiteTableReport {
-                            name: table_name,
-                            left_uri,
-                            right_uri,
-                            status,
-                            outcome,
-                            added: 0,
-                            removed: 0,
-                            modified: 0,
-                            within_tolerance_rows: 0,
-                            pruned_files: 0,
-                            pruned_row_groups: 0,
-                            contract_passed: Some(passed),
-                            top_changed_columns: Vec::new(),
-                            error: None,
-                            diff_report: None,
-                            check_report: Some(Box::new(rep)),
-                            dirty_keys_path: None,
-                            dirty_key_count: None,
-                        },
-                        findings: suite_findings,
-                    }
-                }
-                Err(err) => {
-                    error_table_outcome(table_name, left_uri, right_uri, err.to_string(), None)
-                }
-            };
+            return contract_only_outcome(
+                table_name,
+                left_uri,
+                right_uri,
+                &right_input,
+                &check_opts,
+                Some(SuiteTableStatus::MissingLeft),
+            )
+            .await;
         }
         return missing_table_outcome(
             table_name,
@@ -605,7 +1180,6 @@ async fn run_single_table(
             table.allow_missing,
         );
     }
-
     if right_missing {
         return missing_table_outcome(
             table_name,
@@ -618,17 +1192,66 @@ async fn run_single_table(
         );
     }
 
-    let (left_res, right_res) = tokio::join!(open_source(&left_uri), open_source(&right_uri));
-    let left_src: Box<dyn LakeSource> = match left_res {
-        Ok(src) => src,
-        Err(err) => {
-            return error_table_outcome(table_name, left_uri, right_uri, err.to_string(), None);
+    // Identical-input fast skip (no Parquet is read).
+    let skip_enabled = table
+        .skip_if_same_inputs
+        .or(config.defaults.skip_if_same_inputs)
+        .unwrap_or(false);
+    if skip_enabled && inputs_identical(table, &left_input, &right_input) {
+        let check_skipped = table
+            .check_skipped
+            .or(config.defaults.check_skipped)
+            .unwrap_or(false);
+        if check_skipped && let Some(check_opts) = check_opts_for(None, None) {
+            return contract_only_outcome(
+                table_name,
+                left_uri,
+                right_uri,
+                &right_input,
+                &check_opts,
+                Some(SuiteTableStatus::SkippedIdentical),
+            )
+            .await;
         }
+        return SingleTableOutcome {
+            report: empty_table_report(
+                table_name,
+                left_uri,
+                right_uri,
+                SuiteTableStatus::SkippedIdentical,
+                ExitOutcome::Clean,
+            ),
+            findings: Vec::new(),
+        };
+    }
+
+    // Load the contract up front (duplicate-sample limit, redaction, reuse); load errors are
+    // reported after the diff exactly as in v0.6.
+    let contract_load: Option<Result<Contract>> = resolved_contract.as_ref().map(|path| {
+        Contract::from_file_with_object(path, contract_object.as_deref()).map(|(c, _)| c)
+    });
+    let loaded_contract = contract_load.as_ref().and_then(|r| r.as_ref().ok());
+
+    let snapshot_path = match &left_input {
+        SideInput::Snapshot(p) => Some(PathBuf::from(p)),
+        _ => None,
     };
-    let right_src: Box<dyn LakeSource> = match right_res {
-        Ok(src) => src,
-        Err(err) => {
-            return error_table_outcome(table_name, left_uri, right_uri, err.to_string(), None);
+    let (left_src, right_src): (Option<Box<dyn LakeSource>>, Box<dyn LakeSource>) = if snapshot_path
+        .is_some()
+    {
+        match right_input.open().await {
+            Ok(r) => (None, r),
+            Err(err) => {
+                return error_table_outcome(table_name, left_uri, right_uri, err.to_string(), None);
+            }
+        }
+    } else {
+        let (left_res, right_res) = tokio::join!(left_input.open(), right_input.open());
+        match (left_res, right_res) {
+            (Ok(l), Ok(r)) => (Some(l), r),
+            (Err(err), _) | (_, Err(err)) => {
+                return error_table_outcome(table_name, left_uri, right_uri, err.to_string(), None);
+            }
         }
     };
 
@@ -675,16 +1298,18 @@ async fn run_single_table(
     let norm_tol = table.norm_tol.or(config.defaults.norm_tol);
 
     let mut suite_findings = Vec::new();
-    let mut added = 0u64;
-    let mut removed = 0u64;
-    let mut modified = 0u64;
-    let mut within_tolerance_rows = 0u64;
-    let mut pruned_files = 0usize;
-    let mut pruned_row_groups = 0usize;
-    let mut top_changed_columns = Vec::new();
     let mut diff_report: Option<Box<DiffReport>> = None;
 
     let diff_outcome = if table.meta_only {
+        let Some(left_ref) = left_src.as_deref() else {
+            return error_table_outcome(
+                table_name,
+                left_uri,
+                right_uri,
+                "meta_only requires a left dataset (not left_snapshot)".to_owned(),
+                None,
+            );
+        };
         let meta_opts = MetaDiffOptions {
             schema_mode,
             ignore_columns: table.ignore_columns.clone(),
@@ -692,7 +1317,7 @@ async fn run_single_table(
             renames: table.rename.clone(),
             coerce_naive_utc: false,
         };
-        match meta_diff(left_src.as_ref(), right_src.as_ref(), &meta_opts).await {
+        match meta_diff(left_ref, right_src.as_ref(), &meta_opts).await {
             Ok(meta_rep) => {
                 let strict_schema_error = strict && meta_rep.schema_diff.has_lossy_or_tz_warnings();
                 let outcome = if strict_schema_error {
@@ -729,6 +1354,7 @@ async fn run_single_table(
             .write_diff_dir
             .as_ref()
             .map(|dir| dir.join(format!("{}.parquet", sanitize_table_filename(&table_name))));
+        diff_opts.write_dirty_keys = dirty_keys_path.map(Path::to_path_buf);
         diff_opts.on_dup = on_dup;
         diff_opts.sample_limit = sample_limit;
         diff_opts.attribution_samples = attribution_samples;
@@ -736,16 +1362,19 @@ async fn run_single_table(
         diff_opts.vector_columns = parsed_vector_columns.clone();
         diff_opts.min_cosine = min_cosine;
         diff_opts.norm_tol = norm_tol;
+        diff_opts.against_snap.clone_from(&snapshot_path);
+        if let Some(c) = loaded_contract {
+            diff_opts.duplicate_sample_limit = c
+                .table
+                .duplicate_key_sample_limit
+                .unwrap_or(lakediff_core::contract::DEFAULT_DUPLICATE_KEY_SAMPLE_LIMIT);
+        }
 
-        match tier2_diff(Some(left_src.as_ref()), right_src.as_ref(), &diff_opts).await {
-            Ok(rep) => {
-                added = rep.added;
-                removed = rep.removed;
-                modified = rep.modified;
-                within_tolerance_rows = rep.within_tolerance_rows;
-                pruned_files = rep.pruned_files;
-                pruned_row_groups = rep.pruned_row_groups;
-                top_changed_columns = compute_top_changed_columns(&rep.column_attribution);
+        match tier2_diff(left_src.as_deref(), right_src.as_ref(), &diff_opts).await {
+            Ok(mut rep) => {
+                if let Some(c) = loaded_contract {
+                    redact_diff_report(&mut rep, &c.redacted_columns());
+                }
                 let outcome = rep.outcome;
                 extend_tagged_findings(&mut suite_findings, &table_name, &right_uri, &rep.findings);
                 diff_report = Some(Box::new(rep));
@@ -761,41 +1390,53 @@ async fn run_single_table(
     let mut check_report: Option<Box<CheckReport>> = None;
     let mut table_outcome = diff_outcome;
 
-    if let Some(contract_ref) = &table.contract {
-        let resolved_contract = resolve_contract_path(&opts.config_path, contract_ref);
-        let (loaded_contract, _) =
-            match Contract::from_file_with_object(&resolved_contract, contract_object.as_deref()) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    return error_table_outcome(
-                        table_name,
-                        left_uri,
-                        right_uri,
-                        err.to_string(),
-                        diff_report,
-                    );
-                }
-            };
+    if let Some(load) = contract_load {
+        let loaded_contract = match load {
+            Ok(c) => c,
+            Err(err) => {
+                return error_table_outcome(
+                    table_name,
+                    left_uri,
+                    right_uri,
+                    err.to_string(),
+                    diff_report,
+                );
+            }
+        };
         let needs_full_baseline =
             loaded_contract.needs_full_baseline() || !parsed_vector_columns.is_empty();
         let needs_row_count_baseline = loaded_contract.table.max_row_count_drop_pct.is_some();
 
         let baseline = if needs_full_baseline {
-            Some(BaselineInput::Source(left_src))
+            match left_src {
+                Some(src) => Some(BaselineInput::Source(src)),
+                None => {
+                    return error_table_outcome(
+                        table_name,
+                        left_uri,
+                        right_uri,
+                        "contract requires a full left baseline (schema_mode / drift / vector rules), which a `left_snapshot` cannot provide".to_owned(),
+                        diff_report,
+                    );
+                }
+            }
         } else if needs_row_count_baseline {
             let left_rows = match diff_report.as_ref() {
                 Some(d) => d.left_rows,
-                None => match left_src.snapshot_meta().await {
-                    Ok(meta) => meta.total_rows,
-                    Err(err) => {
-                        return error_table_outcome(
-                            table_name,
-                            left_uri,
-                            right_uri,
-                            err.to_string(),
-                            diff_report,
-                        );
-                    }
+                None => match left_src.as_deref() {
+                    Some(src) => match src.snapshot_meta().await {
+                        Ok(meta) => meta.total_rows,
+                        Err(err) => {
+                            return error_table_outcome(
+                                table_name,
+                                left_uri,
+                                right_uri,
+                                err.to_string(),
+                                diff_report,
+                            );
+                        }
+                    },
+                    None => 0,
                 },
             };
             drop(left_src);
@@ -808,15 +1449,17 @@ async fn run_single_table(
             None
         };
 
-        let check_opts = CheckOptions {
-            as_of: None,
-            precomputed_duplicates: None,
-            contract_path: Some(resolved_contract),
-            contract_object,
-            baseline,
-            save_profile: None,
-            budget: Arc::clone(budget),
-            vector_columns: parsed_vector_columns,
+        let precomputed = diff_report
+            .as_deref()
+            .and_then(|d| precomputed_from_diff(d, &loaded_contract, &table.rename));
+        let Some(check_opts) = check_opts_for(baseline, precomputed) else {
+            return error_table_outcome(
+                table_name,
+                left_uri,
+                right_uri,
+                "contract path unavailable".to_owned(),
+                diff_report,
+            );
         };
         match check(right_src.as_ref(), &check_opts).await {
             Ok(rep) => {
@@ -835,61 +1478,108 @@ async fn run_single_table(
                     message: format!("[{table_name}] {msg}"),
                     location: Some(right_uri.clone()),
                 });
+                let mut report = table_report_from_diff(
+                    table_name,
+                    left_uri,
+                    right_uri,
+                    SuiteTableStatus::Error,
+                    ExitOutcome::Error,
+                    diff_report,
+                );
+                report.contract_passed = Some(false);
+                report.error = Some(msg);
                 return SingleTableOutcome {
-                    report: SuiteTableReport {
-                        name: table_name,
-                        left_uri,
-                        right_uri,
-                        status: SuiteTableStatus::Error,
-                        outcome: ExitOutcome::Error,
-                        added,
-                        removed,
-                        modified,
-                        within_tolerance_rows,
-                        pruned_files,
-                        pruned_row_groups,
-                        contract_passed: Some(false),
-                        top_changed_columns,
-                        error: Some(msg),
-                        diff_report,
-                        check_report: None,
-                        dirty_keys_path: None,
-                        dirty_key_count: None,
-                    },
+                    report,
                     findings: suite_findings,
                 };
             }
         }
     }
 
-    let status = match table_outcome {
-        ExitOutcome::Clean => SuiteTableStatus::Clean,
-        ExitOutcome::Finding => SuiteTableStatus::Finding,
-        ExitOutcome::Error => SuiteTableStatus::Error,
-    };
-
+    let mut report = table_report_from_diff(
+        table_name,
+        left_uri,
+        right_uri,
+        status_for(table_outcome),
+        table_outcome,
+        diff_report,
+    );
+    report.contract_passed = contract_passed;
+    report.check_report = check_report;
     SingleTableOutcome {
-        report: SuiteTableReport {
-            name: table_name,
-            left_uri,
-            right_uri,
-            status,
-            outcome: table_outcome,
-            added,
-            removed,
-            modified,
-            within_tolerance_rows,
-            pruned_files,
-            pruned_row_groups,
-            contract_passed,
-            top_changed_columns,
-            error: None,
-            diff_report,
-            check_report,
-            dirty_keys_path: None,
-            dirty_key_count: None,
-        },
+        report,
         findings: suite_findings,
+    }
+}
+
+fn table_report_from_diff(
+    name: String,
+    left_uri: String,
+    right_uri: String,
+    status: SuiteTableStatus,
+    outcome: ExitOutcome,
+    diff_report: Option<Box<DiffReport>>,
+) -> SuiteTableReport {
+    let mut report = empty_table_report(name, left_uri, right_uri, status, outcome);
+    if let Some(rep) = diff_report.as_deref() {
+        report.added = rep.added;
+        report.removed = rep.removed;
+        report.modified = rep.modified;
+        report.within_tolerance_rows = rep.within_tolerance_rows;
+        report.pruned_files = rep.pruned_files;
+        report.pruned_row_groups = rep.pruned_row_groups;
+        report.top_changed_columns = compute_top_changed_columns(&rep.column_attribution);
+        report.dirty_keys_path.clone_from(&rep.dirty_keys_path);
+        report.dirty_key_count = rep.dirty_key_count;
+    }
+    report.diff_report = diff_report;
+    report
+}
+
+/// `skip_if_same_inputs`: identical caller-supplied hashes, or identical canonical local file sets.
+fn inputs_identical(table: &SuiteTableConfig, left: &SideInput, right: &SideInput) -> bool {
+    if let (Some(l), Some(r)) = (&table.left_sha256, &table.right_sha256) {
+        return l.trim().eq_ignore_ascii_case(r.trim());
+    }
+    match (left.canonical_local_files(), right.canonical_local_files()) {
+        (Some(l), Some(r)) => !l.is_empty() && l == r,
+        _ => false,
+    }
+}
+
+/// Contract-only evaluation of the right side (right-only, missing-left, or skipped tables).
+async fn contract_only_outcome(
+    table_name: String,
+    left_uri: String,
+    right_uri: String,
+    right_input: &SideInput,
+    check_opts: &CheckOptions,
+    clean_status: Option<SuiteTableStatus>,
+) -> SingleTableOutcome {
+    let right_src = match right_input.open().await {
+        Ok(src) => src,
+        Err(err) => {
+            return error_table_outcome(table_name, left_uri, right_uri, err.to_string(), None);
+        }
+    };
+    match check(right_src.as_ref(), check_opts).await {
+        Ok(rep) => {
+            let outcome = rep.outcome;
+            let status = match (outcome, clean_status) {
+                (ExitOutcome::Clean, Some(s)) => s,
+                (o, _) => status_for(o),
+            };
+            let mut suite_findings = Vec::new();
+            extend_tagged_findings(&mut suite_findings, &table_name, &right_uri, &rep.findings);
+            let mut report = empty_table_report(table_name, left_uri, right_uri, status, outcome);
+            report.contract_passed = Some(outcome == ExitOutcome::Clean);
+            report.check_report = Some(Box::new(rep));
+            SingleTableOutcome {
+                report,
+                findings: suite_findings,
+            }
+        }
+        Err(err) => error_table_outcome(table_name, left_uri, right_uri, err.to_string(), None),
     }
 }
 
@@ -1009,10 +1699,13 @@ fn extend_tagged_findings(
 fn is_right_only(table: &SuiteTableConfig) -> bool {
     table.path.trim().is_empty()
         && table.left_path.is_none()
-        && table
+        && table.left_files.is_none()
+        && table.left_snapshot.is_none()
+        && (table
             .right_path
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty())
+            || table.right_files.is_some())
 }
 
 fn resolve_table_name(table: &SuiteTableConfig) -> String {

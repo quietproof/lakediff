@@ -271,6 +271,8 @@ pub struct RemoteParquetSource {
     is_http: bool,
     store_kind: StoreKind,
     resolved_objects: Arc<OnceCell<Vec<RemoteObject>>>,
+    /// Explicit object keys (manifest-pinned file lists); `None` lists the `key` prefix.
+    explicit_keys: Option<Arc<Vec<String>>>,
 }
 
 impl RemoteParquetSource {
@@ -292,6 +294,90 @@ impl RemoteParquetSource {
             is_http,
             store_kind,
             resolved_objects: Arc::new(OnceCell::new()),
+            explicit_keys: None,
+        })
+    }
+
+    /// Construct a source over an explicit list of objects in ONE bucket/container
+    /// (manifest-pinned file sets). Each object is `HEAD`-verified on first use; a missing object
+    /// fails closed. No prefix listing happens, so unreferenced objects are never scanned.
+    pub fn from_explicit_uris(uri_display: String, uris: &[SourceUri]) -> Result<Self> {
+        let Some(first) = uris.first() else {
+            return Err(LakeDiffError::InvalidUri {
+                uri: uri_display,
+                reason: "explicit file list is empty".to_owned(),
+            });
+        };
+        if matches!(first, SourceUri::Http { .. }) {
+            return Err(LakeDiffError::Unsupported(
+                "explicit file lists are not supported for http(s) URIs".to_owned(),
+            ));
+        }
+        let store_id = |u: &SourceUri| -> Option<String> {
+            match u {
+                SourceUri::S3 {
+                    bucket,
+                    endpoint,
+                    region,
+                    ..
+                } => Some(format!("s3|{bucket}|{endpoint:?}|{region:?}")),
+                SourceUri::R2 {
+                    bucket,
+                    account_id,
+                    endpoint,
+                    ..
+                } => Some(format!("r2|{bucket}|{account_id:?}|{endpoint:?}")),
+                SourceUri::Gcs { bucket, .. } => Some(format!("gs|{bucket}")),
+                SourceUri::Azure { container, .. } => Some(format!("az|{container}")),
+                _ => None,
+            }
+        };
+        let base_id = store_id(first).ok_or_else(|| {
+            LakeDiffError::Unsupported(
+                "explicit remote file lists require s3://, r2://, gs://, or az:// URIs".to_owned(),
+            )
+        })?;
+        let (store, _, _) = build_store_from_uri(first)?;
+        let mut keys = Vec::with_capacity(uris.len());
+        for u in uris {
+            if store_id(u).as_deref() != Some(base_id.as_str()) {
+                return Err(LakeDiffError::InvalidUri {
+                    uri: u.to_string(),
+                    reason: "every file in an explicit remote list must live in the same bucket/container".to_owned(),
+                });
+            }
+            let (_, key, _) = build_store_from_uri(u)?;
+            let key = key.trim_matches('/').to_owned();
+            if key.is_empty() {
+                return Err(LakeDiffError::InvalidUri {
+                    uri: u.to_string(),
+                    reason: "explicit file entry must name an object, not a bucket root".to_owned(),
+                });
+            }
+            keys.push(key);
+        }
+        keys.sort();
+        if let Some(w) = keys.windows(2).find(|w| w[0] == w[1]) {
+            return Err(LakeDiffError::InvalidUri {
+                uri: uri_display,
+                reason: format!("explicit file list contains `{}` more than once", w[0]),
+            });
+        }
+        let store_kind = match first {
+            SourceUri::S3 { .. } => StoreKind::S3,
+            SourceUri::R2 { .. } => StoreKind::R2,
+            SourceUri::Gcs { .. } => StoreKind::Gcs,
+            SourceUri::Azure { .. } => StoreKind::Azure,
+            _ => StoreKind::Custom,
+        };
+        Ok(Self {
+            uri_display,
+            store,
+            key: String::new(),
+            is_http: false,
+            store_kind,
+            resolved_objects: Arc::new(OnceCell::new()),
+            explicit_keys: Some(Arc::new(keys)),
         })
     }
 
@@ -317,6 +403,7 @@ impl RemoteParquetSource {
             is_http: matches!(store_kind, StoreKind::Http),
             store_kind,
             resolved_objects: Arc::new(OnceCell::new()),
+            explicit_keys: None,
         }
     }
 
@@ -328,6 +415,25 @@ impl RemoteParquetSource {
     }
 
     async fn resolve_objects_uncached(&self) -> Result<Vec<RemoteObject>> {
+        if let Some(keys) = &self.explicit_keys {
+            let mut objects = Vec::with_capacity(keys.len());
+            for key in keys.iter() {
+                let location = ObjectPath::from(key.as_str());
+                let head_meta = self.store.head(&location).await.map_err(|e| {
+                    map_object_store_error(&location, &e, || LakeDiffError::InvalidUri {
+                        uri: location.to_string(),
+                        reason: format!("listed object is missing or unreadable: {e}"),
+                    })
+                })?;
+                objects.push(RemoteObject::new(
+                    location,
+                    Some(head_meta.size),
+                    head_meta.e_tag,
+                    head_meta.version,
+                ));
+            }
+            return Ok(objects);
+        }
         let trimmed = self.key.trim_matches('/');
         if self.is_http || trimmed.to_ascii_lowercase().ends_with(".parquet") {
             let location = ObjectPath::from(trimmed);
