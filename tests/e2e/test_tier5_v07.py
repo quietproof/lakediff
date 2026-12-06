@@ -871,16 +871,24 @@ def test_t5_14_forbid_regex_redaction(ctx: RunContext) -> None:
     assert rule["failed_count"] == 1 and rule["redacted"] is True
     assert rule["violation_samples"][0]["row"] == 1
     assert "value" not in rule["violation_samples"][0]
+    # Positive control: without redaction, which formats print the matched value at all? The
+    # redaction assertions above are only meaningful for those; if another renderer starts
+    # printing violation values, this fails so its redaction gets checked too.
     open_contract = ctx.tmp_dir / "open.toml"
     open_contract.write_text(
         '[columns.email]\nforbid_regex = "[a-z]+@[a-z]+\\\\.com"\n', encoding="utf-8"
     )
-    res = ctx.run_lakediff(
-        ["check", str(data), "--contract", str(open_contract), "--format", "json"],
-        expected_exit=1,
-    )
-    if not res.skipped:
-        assert "alice@example.com" in res.stdout
+    shows_value = set()
+    for fmt in ("json", "term", "sarif", "markdown", "agent-brief"):
+        res = ctx.run_lakediff(
+            ["check", str(data), "--contract", str(open_contract), "--format", fmt],
+            expected_exit=1,
+        )
+        if res.skipped:
+            return
+        if "alice@example.com" in res.stdout:
+            shows_value.add(fmt)
+    assert shows_value == {"json"}, shows_value
 
 
 @REGISTRY.register(
