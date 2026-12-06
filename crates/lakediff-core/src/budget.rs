@@ -353,11 +353,6 @@ impl MemoryBudget {
     pub fn resolve_memory_limit_with_source(input: &str) -> Result<ResolvedMemoryLimit> {
         Self::resolve_memory_limit_with_detector(input, detect_auto_memory_limit)
     }
-
-    /// Resolve a CLI `--memory-limit` string (`"auto"` or explicit size) to bytes.
-    pub fn resolve_memory_limit(input: &str) -> Result<usize> {
-        Self::resolve_memory_limit_with_source(input).map(|r| r.bytes)
-    }
 }
 
 fn format_low_memory_warning(res: &ResolvedMemoryLimit) -> Option<String> {

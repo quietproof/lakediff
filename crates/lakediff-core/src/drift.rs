@@ -9,8 +9,6 @@ use serde::{Deserialize, Serialize};
 use crate::error::{LakeDiffError, Result};
 use crate::vector_drift::{StitchingProfile, VectorColumnProfile};
 
-/// Default KLL sketch accuracy parameter `K`.
-pub const KLL_K: u16 = 200;
 /// Default CPC sketch accuracy parameter `lg_k`.
 pub const CPC_LG_K: u8 = 11;
 /// Minimum finite sample count required to compute drift metrics.

@@ -757,14 +757,6 @@ impl<const N: usize> RecordSpillWriter<N> {
             .ok_or_else(|| LakeDiffError::External("spill writer already finished".to_owned()))?;
         Ok(RecordSpillReader { dir })
     }
-
-    /// Unwraps an `Arc<RecordSpillWriter<N>>` and finishes it into a [`RecordSpillReader`].
-    pub fn finish_arc(writer: Arc<Self>) -> Result<RecordSpillReader<N>> {
-        let inner = Arc::try_unwrap(writer).map_err(|_| {
-            LakeDiffError::External("spill writer still has active references".to_owned())
-        })?;
-        inner.finish()
-    }
 }
 
 /// Thread-local per-bucket staging wrapper that batches writes to [`RecordSpillWriter`].
@@ -844,30 +836,6 @@ impl<const N: usize> RecordSpillReader<N> {
     #[must_use]
     pub fn bucket_path(&self, bucket: usize) -> PathBuf {
         self.dir.bucket_path(bucket)
-    }
-
-    /// Reads and CRC32-verifies all frames in `bucket`, returning raw `N`-byte arrays.
-    pub fn read_bucket_raw(&self, bucket: usize) -> Result<Vec<[u8; N]>> {
-        const {
-            assert!(N > 0, "SpillRecord width N must be greater than zero");
-        }
-        if bucket >= NUM_BUCKETS {
-            return Err(LakeDiffError::SpillCorrupt(format!(
-                "bucket index {bucket} out of range 0..{NUM_BUCKETS}"
-            )));
-        }
-        let path = self.dir.bucket_path(bucket);
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-
-        let file = File::open(&path)?;
-        let mut reader = BufReader::new(file);
-        let mut out = Vec::new();
-        decode_spill_frames_into::<N, [u8; N], _>(&mut reader, bucket, &mut out, |chunk| {
-            Ok(*chunk)
-        })?;
-        Ok(out)
     }
 
     /// Reads and CRC32-verifies all frames in `bucket`, decoding into `T`.

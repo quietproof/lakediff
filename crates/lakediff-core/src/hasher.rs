@@ -117,7 +117,7 @@ pub const fn fold_u128_to_u64(h: u128) -> u64 {
 /// Canonical scalar representation for missing-column / `initial_default` hashing.
 ///
 /// Each variant hashes bit-for-bit identically to its corresponding Arrow array element
-/// under [`hash_array_into`].
+/// under the array hasher.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DefaultScalar {
     Null,
@@ -808,7 +808,7 @@ impl ColumnarHasher {
     }
 }
 
-/// Hash a [`DefaultScalar`] into the exact 128-bit canonical digest produced by [`hash_array_into`].
+/// Hash a [`DefaultScalar`] into the exact 128-bit canonical digest produced by the array hasher.
 #[must_use]
 pub fn hash_scalar_128(scalar: &DefaultScalar, null_sentinel: u128) -> u128 {
     let mut ignored = 0u64;
@@ -1406,12 +1406,6 @@ fn hash_generic_list_view<O: OffsetSizeTrait>(
         *total_count += local;
     }
     Ok(())
-}
-
-/// Hash a single Arrow [`Array`] into `out` (whose length must equal `array.len()`).
-pub fn hash_array_into(array: &dyn Array, out: &mut [u128], null_sentinel: u128) -> Result<()> {
-    let mut ignored = 0u64;
-    hash_array_into_inner(array, out, null_sentinel, None, &mut ignored, None)
 }
 
 fn hash_array_into_inner(

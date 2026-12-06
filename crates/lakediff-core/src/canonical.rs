@@ -208,13 +208,6 @@ pub fn canonical_decimal128_parts(unscaled: i128, scale: i8) -> (u8, [u8; 32], i
     (sign, mag_le, norm_scale)
 }
 
-/// Alias for [`canonical_decimal128_parts`].
-#[must_use]
-#[inline]
-pub fn canonical_decimal_parts_i128(unscaled: i128, scale: i8) -> (u8, [u8; 32], i16) {
-    canonical_decimal128_parts(unscaled, scale)
-}
-
 /// Convert a signed `i256` unscaled decimal and `scale` into canonical
 /// `(sign: 0|1|2, magnitude_u256_le, normalized_scale)`.
 ///
