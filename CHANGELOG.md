@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0
+
+- Added Delta Lake `O(Δ)` source via `delta_kernel 0.31.0` (`delta://` URIs and `_delta_log` auto-detection, Deletion Vectors, V2 checkpoints + sidecars, strict `columnMapping` `name`/`id` binding, and fail-closed `readerFeatures` & corrupt JSON handling).
+- Added bounded-RAM Zipfian L2 multi-pass external k-way loser-tree merge (`MAX_KWAY_FAN_IN = 32`), CRC32 `LKSP`-framed `SpillableLocQueue`, fail-closed `try_file_len`, and Path B / Path A wide-table RSS containment.
+- Added Linux `tmpfs` spill guard + global `--spill-dir` / `LAKEDIFF_TMPDIR`.
+- Added Phase 1→2 TOCTOU snapshot pinning (`GetOptions::if_match` + local `fstat` `(dev, ino, len, mtime)` -> `SnapshotMutated`) and MCP `@version` symlink-escape guard.
+- Added `forbid_blank` / `forbid_values` contract rules, `append_only` / `max_abs_sum_delta` diff expectations, asymmetric `suite` (`left_path` / `right_path`), `suite` `shapley = false` default, ISO-8601 temporal sample formatting, `ARROW:schema` `metadata_diff` filtering, and clean exit `0` on `init` `info`-only findings.
+
 ## 0.5.1
 
 - Hardened E2E verification (`--select`, ODCS rules, asymmetric `--keyless`, `--on-dup` page-skip interaction, Linux/macOS MCP `< 128 MiB` RSS + symlink escape bounds, and exact attribution checks) and proptest schema evolution coverage.
