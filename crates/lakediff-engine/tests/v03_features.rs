@@ -104,7 +104,7 @@ key = ["id"]
 name = "orders_tbl"
 path = "orders.parquet"
 key = ["id"]
-contract = "{}"
+contract = '{}'
 
 [[tables]]
 name = "missing_tbl"

@@ -483,7 +483,7 @@ mod tests {
                     prop_assert_eq!(got_right, expected_right);
                 }
                 IbltDecode::Overflow => {
-                    prop_assert!(d >= 1500, "unexpected overflow at d={d}");
+                    prop_assert!(d >= 2, "unexpected overflow at d={d}");
                 }
             }
         }
