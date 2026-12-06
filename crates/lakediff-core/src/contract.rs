@@ -8,6 +8,7 @@ use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::{LakeDiffError, Result};
+use crate::temporal::parse_date_or_instant_ns;
 
 /// Exact or floating-point numeric bound for contract constraints.
 #[derive(Debug, Clone, Copy)]
@@ -930,6 +931,102 @@ impl Contract {
             }
         }
 
+        self.validate_v07()?;
+
+        Ok(())
+    }
+
+    /// Validates the v0.7 additions: duplicate-key ratchet, `sorted_by`, airlock/freshness
+    /// column rules, `[[conditional_rules]]` and `[[column_comparisons]]`.
+    fn validate_v07(&self) -> Result<()> {
+        let t = &self.table;
+        validate_name_list("table.primary_key", &t.primary_key)?;
+        validate_name_list("table.sorted_by", &t.sorted_by)?;
+        if let Some(pct) = t.max_duplicate_key_pct {
+            if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+                return Err(LakeDiffError::InvalidContract(format!(
+                    "table.max_duplicate_key_pct ({pct}) must be finite and in [0.0, 100.0]"
+                )));
+            }
+            if t.primary_key.is_empty() && t.composite_unique.is_empty() {
+                return Err(LakeDiffError::InvalidContract(
+                    "table.max_duplicate_key_pct requires a non-empty table.primary_key or table.composite_unique"
+                        .to_owned(),
+                ));
+            }
+        }
+        if t.nulls_order.is_some() && t.sorted_by.is_empty() {
+            return Err(LakeDiffError::InvalidContract(
+                "table.nulls_order requires table.sorted_by".to_owned(),
+            ));
+        }
+
+        for (col_name, col) in &self.columns {
+            if let Some(fr) = &col.forbid_regex {
+                validate_pattern_list(&format!("columns.{col_name}.forbid_regex"), fr)?;
+            }
+            if let Some(age) = col.max_age_days {
+                validate_non_negative_finite(&format!("columns.{col_name}.max_age_days"), age)?;
+            }
+            let min_ns = match &col.min_date {
+                Some(raw) => Some(parse_date_or_instant_ns(
+                    &format!("columns.{col_name}.min_date"),
+                    raw,
+                )?),
+                None => None,
+            };
+            let max_ns = match &col.max_date {
+                Some(raw) => Some(parse_date_or_instant_ns(
+                    &format!("columns.{col_name}.max_date"),
+                    raw,
+                )?),
+                None => None,
+            };
+            if let (Some(lo), Some(hi)) = (min_ns, max_ns)
+                && lo > hi
+            {
+                return Err(LakeDiffError::InvalidContract(format!(
+                    "columns.{col_name}.min_date must be <= max_date"
+                )));
+            }
+        }
+
+        let mut seen_rules = std::collections::BTreeSet::new();
+        for (idx, rule) in self.conditional_rules.iter().enumerate() {
+            validate_conditional_rule(idx, rule)?;
+            if !seen_rules.insert(rule.name.as_str()) {
+                return Err(LakeDiffError::InvalidContract(format!(
+                    "conditional_rules[{idx}].name `{}` is not unique",
+                    rule.name
+                )));
+            }
+        }
+
+        let mut seen_cmp = std::collections::BTreeSet::new();
+        for (idx, cmp) in self.column_comparisons.iter().enumerate() {
+            if cmp.left.trim().is_empty() || cmp.right.trim().is_empty() {
+                return Err(LakeDiffError::InvalidContract(format!(
+                    "column_comparisons[{idx}].left/right must be non-empty"
+                )));
+            }
+            if cmp.left == cmp.right {
+                return Err(LakeDiffError::InvalidContract(format!(
+                    "column_comparisons[{idx}].left and right must be different columns"
+                )));
+            }
+            if let Some(name) = &cmp.name {
+                if name.trim().is_empty() {
+                    return Err(LakeDiffError::InvalidContract(format!(
+                        "column_comparisons[{idx}].name must not be empty"
+                    )));
+                }
+                if !seen_cmp.insert(name.as_str()) {
+                    return Err(LakeDiffError::InvalidContract(format!(
+                        "column_comparisons[{idx}].name `{name}` is not unique"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -959,6 +1056,136 @@ impl Contract {
                 c.max_psi.is_some() || c.max_w1_sigma.is_some() || c.max_ndv_change_pct.is_some()
             })
     }
+}
+
+fn validate_name_list(field: &str, names: &[String]) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for (idx, name) in names.iter().enumerate() {
+        if name.trim().is_empty() {
+            return Err(LakeDiffError::InvalidContract(format!(
+                "{field}[{idx}] must be a non-empty column name"
+            )));
+        }
+        if !seen.insert(name.as_str()) {
+            return Err(LakeDiffError::InvalidContract(format!(
+                "{field} contains duplicate column `{name}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_pattern_list(field: &str, patterns: &StringOrList) -> Result<()> {
+    let list = patterns.to_vec();
+    if list.is_empty() {
+        return Err(LakeDiffError::InvalidContract(format!(
+            "{field} must contain at least one pattern"
+        )));
+    }
+    for (i, pattern) in list.iter().enumerate() {
+        if pattern.is_empty() {
+            return Err(LakeDiffError::InvalidContract(format!(
+                "{field}[{i}] must not be an empty pattern"
+            )));
+        }
+        // The error cites the pattern index; the regex engine's own message may quote it.
+        Regex::new(pattern).map_err(|err| {
+            LakeDiffError::InvalidContract(format!("{field}[{i}] failed to compile: {err}"))
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_conditional_rule(idx: usize, rule: &ConditionalRule) -> Result<()> {
+    let at = |field: &str| format!("conditional_rules[{idx}].{field}");
+    if rule.name.trim().is_empty() {
+        return Err(LakeDiffError::InvalidContract(format!(
+            "{} must not be empty",
+            at("name")
+        )));
+    }
+    if rule.when_column.trim().is_empty() {
+        return Err(LakeDiffError::InvalidContract(format!(
+            "{} must not be empty",
+            at("when_column")
+        )));
+    }
+    if rule.target_column.trim().is_empty() {
+        return Err(LakeDiffError::InvalidContract(format!(
+            "{} must not be empty",
+            at("target_column")
+        )));
+    }
+    let conditions = usize::from(rule.when_eq.is_some())
+        + usize::from(rule.when_in.is_some())
+        + usize::from(rule.when_not_null);
+    if conditions != 1 {
+        return Err(LakeDiffError::InvalidContract(format!(
+            "conditional_rules[{idx}] (`{}`) must set exactly one of when_eq, when_in, when_not_null = true (found {conditions})",
+            rule.name
+        )));
+    }
+    if let Some(vals) = &rule.when_in
+        && vals.is_empty()
+    {
+        return Err(LakeDiffError::InvalidContract(format!(
+            "{} must not be empty",
+            at("when_in")
+        )));
+    }
+    let has_value_predicate = rule.forbid_blank
+        || rule.forbid_regex.is_some()
+        || rule.regex.is_some()
+        || rule.allowed_values.is_some()
+        || rule.min.is_some()
+        || rule.max.is_some();
+    if !(rule.must_be_null || rule.not_null || has_value_predicate) {
+        return Err(LakeDiffError::InvalidContract(format!(
+            "conditional_rules[{idx}] (`{}`) must configure at least one predicate",
+            rule.name
+        )));
+    }
+    if rule.must_be_null && (rule.not_null || has_value_predicate) {
+        return Err(LakeDiffError::InvalidContract(format!(
+            "conditional_rules[{idx}] (`{}`): must_be_null cannot be combined with not_null or value predicates",
+            rule.name
+        )));
+    }
+    if let Some(fr) = &rule.forbid_regex {
+        validate_pattern_list(&at("forbid_regex"), fr)?;
+    }
+    if let Some(pattern) = &rule.regex {
+        Regex::new(pattern).map_err(|err| {
+            LakeDiffError::InvalidContract(format!("{} failed to compile: {err}", at("regex")))
+        })?;
+    }
+    for (field, bound) in [("min", rule.min), ("max", rule.max)] {
+        if let Some(b) = bound
+            && !b.is_finite()
+        {
+            return Err(LakeDiffError::InvalidContract(format!(
+                "{} must be finite",
+                at(field)
+            )));
+        }
+    }
+    if let (Some(min), Some(max)) = (rule.min, rule.max)
+        && matches!(min.partial_cmp_bound(&max), Some(Ordering::Greater))
+    {
+        return Err(LakeDiffError::InvalidContract(format!(
+            "conditional_rules[{idx}] (`{}`): min ({min}) must be <= max ({max})",
+            rule.name
+        )));
+    }
+    if let Some(vals) = &rule.allowed_values
+        && vals.is_empty()
+    {
+        return Err(LakeDiffError::InvalidContract(format!(
+            "{} must not be empty",
+            at("allowed_values")
+        )));
+    }
+    Ok(())
 }
 
 fn validate_non_negative_finite(field: &str, value: f64) -> Result<()> {
@@ -1300,5 +1527,251 @@ max = "99999999999999999999.99"
 min = "not_a_number"
 "#;
         assert!(Contract::from_toml_str(bad_str).is_err());
+    }
+    fn invalid(toml_str: &str) -> String {
+        match Contract::from_toml_str(toml_str) {
+            Err(LakeDiffError::InvalidContract(msg)) => msg,
+            other => panic!("expected InvalidContract for\n{toml_str}\ngot {other:?}"),
+        }
+    }
+
+    #[test]
+    fn v07_contract_parses_and_round_trips() {
+        let toml_str = r#"
+[table]
+primary_key = ["id"]
+max_duplicate_key_pct = 2.5
+duplicate_key_sample_limit = 3
+sorted_by = ["ts", "id"]
+nulls_order = "first"
+
+[columns.note]
+forbid_regex = ["@", "\\d{5}"]
+redact_samples = true
+
+[columns.updated_at]
+max_age_days = 1.5
+forbid_future = true
+min_date = "2020-01-01"
+max_date = "2030-01-01T00:00:00Z"
+
+[[conditional_rules]]
+name = "us_needs_state"
+when_column = "country"
+when_in = ["US", "CA"]
+target_column = "state"
+not_null = true
+forbid_blank = true
+
+[[conditional_rules]]
+name = "paid_amount"
+when_column = "status"
+when_eq = "paid"
+target_column = "amount"
+min = 0
+max = 9007199254740993
+
+[[column_comparisons]]
+name = "start_before_end"
+left = "start_at"
+op = "lte"
+right = "end_at"
+allow_either_null = false
+"#;
+        let c = Contract::from_toml_str(toml_str).unwrap();
+        assert_eq!(c.table.primary_key, vec!["id".to_owned()]);
+        assert_eq!(c.conditional_rules.len(), 2);
+        assert!(!c.column_comparisons[0].allow_either_null);
+        assert!(c.needs_as_of());
+        assert_eq!(c.redacted_columns(), vec!["note".to_owned()]);
+        let back = Contract::from_toml_str(&toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back, c);
+    }
+
+    #[test]
+    fn legacy_contract_serialization_is_unchanged() {
+        let c = Contract::from_toml_str(
+            "[table]\nrow_count_min = 1\ncomposite_unique = [[\"a\"]]\n[columns.a]\nnot_null = true\n",
+        )
+        .unwrap();
+        let out = toml::to_string(&c).unwrap();
+        for key in [
+            "primary_key",
+            "max_duplicate_key_pct",
+            "duplicate_key_sample_limit",
+            "sorted_by",
+            "nulls_order",
+            "forbid_regex",
+            "redact_samples",
+            "max_age_days",
+            "forbid_future",
+            "min_date",
+            "max_date",
+            "conditional_rules",
+            "column_comparisons",
+        ] {
+            assert!(!out.contains(key), "legacy output leaked `{key}`:\n{out}");
+        }
+        assert!(!c.needs_as_of());
+        assert!(c.redacted_columns().is_empty());
+    }
+
+    #[test]
+    fn v07_table_field_validation() {
+        for bad in [
+            "[table]\nprimary_key = [\"\"]\n",
+            "[table]\nprimary_key = [\"a\", \"a\"]\n",
+            "[table]\nsorted_by = [\" \"]\n",
+            "[table]\nsorted_by = [\"a\", \"a\"]\n",
+            "[table]\nnulls_order = \"last\"\n",
+            "[table]\nmax_duplicate_key_pct = 1.0\n",
+            "[table]\nprimary_key = [\"a\"]\nmax_duplicate_key_pct = 100.5\n",
+            "[table]\nprimary_key = [\"a\"]\nmax_duplicate_key_pct = -0.1\n",
+            "[table]\nprimary_key = [\"a\"]\nmax_duplicate_key_pct = nan\n",
+        ] {
+            let msg = invalid(bad);
+            assert!(msg.contains("table."), "{msg}");
+        }
+        // composite_unique alone is enough to carry a ratchet; 0 disables samples.
+        Contract::from_toml_str(
+            "[table]\ncomposite_unique = [[\"a\"]]\nmax_duplicate_key_pct = 0.0\nduplicate_key_sample_limit = 0\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn v07_column_field_validation() {
+        for (bad, needle) in [
+            ("[columns.a]\nforbid_regex = []\n", "forbid_regex"),
+            ("[columns.a]\nforbid_regex = \"\"\n", "forbid_regex"),
+            (
+                "[columns.a]\nforbid_regex = [\"ok\", \"[bad\"]\n",
+                "forbid_regex[1]",
+            ),
+            ("[columns.a]\nmax_age_days = -1.0\n", "max_age_days"),
+            ("[columns.a]\nmax_age_days = inf\n", "max_age_days"),
+            ("[columns.a]\nmin_date = \"yesterday\"\n", "min_date"),
+            ("[columns.a]\nmax_date = \"2026/01/01\"\n", "max_date"),
+            (
+                "[columns.a]\nmin_date = \"2026-02-01\"\nmax_date = \"2026-01-01\"\n",
+                "min_date",
+            ),
+        ] {
+            let msg = invalid(bad);
+            assert!(msg.contains(needle), "`{needle}` not in `{msg}` for {bad}");
+        }
+        Contract::from_toml_str(
+            "[columns.a]\nmin_date = \"2026-01-01\"\nmax_date = \"2026-01-01T00:00:00Z\"\nmax_age_days = 0.0\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn conditional_rule_validation() {
+        let head = |body: &str| {
+            format!(
+                "[[conditional_rules]]\nname = \"r\"\nwhen_column = \"w\"\ntarget_column = \"t\"\n{body}"
+            )
+        };
+        for (bad, needle) in [
+            (head("not_null = true\n"), "exactly one"),
+            (
+                head("when_eq = \"x\"\nwhen_not_null = true\nnot_null = true\n"),
+                "exactly one",
+            ),
+            (
+                head("when_eq = \"x\"\nwhen_in = [\"y\"]\nnot_null = true\n"),
+                "exactly one",
+            ),
+            (head("when_in = []\nnot_null = true\n"), "when_in"),
+            (head("when_eq = \"x\"\n"), "at least one predicate"),
+            (
+                head("when_eq = \"x\"\nmust_be_null = true\nnot_null = true\n"),
+                "must_be_null",
+            ),
+            (
+                head("when_eq = \"x\"\nmust_be_null = true\nmin = 1\n"),
+                "must_be_null",
+            ),
+            (head("when_eq = \"x\"\nregex = \"[\"\n"), "regex"),
+            (
+                head("when_eq = \"x\"\nforbid_regex = [\"a\", \"\"]\n"),
+                "forbid_regex[1]",
+            ),
+            (head("when_eq = \"x\"\nmin = 5\nmax = 1\n"), "min"),
+            (
+                head("when_eq = \"x\"\nallowed_values = []\n"),
+                "allowed_values",
+            ),
+            (
+                "[[conditional_rules]]\nname = \"\"\nwhen_column = \"w\"\nwhen_eq = 1\ntarget_column = \"t\"\nnot_null = true\n"
+                    .to_owned(),
+                "name",
+            ),
+            (
+                "[[conditional_rules]]\nname = \"r\"\nwhen_column = \"\"\nwhen_eq = 1\ntarget_column = \"t\"\nnot_null = true\n"
+                    .to_owned(),
+                "when_column",
+            ),
+            (
+                "[[conditional_rules]]\nname = \"r\"\nwhen_column = \"w\"\nwhen_eq = 1\ntarget_column = \"\"\nnot_null = true\n"
+                    .to_owned(),
+                "target_column",
+            ),
+        ] {
+            let msg = invalid(&bad);
+            assert!(msg.contains(needle), "`{needle}` not in `{msg}` for\n{bad}");
+        }
+        let dup = format!(
+            "{}{}",
+            head("when_eq = \"x\"\nnot_null = true\n"),
+            head("when_eq = \"y\"\nnot_null = true\n")
+        );
+        assert!(invalid(&dup).contains("not unique"));
+        Contract::from_toml_str(&head(
+            "when_not_null = true\nnot_null = true\nforbid_blank = true\nmin = 0\nmax = 10\n",
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn column_comparison_validation() {
+        for (bad, needle) in [
+            (
+                "[[column_comparisons]]\nleft = \"a\"\nop = \"lt\"\nright = \"a\"\n",
+                "different",
+            ),
+            (
+                "[[column_comparisons]]\nleft = \"\"\nop = \"lt\"\nright = \"b\"\n",
+                "non-empty",
+            ),
+            (
+                "[[column_comparisons]]\nname = \"x\"\nleft = \"a\"\nop = \"lt\"\nright = \"b\"\n[[column_comparisons]]\nname = \"x\"\nleft = \"b\"\nop = \"gt\"\nright = \"c\"\n",
+                "not unique",
+            ),
+        ] {
+            let msg = invalid(bad);
+            assert!(msg.contains(needle), "`{needle}` not in `{msg}`");
+        }
+        // duplicate *unnamed* comparisons are allowed
+        Contract::from_toml_str(
+            "[[column_comparisons]]\nleft = \"a\"\nop = \"lt\"\nright = \"b\"\n[[column_comparisons]]\nleft = \"a\"\nop = \"lt\"\nright = \"b\"\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn compare_op_semantics() {
+        use Ordering::{Equal, Greater, Less};
+        for (op, expect) in [
+            (CompareOp::Lt, [true, false, false]),
+            (CompareOp::Lte, [true, true, false]),
+            (CompareOp::Eq, [false, true, false]),
+            (CompareOp::Neq, [true, false, true]),
+            (CompareOp::Gte, [false, true, true]),
+            (CompareOp::Gt, [false, false, true]),
+        ] {
+            assert_eq!([op.holds(Less), op.holds(Equal), op.holds(Greater)], expect);
+        }
     }
 }

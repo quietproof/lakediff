@@ -1,6 +1,6 @@
 use std::borrow::Cow;
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,7 +20,9 @@ use arrow_array::{
 use arrow_buffer::ArrowNativeType;
 use arrow_schema::{DataType, Schema, TimeUnit};
 use lakediff_core::canonical::{canonical_f32_bits_counted, canonical_f64_bits_counted};
-use lakediff_core::contract::{ColumnContract, Contract, NumericBound};
+use lakediff_core::contract::{
+    ColumnContract, Contract, DEFAULT_DUPLICATE_KEY_SAMPLE_LIMIT, NumericBound,
+};
 use lakediff_core::drift::{
     CategoricalColumnProfiler, ColumnProfile, DriftStatus, NumericColumnProfiler, TableProfile,
     compute_ndv_drift, compute_numeric_drift,
@@ -38,8 +40,11 @@ use lakediff_source::{LakeSource, ScanOptions, StatsStatus, TableSnapshotMeta};
 use regex::Regex;
 
 use crate::report::{
-    CheckReport, ColumnDriftReport, DuplicateKeySample, ExitOutcome, Finding, RuleResult, Severity,
-    StitchingDriftReport, VectorDriftReport,
+    CheckReport, ColumnDriftReport, DuplicateKeySample, DuplicateKeyStats, ExitOutcome, Finding,
+    OrderedJsonMap, RuleResult, Severity, StitchingDriftReport, VectorDriftReport,
+};
+use crate::tier1_rules::{
+    BatchCtx, ComparisonState, ConditionalState, ForbidRegexState, FreshState, SortedByState,
 };
 
 /// Input baseline for Tier 1 drift and schema/row-count comparison.
@@ -231,7 +236,10 @@ impl UniqueTracker {
         Ok(())
     }
 
-    fn finish(self) -> Result<(u64, bool)> {
+    /// Exact duplicate accounting over every hash seen, plus a bounded top-`top_n` list of the
+    /// most-colliding hashes ordered by (count desc, hash asc).
+    fn finish(self, top_n: usize) -> Result<DupSummary> {
+        let mut acc = DupAcc::new(top_n);
         match self.state {
             UniqueState::InMemory {
                 mut keys,
@@ -239,20 +247,112 @@ impl UniqueTracker {
                 ..
             } => {
                 keys.sort_unstable();
-                let dupes = keys.windows(2).filter(|w| w[0] == w[1]).count() as u64;
+                acc.scan_sorted(&keys);
                 drop(keys);
                 self.budget.release_state(reserved_bytes);
-                Ok((dupes, self.spill_triggered))
+                Ok(acc.into_summary(self.spill_triggered))
             }
             UniqueState::Spilled { writer } => {
                 let reader = writer.finish()?;
-                let mut dupes = 0u64;
                 for bucket in 0..NUM_BUCKETS {
                     let keys = reader.read_bucket_sorted(bucket)?;
-                    dupes += keys.windows(2).filter(|w| w[0] == w[1]).count() as u64;
+                    acc.scan_sorted(&keys);
                 }
-                Ok((dupes, true))
+                Ok(acc.into_summary(true))
             }
+        }
+    }
+}
+
+/// Exact duplicate-key accounting produced by [`UniqueTracker::finish`].
+struct DupSummary {
+    /// Excess rows: `Σ (count - 1)` over keys with `count >= 2`.
+    excess: u64,
+    /// `Σ count` over keys with `count >= 2`.
+    participating: u64,
+    /// Number of keys with `count >= 2`.
+    distinct: u64,
+    /// Top colliding hashes, (count desc, hash asc), at most `top_n`.
+    top: Vec<(u128, u64)>,
+    spilled: bool,
+}
+
+/// Bounded top-N of `(hash, count)` ordered by (count desc, hash asc).
+struct TopN {
+    limit: usize,
+    heap: BinaryHeap<Reverse<(u64, Reverse<u128>)>>,
+}
+
+impl TopN {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            heap: BinaryHeap::new(),
+        }
+    }
+
+    fn offer(&mut self, hash: u128, count: u64) {
+        if self.limit == 0 {
+            return;
+        }
+        self.heap.push(Reverse((count, Reverse(hash))));
+        if self.heap.len() > self.limit {
+            self.heap.pop();
+        }
+    }
+
+    fn into_sorted(self) -> Vec<(u128, u64)> {
+        let mut v: Vec<(u64, Reverse<u128>)> = self.heap.into_iter().map(|r| r.0).collect();
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        v.into_iter()
+            .map(|(count, Reverse(hash))| (hash, count))
+            .collect()
+    }
+}
+
+struct DupAcc {
+    excess: u64,
+    participating: u64,
+    distinct: u64,
+    top: TopN,
+}
+
+impl DupAcc {
+    fn new(top_n: usize) -> Self {
+        Self {
+            excess: 0,
+            participating: 0,
+            distinct: 0,
+            top: TopN::new(top_n),
+        }
+    }
+
+    /// Fold a sorted run of hashes (each hash lives entirely inside one call).
+    fn scan_sorted(&mut self, keys: &[u128]) {
+        let mut i = 0usize;
+        while i < keys.len() {
+            let mut j = i + 1;
+            while j < keys.len() && keys[j] == keys[i] {
+                j += 1;
+            }
+            let count = (j - i) as u64;
+            if count >= 2 {
+                self.excess += count - 1;
+                self.participating += count;
+                self.distinct += 1;
+                self.top.offer(keys[i], count);
+            }
+            i = j;
+        }
+    }
+
+    fn into_summary(self, spilled: bool) -> DupSummary {
+        DupSummary {
+            excess: self.excess,
+            participating: self.participating,
+            distinct: self.distinct,
+            top: self.top.into_sorted(),
+            spilled,
         }
     }
 }
@@ -391,12 +491,24 @@ impl ColumnRuleState {
     }
 }
 
+/// Where a duplicate target's exact counts come from.
+enum DupSource {
+    /// Hash every row in the main pass (in memory, spilling when over budget).
+    Tracker(UniqueTracker),
+    /// Tier-0 footprint proof that every row carries one constant, non-null key.
+    Precheck(u64),
+    /// Counts reused from a suite keyed diff over the same dataset and key.
+    Reused(PrecomputedDuplicates),
+}
+
 struct UniqueTarget {
     rule_id: String,
     column_label: String,
     columns: Vec<String>,
-    precheck_failed_count: Option<u64>,
-    tracker: Option<UniqueTracker>,
+    source: DupSource,
+    /// `Some(max_duplicate_key_pct)` when governed by the duplicate-key ratchet; `None` keeps the
+    /// legacy all-or-nothing semantics.
+    ratchet: Option<f64>,
 }
 
 enum ColumnProfiler {
@@ -881,6 +993,17 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
         None => (None, Vec::new()),
     };
 
+    if let Some(c) = &contract
+        && c.needs_as_of()
+        && opts.as_of.is_none()
+    {
+        return Err(LakeDiffError::InvalidContract(
+            "contract uses relative freshness rules (`max_age_days` / `forbid_future`) which require \
+             `--as-of <RFC3339 instant>`; lakediff never falls back to wall-clock time"
+                .to_owned(),
+        ));
+    }
+
     let (baseline_profile, baseline_row_count, baseline_uri) = match &opts.baseline {
         Some(BaselineInput::ProfileFile(path)) => {
             let content = std::fs::read_to_string(path)?;
@@ -937,11 +1060,31 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
                     cols.push(companion.clone());
                 }
             }
-            for group in &c.table.composite_unique {
+            let key_groups = c
+                .table
+                .composite_unique
+                .iter()
+                .map(Vec::as_slice)
+                .chain([c.table.primary_key.as_slice(), c.table.sorted_by.as_slice()]);
+            for group in key_groups {
                 for col_name in group {
                     if existing_cols.contains(col_name.as_str()) && seen.insert(col_name.clone()) {
                         cols.push(col_name.clone());
                     }
+                }
+            }
+            let rule_cols = c
+                .conditional_rules
+                .iter()
+                .flat_map(|r| [r.when_column.as_str(), r.target_column.as_str()])
+                .chain(
+                    c.column_comparisons
+                        .iter()
+                        .flat_map(|cmp| [cmp.left.as_str(), cmp.right.as_str()]),
+                );
+            for col_name in rule_cols {
+                if existing_cols.contains(col_name) && seen.insert(col_name.to_owned()) {
+                    cols.push(col_name.to_owned());
                 }
             }
             if cols.is_empty() {
@@ -981,20 +1124,41 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
     let mut null_requires_rules: Vec<NullRequiresRuleState> = Vec::new();
     let mut unique_targets: Vec<UniqueTarget> = Vec::new();
     let mut missing_contract_cols: Vec<String> = Vec::new();
+    let mut forbid_rules: Vec<ForbidRegexState> = Vec::new();
+    let mut fresh_rules: Vec<FreshState> = Vec::new();
+    let mut conditional_rules: Vec<ConditionalState> = Vec::new();
+    let mut comparison_rules: Vec<ComparisonState> = Vec::new();
+    let mut sorted_rule: Option<SortedByState> = None;
+    let schema_types: HashMap<String, DataType> = meta
+        .arrow_schema
+        .as_ref()
+        .map(|schema| {
+            schema
+                .fields()
+                .iter()
+                .map(|f| (f.name().clone(), f.data_type().clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let col_present = |name: &str| existing_cols.is_empty() || existing_cols.contains(name);
+    let mut sample_limit = DEFAULT_DUPLICATE_KEY_SAMPLE_LIMIT;
+    let mut redacted_cols: BTreeSet<String> = BTreeSet::new();
 
     if let Some(c) = &contract {
+        sample_limit = c
+            .table
+            .duplicate_key_sample_limit
+            .unwrap_or(DEFAULT_DUPLICATE_KEY_SAMPLE_LIMIT);
+        redacted_cols = c.redacted_columns().into_iter().collect();
+
         for (col_name, col_contract) in &c.columns {
-            if !existing_cols.is_empty() && !existing_cols.contains(col_name.as_str()) {
-                if !missing_contract_cols.contains(col_name) {
-                    missing_contract_cols.push(col_name.clone());
-                }
+            if !col_present(col_name) {
+                push_missing(&mut missing_contract_cols, col_name);
                 continue;
             }
             if let Some(ref companion) = col_contract.null_requires_non_null {
-                if !existing_cols.is_empty() && !existing_cols.contains(companion.as_str()) {
-                    if !missing_contract_cols.contains(companion) {
-                        missing_contract_cols.push(companion.clone());
-                    }
+                if !col_present(companion) {
+                    push_missing(&mut missing_contract_cols, companion);
                 } else {
                     null_requires_rules.push(NullRequiresRuleState {
                         col_name: col_name.clone(),
@@ -1004,11 +1168,17 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
                 }
             }
             if col_contract.unique {
-                let precheck = tier0_unique_precheck(&meta, col_name);
-                let tracker = if precheck.is_some() {
-                    None
+                let columns = vec![col_name.clone()];
+                let source = if let Some(pre) = opts
+                    .precomputed_duplicates
+                    .as_ref()
+                    .filter(|p| precomputed_matches(p, &columns, meta.total_rows))
+                {
+                    DupSource::Reused(pre.clone())
+                } else if let Some(pre) = tier0_unique_precheck(&meta, col_name) {
+                    DupSource::Precheck(pre)
                 } else {
-                    Some(UniqueTracker::new(
+                    DupSource::Tracker(UniqueTracker::new(
                         Arc::clone(&opts.budget),
                         Some(meta.total_rows),
                     ))
@@ -1016,10 +1186,21 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
                 unique_targets.push(UniqueTarget {
                     rule_id: "contract.unique".to_owned(),
                     column_label: col_name.clone(),
-                    columns: vec![col_name.clone()],
-                    precheck_failed_count: precheck,
-                    tracker,
+                    columns,
+                    source,
+                    ratchet: None,
                 });
+            }
+            if let Some(st) = ForbidRegexState::new(col_name, col_contract)? {
+                forbid_rules.push(st);
+            }
+            if let Some(st) = FreshState::new(
+                col_name,
+                col_contract,
+                opts.as_of.as_ref(),
+                schema_types.get(col_name),
+            )? {
+                fresh_rules.push(st);
             }
             col_rules.push(ColumnRuleState::new(
                 col_name.clone(),
@@ -1027,23 +1208,90 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
             )?);
         }
 
+        let mut dup_groups: Vec<(&'static str, &Vec<String>, Option<f64>)> = Vec::new();
+        if !c.table.primary_key.is_empty() {
+            dup_groups.push((
+                "contract.primary_key",
+                &c.table.primary_key,
+                Some(c.table.max_duplicate_key_pct.unwrap_or(0.0)),
+            ));
+        }
+        let composite_ratchet = if c.table.primary_key.is_empty() {
+            c.table.max_duplicate_key_pct
+        } else {
+            None
+        };
         for group in &c.table.composite_unique {
-            let all_present = existing_cols.is_empty()
-                || group.iter().all(|g| existing_cols.contains(g.as_str()));
-            if !all_present {
-                missing_contract_cols.push(group.join(","));
+            dup_groups.push(("contract.composite_unique", group, composite_ratchet));
+        }
+        for (rule_id, group, ratchet) in dup_groups {
+            if !group.iter().all(|g| col_present(g)) {
+                push_missing(&mut missing_contract_cols, &group.join(","));
                 continue;
             }
-            unique_targets.push(UniqueTarget {
-                rule_id: "contract.composite_unique".to_owned(),
-                column_label: group.join(","),
-                columns: group.clone(),
-                precheck_failed_count: None,
-                tracker: Some(UniqueTracker::new(
+            let source = if let Some(pre) = opts
+                .precomputed_duplicates
+                .as_ref()
+                .filter(|p| precomputed_matches(p, group, meta.total_rows))
+            {
+                DupSource::Reused(pre.clone())
+            } else {
+                DupSource::Tracker(UniqueTracker::new(
                     Arc::clone(&opts.budget),
                     Some(meta.total_rows),
-                )),
+                ))
+            };
+            unique_targets.push(UniqueTarget {
+                rule_id: rule_id.to_owned(),
+                column_label: group.join(","),
+                columns: group.clone(),
+                source,
+                ratchet,
             });
+        }
+
+        for rule in &c.conditional_rules {
+            let mut ok = true;
+            for name in [&rule.when_column, &rule.target_column] {
+                if !col_present(name) {
+                    push_missing(&mut missing_contract_cols, name);
+                    ok = false;
+                }
+            }
+            if ok {
+                let target_redacted = c
+                    .columns
+                    .get(&rule.target_column)
+                    .is_some_and(|cc| cc.redact_samples);
+                conditional_rules.push(ConditionalState::new(rule, target_redacted)?);
+            }
+        }
+
+        for cmp in &c.column_comparisons {
+            let mut ok = true;
+            for name in [&cmp.left, &cmp.right] {
+                if !col_present(name) {
+                    push_missing(&mut missing_contract_cols, name);
+                    ok = false;
+                }
+            }
+            if ok {
+                comparison_rules.push(ComparisonState::new(
+                    cmp,
+                    schema_types.get(&cmp.left),
+                    schema_types.get(&cmp.right),
+                ));
+            }
+        }
+
+        if !c.table.sorted_by.is_empty() {
+            if c.table.sorted_by.iter().all(|n| col_present(n)) {
+                sorted_rule = Some(SortedByState::new(&c.table.sorted_by, c.table.nulls_order));
+            } else {
+                for name in c.table.sorted_by.iter().filter(|n| !col_present(n)) {
+                    push_missing(&mut missing_contract_cols, name);
+                }
+            }
         }
     }
 
@@ -1069,9 +1317,12 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
         let mut scan_opts = ScanOptions::with_budget(Arc::clone(&opts.budget));
         scan_opts.projected_columns = projected_columns;
 
-        let mut rx = source.open_scan(scan_opts)?;
+        let mut rx = source.open_indexed_scan(scan_opts)?;
         while let Some(batch_res) = rx.recv().await {
-            let batch = batch_res?;
+            let indexed = batch_res?;
+            let file_idx = indexed.file_idx;
+            let row_offsets = indexed.row_offsets;
+            let batch = indexed.batch;
             let num_rows = batch.num_rows() as u64;
             scanned_rows += num_rows;
 
@@ -1126,8 +1377,34 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
                 }
             }
 
+            let ctx = BatchCtx {
+                file_idx,
+                origin: &row_offsets,
+                batch: &batch,
+                names: &name_to_idx,
+            };
+            for st in &mut forbid_rules {
+                if let Some(array) = ctx.raw_col(st.column()) {
+                    st.process(&ctx, array.as_ref());
+                }
+            }
+            for st in &mut fresh_rules {
+                if let Some(array) = ctx.raw_col(st.column()) {
+                    st.process(&ctx, array)?;
+                }
+            }
+            for st in &mut conditional_rules {
+                st.process(&ctx)?;
+            }
+            for st in &mut comparison_rules {
+                st.process(&ctx)?;
+            }
+            if let Some(st) = sorted_rule.as_mut() {
+                st.process(&ctx)?;
+            }
+
             for target in &mut unique_targets {
-                let Some(tracker) = target.tracker.as_mut() else {
+                let DupSource::Tracker(tracker) = &mut target.source else {
                     continue;
                 };
                 let mut indices = Vec::with_capacity(target.columns.len());
@@ -1530,31 +1807,158 @@ pub async fn check(source: &dyn LakeSource, opts: &CheckOptions) -> Result<Check
         );
     }
 
-    // Finalize unique trackers.
+    // Finalize duplicate-key targets. Counts are exact; key samples need one key-only rescan
+    // (only when duplicates exist, samples are enabled and the key is not redacted).
+    let mut sample_requests: Vec<SampleRequest> = Vec::new();
     for target in unique_targets {
-        let (dupes, spilled) = if let Some(pre) = target.precheck_failed_count {
-            (pre, false)
-        } else if let Some(tracker) = target.tracker {
-            tracker.finish()?
-        } else {
-            (0, false)
+        let UniqueTarget {
+            rule_id,
+            column_label,
+            columns,
+            source: dup_source,
+            ratchet,
+        } = target;
+        let redacted = columns.iter().any(|c| redacted_cols.contains(c));
+        let mut reused = false;
+        let mut constant_count: Option<u64> = None;
+        let mut reused_samples: Vec<DuplicateKeySample> = Vec::new();
+        let summary = match dup_source {
+            DupSource::Precheck(pre) => {
+                constant_count = Some(pre.saturating_add(1));
+                DupSummary {
+                    excess: pre,
+                    participating: pre.saturating_add(1),
+                    distinct: 1,
+                    top: Vec::new(),
+                    spilled: false,
+                }
+            }
+            DupSource::Tracker(tracker) => tracker.finish(sample_limit)?,
+            DupSource::Reused(p) => {
+                reused = true;
+                reused_samples = p.samples;
+                DupSummary {
+                    excess: p.duplicate_pk_rows,
+                    participating: p.participating_rows,
+                    distinct: p.distinct_duplicate_keys,
+                    top: Vec::new(),
+                    spilled: false,
+                }
+            }
         };
-        if spilled {
+        if summary.spilled {
             unique_spill_triggered = true;
         }
-        let passed = dupes == 0;
-        push_rule_and_finding(
-            &mut rules,
-            &mut findings,
-            &target.rule_id,
-            Some(target.column_label.clone()),
-            passed,
-            dupes,
-            format!(
-                "{dupes} duplicate keys detected on `{}` (spilled={spilled})",
-                target.column_label
-            ),
+        let observed_pct = if total_rows == 0 {
+            0.0
+        } else {
+            summary.excess as f64 * 100.0 / total_rows as f64
+        };
+        let passed = match ratchet {
+            Some(threshold) if threshold > 0.0 => observed_pct <= threshold,
+            _ => summary.excess == 0,
+        };
+        let mut message = format!(
+            "{} duplicate keys detected on `{column_label}` (spilled={}); participating_rows={}, distinct_duplicate_keys={}, observed_pct={observed_pct:.4}%",
+            summary.excess, summary.spilled, summary.participating, summary.distinct
         );
+        if let Some(threshold) = ratchet {
+            message.push_str(&format!(", max_duplicate_key_pct={threshold}"));
+        }
+        if reused {
+            message.push_str(", reused_from_diff=true");
+        }
+
+        let mut samples: Vec<DuplicateKeySample> = Vec::new();
+        let mut needs_rescan = false;
+        if sample_limit > 0 && summary.excess > 0 {
+            if reused {
+                samples = reused_samples
+                    .into_iter()
+                    .take(sample_limit)
+                    .map(|s| {
+                        if redacted {
+                            DuplicateKeySample {
+                                key: OrderedJsonMap::default(),
+                                count: s.count,
+                                pk_hash: s.pk_hash,
+                            }
+                        } else {
+                            s
+                        }
+                    })
+                    .collect();
+            } else if redacted {
+                samples = summary
+                    .top
+                    .iter()
+                    .map(|&(hash, count)| DuplicateKeySample {
+                        key: OrderedJsonMap::default(),
+                        count,
+                        pk_hash: Some(format!("0x{hash:032x}")),
+                    })
+                    .collect();
+            } else {
+                needs_rescan = true;
+            }
+        }
+
+        let mut res = RuleResult::new(
+            rule_id,
+            Some(column_label),
+            passed,
+            if passed { 0 } else { summary.excess },
+            message,
+        );
+        res.duplicate_stats = Some(DuplicateKeyStats {
+            key_columns: columns.clone(),
+            total_rows,
+            duplicate_pk_rows: summary.excess,
+            participating_rows: summary.participating,
+            distinct_duplicate_keys: summary.distinct,
+            observed_pct,
+            max_duplicate_key_pct: ratchet,
+            reused_from_diff: reused,
+        });
+        res.duplicate_key_samples = samples;
+        res.redacted = redacted;
+        if needs_rescan {
+            sample_requests.push(SampleRequest::new(
+                rules.len(),
+                columns,
+                summary.top,
+                constant_count,
+            ));
+        }
+        push_rule_result(&mut rules, &mut findings, res);
+    }
+    if !sample_requests.is_empty() {
+        collect_duplicate_samples(source, &opts.budget, &mut sample_requests).await?;
+        for req in sample_requests {
+            let idx = req.rule_idx;
+            rules[idx].duplicate_key_samples = req.into_samples();
+        }
+    }
+
+    // v0.7 row rules (evaluated in the main pass; finalized in contract order).
+    for st in forbid_rules {
+        push_rule_result(&mut rules, &mut findings, st.finish(&meta.files));
+    }
+    for st in conditional_rules {
+        for res in st.finish(&meta.files) {
+            push_rule_result(&mut rules, &mut findings, res);
+        }
+    }
+    for st in comparison_rules {
+        push_rule_result(&mut rules, &mut findings, st.finish(&meta.files));
+    }
+    for st in fresh_rules {
+        for res in st.finish(&meta.files) {
+            push_rule_result(&mut rules, &mut findings, res);
+        }
+    }
+    if let Some(st) = sorted_rule {
+        push_rule_result(&mut rules, &mut findings, st.finish(&meta.files));
     }
 
     // Compute drift vs baseline.
@@ -1993,6 +2397,185 @@ fn count_list_view_canon_floats<O: OffsetSizeTrait>(array: &dyn Array, out: &mut
     }
 }
 
+fn push_missing(missing: &mut Vec<String>, name: &str) {
+    if !missing.iter().any(|m| m == name) {
+        missing.push(name.to_owned());
+    }
+}
+
+/// A suite keyed-diff duplicate pass is reusable only when it covered exactly this key column
+/// set (order-insensitive) over the same number of rows.
+fn precomputed_matches(p: &PrecomputedDuplicates, columns: &[String], total_rows: u64) -> bool {
+    let want: BTreeSet<&str> = columns.iter().map(String::as_str).collect();
+    let have: BTreeSet<&str> = p.key_columns.iter().map(String::as_str).collect();
+    p.total_rows == total_rows && want == have
+}
+
+fn push_rule_result(rules: &mut Vec<RuleResult>, findings: &mut Vec<Finding>, res: RuleResult) {
+    if !res.passed {
+        findings.push(Finding {
+            rule_id: res.rule_id.clone(),
+            severity: Severity::Error,
+            column: res.column.clone(),
+            message: res.message.clone(),
+            location: None,
+        });
+    }
+    rules.push(res);
+}
+
+/// First-seen position and exact key values of one colliding key.
+type CapturedKey = ((u32, u32), Vec<(String, serde_json::Value)>);
+
+/// One pending key-sample capture for a duplicate-key rule.
+struct SampleRequest {
+    rule_idx: usize,
+    columns: Vec<String>,
+    /// Wanted colliding hashes, (count desc, hash asc).
+    order: Vec<(u128, u64)>,
+    wanted: HashSet<u128>,
+    /// `Some(row_count)` when every row shares one key (tier-0 proof): sample the first row.
+    constant: Option<u64>,
+    captured: HashMap<u128, CapturedKey>,
+    const_capture: Option<CapturedKey>,
+}
+
+impl SampleRequest {
+    fn new(
+        rule_idx: usize,
+        columns: Vec<String>,
+        order: Vec<(u128, u64)>,
+        constant: Option<u64>,
+    ) -> Self {
+        Self {
+            rule_idx,
+            columns,
+            wanted: order.iter().map(|&(h, _)| h).collect(),
+            order,
+            constant,
+            captured: HashMap::new(),
+            const_capture: None,
+        }
+    }
+
+    fn into_samples(self) -> Vec<DuplicateKeySample> {
+        if let Some(count) = self.constant {
+            return self
+                .const_capture
+                .map(|(_, key)| DuplicateKeySample {
+                    key: OrderedJsonMap(key),
+                    count,
+                    pk_hash: None,
+                })
+                .into_iter()
+                .collect();
+        }
+        let mut captured = self.captured;
+        self.order
+            .into_iter()
+            .map(|(hash, count)| match captured.remove(&hash) {
+                Some((_, key)) => DuplicateKeySample {
+                    key: OrderedJsonMap(key),
+                    count,
+                    pk_hash: None,
+                },
+                // Not seen again (data changed between passes): report the hash, never guess.
+                None => DuplicateKeySample {
+                    key: OrderedJsonMap::default(),
+                    count,
+                    pk_hash: Some(format!("0x{hash:032x}")),
+                },
+            })
+            .collect()
+    }
+}
+
+/// Key-only rescan used to materialize colliding key values. Runs only on the duplicate path:
+/// projects just the key columns of the targets that need samples, hashes rows with the same
+/// `ColumnarHasher::hash_columns` call as the main pass, and keeps the first (smallest
+/// `(file_idx, row_offset)`) occurrence of each wanted hash, so the result never depends on
+/// batch arrival order.
+async fn collect_duplicate_samples(
+    source: &dyn LakeSource,
+    budget: &Arc<MemoryBudget>,
+    requests: &mut [SampleRequest],
+) -> Result<()> {
+    let mut union: Vec<String> = Vec::new();
+    for req in requests.iter() {
+        for col in &req.columns {
+            if !union.contains(col) {
+                union.push(col.clone());
+            }
+        }
+    }
+    let mut scan_opts = ScanOptions::with_budget(Arc::clone(budget));
+    scan_opts.projected_columns = Some(union);
+    let mut rx = source.open_indexed_scan(scan_opts)?;
+    let mut hasher = ColumnarHasher::new();
+    while let Some(batch_res) = rx.recv().await {
+        let indexed = batch_res?;
+        let batch = &indexed.batch;
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let schema = batch.schema();
+        let mut name_to_idx: HashMap<&str, usize> = HashMap::with_capacity(schema.fields().len());
+        for (idx, field) in schema.fields().iter().enumerate() {
+            name_to_idx.insert(field.name().as_str(), idx);
+        }
+        for req in requests.iter_mut() {
+            let mut indices = Vec::with_capacity(req.columns.len());
+            let mut names = Vec::with_capacity(req.columns.len());
+            for col in &req.columns {
+                if let Some(&idx) = name_to_idx.get(col.as_str()) {
+                    indices.push(idx);
+                    names.push(col.as_str());
+                }
+            }
+            if indices.len() != req.columns.len() {
+                continue;
+            }
+            let key_at = |row: usize| -> Vec<(String, serde_json::Value)> {
+                req.columns
+                    .iter()
+                    .zip(&indices)
+                    .map(|(name, &idx)| {
+                        (
+                            name.clone(),
+                            crate::arrow_fmt::arrow_cell_to_json(batch.column(idx).as_ref(), row),
+                        )
+                    })
+                    .collect()
+            };
+            if req.constant.is_some() {
+                let pos = (indexed.file_idx, indexed.row_offsets.row_offset(0));
+                if req.const_capture.as_ref().is_none_or(|(p, _)| pos < *p) {
+                    let key = key_at(0);
+                    req.const_capture = Some((pos, key));
+                }
+                continue;
+            }
+            let hashes = hasher.hash_columns(batch, &indices, &names)?;
+            let mut updates: Vec<(u128, (u32, u32), usize)> = Vec::new();
+            for (row, h) in hashes.iter().enumerate() {
+                if req.wanted.contains(h) {
+                    let pos = (indexed.file_idx, indexed.row_offsets.row_offset(row));
+                    if req.captured.get(h).is_none_or(|(p, _)| pos < *p) {
+                        updates.push((*h, pos, row));
+                    }
+                }
+            }
+            for (h, pos, row) in updates {
+                if req.captured.get(&h).is_none_or(|(p, _)| pos < *p) {
+                    let key = key_at(row);
+                    req.captured.insert(h, (pos, key));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn push_rule_and_finding(
     rules: &mut Vec<RuleResult>,
     findings: &mut Vec<Finding>,
@@ -2268,11 +2851,11 @@ fn evaluate_stitching_drift(
     }
 }
 
-struct NumericBounds {
-    min: Option<NumericBound>,
-    max: Option<NumericBound>,
-    exclusive_min: Option<NumericBound>,
-    exclusive_max: Option<NumericBound>,
+pub(crate) struct NumericBounds {
+    pub(crate) min: Option<NumericBound>,
+    pub(crate) max: Option<NumericBound>,
+    pub(crate) exclusive_min: Option<NumericBound>,
+    pub(crate) exclusive_max: Option<NumericBound>,
 }
 
 #[inline]
@@ -2317,7 +2900,7 @@ fn check_numeric_bounds(array: &dyn Array, bounds: &NumericBounds, fails: &mut [
     })
 }
 
-fn check_numeric_bounds_inner(
+pub(crate) fn check_numeric_bounds_inner(
     array: &dyn Array,
     bounds: &NumericBounds,
     on_elem: &mut dyn FnMut(Option<[bool; 4]>, u64),
@@ -2799,7 +3382,7 @@ fn visit_ree_f64<R: RunEndIndexType>(array: &dyn Array, f: &mut dyn FnMut(Option
     true
 }
 
-fn visit_str_values(array: &dyn Array, mut f: impl FnMut(Option<Cow<'_, str>>)) {
+pub(crate) fn visit_str_values(array: &dyn Array, mut f: impl FnMut(Option<Cow<'_, str>>)) {
     visit_str_values_inner(array, &mut f);
 }
 
@@ -4654,5 +5237,71 @@ min = 0.0
         );
         assert!(by_id[&("contract.max", Some("dec_col"))].passed);
         assert_eq!(by_id[&("contract.min", Some("f64_col"))].failed_count, 1);
+    }
+    #[test]
+    fn top_n_orders_by_count_desc_then_hash_asc_and_is_bounded() {
+        let mut top = TopN::new(3);
+        for (hash, count) in [(9u128, 2u64), (1, 5), (4, 5), (2, 2), (7, 9), (3, 2)] {
+            top.offer(hash, count);
+        }
+        assert_eq!(top.into_sorted(), vec![(7, 9), (1, 5), (4, 5)]);
+        let mut none = TopN::new(0);
+        none.offer(1, 10);
+        assert!(none.into_sorted().is_empty());
+    }
+
+    #[test]
+    fn dup_acc_counts_excess_participating_and_distinct() {
+        let mut acc = DupAcc::new(2);
+        acc.scan_sorted(&[1, 2, 2, 2, 3, 3, 4]);
+        let s = acc.into_summary(false);
+        assert_eq!((s.excess, s.participating, s.distinct), (3, 5, 2));
+        assert_eq!(s.top, vec![(2, 3), (3, 2)]);
+    }
+
+    #[test]
+    fn tracker_summary_is_identical_in_memory_and_spilled() {
+        let mut hashes: Vec<u128> = (0..60_000u128)
+            .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            .collect();
+        // duplicates: h0 x3, h1 x2
+        hashes.extend([hashes[0], hashes[0], hashes[1]]);
+        let run = |budget: Arc<MemoryBudget>| {
+            let mut t = UniqueTracker::new(budget, Some(hashes.len() as u64));
+            for chunk in hashes.chunks(4096) {
+                t.push_hashes(chunk).unwrap();
+            }
+            t.finish(10).unwrap()
+        };
+        let in_mem = run(Arc::new(MemoryBudget::default()));
+        let spilled = run(Arc::new(MemoryBudget::new(1024 * 1024)));
+        assert!(!in_mem.spilled);
+        assert!(spilled.spilled);
+        assert_eq!(
+            (in_mem.excess, in_mem.participating, in_mem.distinct),
+            (3, 5, 2)
+        );
+        assert_eq!(in_mem.top, spilled.top);
+        assert_eq!(
+            (in_mem.excess, in_mem.participating, in_mem.distinct),
+            (spilled.excess, spilled.participating, spilled.distinct)
+        );
+        assert_eq!(in_mem.top, vec![(hashes[0], 3), (hashes[1], 2)]);
+    }
+
+    #[test]
+    fn precomputed_reuse_requires_same_column_set_and_row_count() {
+        let p = PrecomputedDuplicates {
+            key_columns: vec!["b".to_owned(), "a".to_owned()],
+            total_rows: 10,
+            duplicate_pk_rows: 1,
+            participating_rows: 2,
+            distinct_duplicate_keys: 1,
+            samples: Vec::new(),
+        };
+        let cols = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(precomputed_matches(&p, &cols(&["a", "b"]), 10));
+        assert!(!precomputed_matches(&p, &cols(&["a"]), 10));
+        assert!(!precomputed_matches(&p, &cols(&["a", "b"]), 11));
     }
 }

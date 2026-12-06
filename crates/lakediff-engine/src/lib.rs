@@ -8,6 +8,7 @@ pub mod snapshot;
 pub mod suite;
 pub mod tier0_meta;
 pub mod tier1_check;
+mod tier1_rules;
 pub mod tier2_diff;
 mod triage_export;
 
