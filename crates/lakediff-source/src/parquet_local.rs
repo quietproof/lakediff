@@ -90,7 +90,7 @@ impl parquet::file::reader::ChunkReader for BufferedChunkFile {
 /// and `budget.max_local_readers()` using the largest projected row-group reader footprint.
 #[must_use]
 pub(crate) fn compute_local_reader_cap(budget: &MemoryBudget, max_est_reader_bytes: u64) -> usize {
-    compute_reader_cap(budget, max_est_reader_bytes, usize::MAX, None, None, 1)
+    compute_reader_cap(budget, max_est_reader_bytes, 0, usize::MAX, None, None, 1)
 }
 
 /// Local filesystem Parquet source supporting single files and directories of `*.parquet`.
@@ -817,6 +817,7 @@ impl LocalParquetSource {
             let mut effective_readers = compute_reader_cap(
                 &opts.budget,
                 fp.max_rg_proj_data_bytes,
+                fp.max_col_proj_bytes,
                 if use_path_b {
                     usize::MAX
                 } else {
@@ -837,8 +838,11 @@ impl LocalParquetSource {
             let eff_scan_limit =
                 opts.scan_budget_bytes
                     .unwrap_or_else(|| opts.budget.scan_limit()) as u64;
-            let working_set_bytes =
-                path_a_streaming_working_set(fp.max_rg_proj_data_bytes, fp.est_row_bytes);
+            let working_set_bytes = path_a_streaming_working_set(
+                fp.max_rg_proj_data_bytes,
+                fp.max_col_proj_bytes,
+                fp.est_row_bytes,
+            );
             let use_rg_morsels = !use_path_b
                 && active.len() < effective_readers
                 && total_active_rgs >= effective_readers
@@ -1833,8 +1837,6 @@ fn hash_local_file_path_b(
     let skip_rgs = opts.skip_row_groups.get(&file_idx);
     let mut acc = ColumnMajorAccumulator::default();
     let mut default_canon_count = 0_u64;
-    let mut pk_hashes: Vec<u128> = Vec::new();
-    let mut val_acc: Vec<u128> = Vec::new();
     let mut observer = opts.batch_observer.as_ref().map(|f| f.new_worker());
 
     let mut row_acc = 0_u64;
@@ -1880,13 +1882,16 @@ fn hash_local_file_path_b(
             }
             PathBWindowPlan::Windowed { window_rows, guard } => {
                 let w = window_rows.max(1);
+                let alloc_w = rg_rows.min(w);
+                let mut pk_hashes = vec![ROW_INIT_SEED; alloc_w];
+                let mut val_acc = vec![ROW_INIT_SEED; alloc_w];
                 let mut cancelled = false;
                 for win_start in (0..rg_rows).step_by(w) {
                     let cur_w = (rg_rows - win_start).min(w);
-                    pk_hashes.resize(cur_w, ROW_INIT_SEED);
-                    pk_hashes.fill(ROW_INIT_SEED);
-                    val_acc.resize(cur_w, ROW_INIT_SEED);
-                    val_acc.fill(ROW_INIT_SEED);
+                    if win_start > 0 {
+                        pk_hashes[..cur_w].fill(ROW_INIT_SEED);
+                        val_acc[..cur_w].fill(ROW_INIT_SEED);
+                    }
 
                     if let Some(obs) = observer.as_deref_mut() {
                         obs.observe_row_count(cur_w);
@@ -1950,6 +1955,8 @@ fn hash_local_file_path_b(
                         break;
                     }
                 }
+                drop(pk_hashes);
+                drop(val_acc);
                 drop(guard);
                 if cancelled {
                     break;

@@ -776,6 +776,7 @@ impl LakeSource for DuckLakeSource {
                 compute_reader_cap(
                     &opts.budget,
                     footprint.max_rg_proj_data_bytes,
+                    footprint.max_col_proj_bytes,
                     footprint.est_row_bytes,
                     opts.scan_budget_bytes,
                     opts.max_concurrent_readers,

@@ -612,12 +612,16 @@ pub fn should_use_one_col_path(fp: TableScanFootprint, opts: &ScanOptions) -> bo
 #[must_use]
 pub(crate) fn path_a_streaming_working_set(
     max_rg_proj_data_bytes: u64,
+    max_col_proj_bytes: u64,
     est_row_bytes: usize,
 ) -> u64 {
     if est_row_bytes < 4096 {
-        let cap = (est_row_bytes as u64)
+        let batch_working = (est_row_bytes as u64)
             .saturating_mul(8192)
-            .saturating_mul(4)
+            .saturating_mul(4);
+        let col_working = max_col_proj_bytes.saturating_mul(3);
+        let cap = batch_working
+            .saturating_add(col_working)
             .max(4 * 1024 * 1024);
         max_rg_proj_data_bytes.min(cap)
     } else {
@@ -631,6 +635,7 @@ pub(crate) fn path_a_streaming_working_set(
 pub(crate) fn compute_reader_cap(
     budget: &MemoryBudget,
     max_rg_proj_data_bytes: u64,
+    max_col_proj_bytes: u64,
     est_row_bytes: usize,
     scan_budget_override: Option<usize>,
     max_readers_override: Option<usize>,
@@ -643,7 +648,8 @@ pub(crate) fn compute_reader_cap(
     let eff_scan = scan_budget_override
         .unwrap_or_else(|| budget.scan_limit())
         .max(1) as u64;
-    let working_set_bytes = path_a_streaming_working_set(max_rg_proj_data_bytes, est_row_bytes);
+    let working_set_bytes =
+        path_a_streaming_working_set(max_rg_proj_data_bytes, max_col_proj_bytes, est_row_bytes);
     if working_set_bytes == 0 {
         return max_readers;
     }
@@ -677,7 +683,9 @@ pub fn reserve_path_b_window(rg_rows: usize, opts: &ScanOptions) -> PathBWindowP
         };
     }
 
-    let max_win = opts.max_window_rows.unwrap_or(1_048_576).max(1);
+    let default_max_win =
+        ((opts.budget.state_limit() / 4) / 32).clamp(opts.budget.path_b_floor_rows(), 1_048_576);
+    let max_win = opts.max_window_rows.unwrap_or(default_max_win).max(1);
     let target_max = rg_rows.min(max_win);
     let floor = opts.budget.path_b_floor_rows().min(target_max).max(1);
     let mut guard = StateBudgetGuard::new(Arc::clone(&opts.budget));
@@ -2846,14 +2854,15 @@ mod tests {
     #[test]
     fn compute_reader_cap_honors_overrides_and_divisor() {
         let budget = MemoryBudget::default(); // 128 MiB -> scan_limit = 32 MiB
-        assert_eq!(compute_reader_cap(&budget, 0, 128, None, Some(4), 1), 4);
-        assert_eq!(compute_reader_cap(&budget, 0, 128, None, Some(4), 2), 2);
-        assert_eq!(compute_reader_cap(&budget, 0, 128, None, Some(1), 2), 1);
+        assert_eq!(compute_reader_cap(&budget, 0, 0, 128, None, Some(4), 1), 4);
+        assert_eq!(compute_reader_cap(&budget, 0, 0, 128, None, Some(4), 2), 2);
+        assert_eq!(compute_reader_cap(&budget, 0, 0, 128, None, Some(1), 2), 1);
         // Wide/non-streaming (est_row_bytes >= 4096): 10 MiB RG > (16 MiB / 2) => 1 reader under half-budget override
         assert_eq!(
             compute_reader_cap(
                 &budget,
                 10 * 1024 * 1024,
+                0,
                 4096,
                 Some(16 * 1024 * 1024),
                 Some(4),
@@ -2863,7 +2872,15 @@ mod tests {
         );
         // Narrow streaming Path A (est_row_bytes < 4096): 10.70 MiB RG uses 4 MiB streaming working set => 2 readers/side
         assert_eq!(
-            compute_reader_cap(&budget, 11_219_763, 120, Some(16 * 1024 * 1024), Some(4), 2),
+            compute_reader_cap(
+                &budget,
+                11_219_763,
+                0,
+                120,
+                Some(16 * 1024 * 1024),
+                Some(4),
+                2
+            ),
             2
         );
         // 4 MiB RG under 16 MiB override and max_readers 4 => min(16/4, 4) = 4; divisor 2 => 2
@@ -2871,6 +2888,7 @@ mod tests {
             compute_reader_cap(
                 &budget,
                 4 * 1024 * 1024,
+                0,
                 128,
                 Some(16 * 1024 * 1024),
                 Some(4),
@@ -2878,6 +2896,61 @@ mod tests {
             ),
             2
         );
+        // Wide/large-column Path A (14 MiB RG, 4 MiB max_col, est_row = 80): working set ~14 MiB
+        // caps readers to 2 on 128 MiB and 1 on 96 MiB, while 1.5 MiB RG still allows 4 readers.
+        let b128 = MemoryBudget::new(128 * 1024 * 1024);
+        assert_eq!(
+            compute_reader_cap(
+                &b128,
+                14 * 1024 * 1024,
+                4 * 1024 * 1024,
+                80,
+                None,
+                Some(4),
+                1
+            ),
+            2
+        );
+        let b96 = MemoryBudget::new(96 * 1024 * 1024); // scan_limit = 24 MiB -> 14 MiB > 12 MiB => 1
+        assert_eq!(
+            compute_reader_cap(
+                &b96,
+                14 * 1024 * 1024,
+                4 * 1024 * 1024,
+                80,
+                None,
+                Some(4),
+                1
+            ),
+            1
+        );
+        assert_eq!(
+            compute_reader_cap(&b128, 1_500_000, 400_000, 80, None, Some(4), 1),
+            4
+        );
+    }
+
+    #[test]
+    fn reserve_path_b_window_scales_default_cap_with_budget() {
+        let b128 = Arc::new(MemoryBudget::new(128 * 1024 * 1024));
+        let opts128 = ScanOptions::with_budget(Arc::clone(&b128));
+        match reserve_path_b_window(2_000_000, &opts128) {
+            PathBWindowPlan::Windowed { window_rows, guard } => {
+                assert_eq!(window_rows, 655_360);
+                assert_eq!(guard.reserved_bytes(), 655_360 * 32);
+            }
+            PathBWindowPlan::FallbackBoundedMultiCol { .. } => panic!("expected windowed plan"),
+        }
+
+        let b64 = Arc::new(MemoryBudget::new(64 * 1024 * 1024));
+        let opts64 = ScanOptions::with_budget(Arc::clone(&b64));
+        match reserve_path_b_window(2_000_000, &opts64) {
+            PathBWindowPlan::Windowed { window_rows, guard } => {
+                assert_eq!(window_rows, 327_680);
+                assert_eq!(guard.reserved_bytes(), 327_680 * 32);
+            }
+            PathBWindowPlan::FallbackBoundedMultiCol { .. } => panic!("expected windowed plan"),
+        }
     }
 
     #[test]

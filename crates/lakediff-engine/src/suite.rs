@@ -443,7 +443,7 @@ async fn run_single_table(
         .expect
         .clone()
         .or_else(|| config.defaults.expect.clone());
-    let shapley = table.shapley.or(config.defaults.shapley).unwrap_or(true);
+    let shapley = table.shapley.or(config.defaults.shapley).unwrap_or(false);
     let contract_object = table
         .contract_object
         .clone()
@@ -1433,5 +1433,85 @@ max_added_pct = 0.0
                 .iter()
                 .any(|f| f.rule_id.starts_with("expect."))
         );
+    }
+
+    #[tokio::test]
+    async fn run_suite_defaults_shapley_false_and_preserves_gate2_pruning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left_root = tmp.path().join("left");
+        let right_root = tmp.path().join("right");
+
+        write_parquet_table(
+            &left_root.join("users"),
+            "part-0.parquet",
+            &[1, 2],
+            &["alice", "bob"],
+        );
+        write_parquet_table(
+            &right_root.join("users"),
+            "part-0.parquet",
+            &[1, 2],
+            &["alice", "bob"],
+        );
+
+        let config_path = tmp.path().join("suite.toml");
+        let toml_cfg = r#"
+[[tables]]
+name = "users_default"
+path = "users"
+key = ["id"]
+"#;
+        std::fs::write(&config_path, toml_cfg).unwrap();
+        let config = SuiteConfig::from_file(&config_path).unwrap();
+        let budget = Arc::new(MemoryBudget::default());
+        let opts = SuiteRunOptions {
+            config_path: config_path.clone(),
+            memory_limit_override: None,
+            strict_override: false,
+            fail_fast: false,
+            write_diff_dir: None,
+            resolved_limit_bytes: budget.total_bytes(),
+            resolved_limit_source: "fallback_default".to_owned(),
+            budget: Arc::clone(&budget),
+        };
+
+        let report = run_suite(
+            left_root.to_str().unwrap(),
+            right_root.to_str().unwrap(),
+            &config,
+            &opts,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.tables_total, 1);
+        assert_eq!(report.tables[0].status, SuiteTableStatus::Clean);
+        let diff_rep = report.tables[0].diff_report.as_ref().unwrap();
+        assert_eq!(diff_rep.pruning_disabled_reason, None);
+        assert!(diff_rep.pruned_row_groups > 0);
+        assert!(diff_rep.shapley_attributions.is_empty());
+
+        let explicit_cfg = SuiteConfig::from_toml_str(
+            r#"
+[[tables]]
+name = "users_shapley"
+path = "users"
+key = ["id"]
+shapley = true
+"#,
+        )
+        .unwrap();
+        let explicit_report = run_suite(
+            left_root.to_str().unwrap(),
+            right_root.to_str().unwrap(),
+            &explicit_cfg,
+            &opts,
+        )
+        .await
+        .unwrap();
+        let explicit_diff = explicit_report.tables[0].diff_report.as_ref().unwrap();
+        assert!(explicit_diff.pruning_disabled_reason.is_some());
+        assert_eq!(explicit_diff.pruned_row_groups, 0);
+        assert!(!explicit_diff.shapley_attributions.is_empty());
     }
 }

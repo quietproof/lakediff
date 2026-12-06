@@ -1145,6 +1145,7 @@ impl RemoteParquetSource {
                 compute_reader_cap(
                     &opts.budget,
                     fp.max_rg_proj_data_bytes,
+                    fp.max_col_proj_bytes,
                     if use_one_col {
                         usize::MAX
                     } else {

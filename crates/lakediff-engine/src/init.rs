@@ -151,7 +151,6 @@ pub async fn init(target_uri: &str, opts: &InitOptions) -> Result<InitReport> {
                 ),
                 location: Some(table_uri.clone()),
             });
-            outcome = ExitOutcome::max(outcome, ExitOutcome::Finding);
         }
 
         if !suspected_binary_vector_columns.is_empty() {
@@ -165,7 +164,6 @@ pub async fn init(target_uri: &str, opts: &InitOptions) -> Result<InitReport> {
                 ),
                 location: Some(table_uri.clone()),
             });
-            outcome = ExitOutcome::max(outcome, ExitOutcome::Finding);
         }
 
         let contract_path = if write_files {
@@ -977,6 +975,12 @@ mod tests {
                 .contains("# vector_columns = [\"dense_vec\"]")
         );
 
+        assert_eq!(report.outcome, ExitOutcome::Clean);
+        assert!(
+            report.findings.iter().any(
+                |f| f.rule_id == "init.suspected_binary_vector" && f.severity == Severity::Info
+            )
+        );
         let parsed = SuiteConfig::from_toml_str(&report.suite_toml).unwrap();
         assert_eq!(parsed.tables.len(), 1);
         assert_eq!(
@@ -1010,6 +1014,13 @@ mod tests {
             budget: Arc::new(MemoryBudget::new(64 * 1024 * 1024)),
         };
         let report = init(&left_dir.display().to_string(), &opts).await.unwrap();
+        assert_eq!(report.outcome, ExitOutcome::Clean);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "init.keyless_table" && f.severity == Severity::Info)
+        );
         assert_eq!(report.tables[0].path, "orders.parquet");
         assert!(
             report.tables[0].keyless,

@@ -188,24 +188,65 @@ fn format_arrow_cell_depth(
                 || "NULL".to_owned(),
                 |a| format_hex_bytes(a.value(row), Some(max_chars / 2)),
             ),
-        DataType::Date32 => fmt_prim::<Date32Type>(array, row),
-        DataType::Date64 => fmt_prim::<Date64Type>(array, row),
+        DataType::Date32 => prim_value::<Date32Type>(array, row)
+            .map_or_else(|| "NULL".to_owned(), |d| format_iso_date(i128::from(d))),
+        DataType::Date64 => prim_value::<Date64Type>(array, row).map_or_else(
+            || "NULL".to_owned(),
+            |ms| {
+                let ms128 = i128::from(ms);
+                if ms128.rem_euclid(86_400_000) == 0 {
+                    format_iso_date(ms128.div_euclid(86_400_000))
+                } else {
+                    format_iso_timestamp_nanos(ms128 * 1_000_000, Some("UTC"))
+                }
+            },
+        ),
         DataType::Time32(unit) => match unit {
-            TimeUnit::Second => fmt_prim::<Time32SecondType>(array, row),
-            TimeUnit::Millisecond => fmt_prim::<Time32MillisecondType>(array, row),
+            TimeUnit::Second => prim_value::<Time32SecondType>(array, row).map_or_else(
+                || "NULL".to_owned(),
+                |s| format_iso_time_nanos(i128::from(s) * 1_000_000_000, s),
+            ),
+            TimeUnit::Millisecond => prim_value::<Time32MillisecondType>(array, row).map_or_else(
+                || "NULL".to_owned(),
+                |ms| format_iso_time_nanos(i128::from(ms) * 1_000_000, ms),
+            ),
             _ => format!("<{:?}[{row}]>", array.data_type()),
         },
         DataType::Time64(unit) => match unit {
-            TimeUnit::Microsecond => fmt_prim::<Time64MicrosecondType>(array, row),
-            TimeUnit::Nanosecond => fmt_prim::<Time64NanosecondType>(array, row),
+            TimeUnit::Microsecond => prim_value::<Time64MicrosecondType>(array, row).map_or_else(
+                || "NULL".to_owned(),
+                |us| format_iso_time_nanos(i128::from(us) * 1_000, us),
+            ),
+            TimeUnit::Nanosecond => prim_value::<Time64NanosecondType>(array, row).map_or_else(
+                || "NULL".to_owned(),
+                |ns| format_iso_time_nanos(i128::from(ns), ns),
+            ),
             _ => format!("<{:?}[{row}]>", array.data_type()),
         },
-        DataType::Timestamp(unit, _) => match unit {
-            TimeUnit::Second => fmt_prim::<TimestampSecondType>(array, row),
-            TimeUnit::Millisecond => fmt_prim::<TimestampMillisecondType>(array, row),
-            TimeUnit::Microsecond => fmt_prim::<TimestampMicrosecondType>(array, row),
-            TimeUnit::Nanosecond => fmt_prim::<TimestampNanosecondType>(array, row),
-        },
+        DataType::Timestamp(unit, tz) => {
+            let tz_ref = tz.as_deref();
+            match unit {
+                TimeUnit::Second => prim_value::<TimestampSecondType>(array, row).map_or_else(
+                    || "NULL".to_owned(),
+                    |s| format_iso_timestamp_nanos(i128::from(s) * 1_000_000_000, tz_ref),
+                ),
+                TimeUnit::Millisecond => prim_value::<TimestampMillisecondType>(array, row)
+                    .map_or_else(
+                        || "NULL".to_owned(),
+                        |ms| format_iso_timestamp_nanos(i128::from(ms) * 1_000_000, tz_ref),
+                    ),
+                TimeUnit::Microsecond => prim_value::<TimestampMicrosecondType>(array, row)
+                    .map_or_else(
+                        || "NULL".to_owned(),
+                        |us| format_iso_timestamp_nanos(i128::from(us) * 1_000, tz_ref),
+                    ),
+                TimeUnit::Nanosecond => prim_value::<TimestampNanosecondType>(array, row)
+                    .map_or_else(
+                        || "NULL".to_owned(),
+                        |ns| format_iso_timestamp_nanos(i128::from(ns), tz_ref),
+                    ),
+            }
+        }
         DataType::Duration(unit) => match unit {
             TimeUnit::Second => {
                 format!("{}s", fmt_prim::<DurationSecondType>(array, row))
@@ -592,6 +633,82 @@ fn fmt_map(
     out
 }
 
+fn prim_value<T>(array: &dyn Array, row: usize) -> Option<T::Native>
+where
+    T: ArrowPrimitiveType,
+{
+    array
+        .as_any()
+        .downcast_ref::<PrimitiveArray<T>>()
+        .map(|a| a.value(row))
+}
+
+fn civil_from_days(days_since_epoch: i128) -> (i128, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i128) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i128::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+
+fn format_iso_date(days_since_epoch: i128) -> String {
+    let (year, month, day) = civil_from_days(days_since_epoch);
+    if year < 0 {
+        format!("-{:04}-{month:02}-{day:02}", year.unsigned_abs())
+    } else {
+        format!("{year:04}-{month:02}-{day:02}")
+    }
+}
+
+fn append_hms_nanos(out: &mut String, sod_secs: u64, sub_nanos: u32) {
+    let hh = sod_secs / 3600;
+    let mm = (sod_secs % 3600) / 60;
+    let ss = sod_secs % 60;
+    let _ = write!(out, "{hh:02}:{mm:02}:{ss:02}");
+    if sub_nanos != 0 {
+        let frac = format!("{sub_nanos:09}");
+        let trimmed = frac.trim_end_matches('0');
+        let _ = write!(out, ".{trimmed}");
+    }
+}
+
+fn format_iso_time_nanos<V: std::fmt::Display>(nanos: i128, raw: V) -> String {
+    if !(0..86_400_000_000_000).contains(&nanos) {
+        return raw.to_string();
+    }
+    let sod_secs = (nanos / 1_000_000_000) as u64;
+    let sub_nanos = (nanos % 1_000_000_000) as u32;
+    let mut out = String::with_capacity(18);
+    append_hms_nanos(&mut out, sod_secs, sub_nanos);
+    out
+}
+
+fn format_iso_timestamp_nanos(nanos_since_epoch: i128, tz: Option<&str>) -> String {
+    const NANOS_PER_DAY: i128 = 86_400_000_000_000;
+    let days = nanos_since_epoch.div_euclid(NANOS_PER_DAY);
+    let rem_nanos = nanos_since_epoch.rem_euclid(NANOS_PER_DAY);
+    let sod_secs = (rem_nanos / 1_000_000_000) as u64;
+    let sub_nanos = (rem_nanos % 1_000_000_000) as u32;
+
+    let mut out = format_iso_date(days);
+    out.push('T');
+    append_hms_nanos(&mut out, sod_secs, sub_nanos);
+    if let Some(z) = tz {
+        if z.eq_ignore_ascii_case("UTC") || z == "Z" || z == "+00:00" || z == "-00:00" {
+            out.push('Z');
+        } else {
+            let _ = write!(out, "Z[{z}]");
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 #[cfg_attr(test, allow(clippy::unwrap_used))]
 mod tests {
@@ -784,5 +901,96 @@ mod tests {
 
         let mdn = IntervalMonthDayNanoArray::from(vec![Some(IntervalMonthDayNano::new(1, 3, 99))]);
         assert_eq!(format_sample_cell(&mdn, 0, 64), "1 months 3 days 99 ns");
+    }
+
+    #[test]
+    fn format_arrow_cell_formats_temporal_types_as_iso8601() {
+        use arrow_array::{
+            Date32Array, Date64Array, Time32MillisecondArray, Time32SecondArray,
+            Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
+            TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
+        };
+
+        // Epoch 0 and pre-1970 negative timestamps
+        let ts_sec = TimestampSecondArray::from(vec![
+            Some(0),
+            Some(-1),
+            Some(i64::MIN / 2_000_000_000),
+            Some(i64::MAX / 2_000_000_000),
+        ]);
+        assert_eq!(format_sample_cell(&ts_sec, 0, 64), "1970-01-01T00:00:00");
+        assert_eq!(format_sample_cell(&ts_sec, 1, 64), "1969-12-31T23:59:59");
+
+        // Real gb-grid-ledger microsecond UTC timestamp (1_794_564_488_000_000)
+        let ts_us_utc = TimestampMicrosecondArray::from(vec![
+            Some(1_794_564_488_000_000),
+            Some(1_794_564_488_123_400),
+        ])
+        .with_timezone("UTC");
+        assert_eq!(
+            format_sample_cell(&ts_us_utc, 0, 64),
+            "2026-11-13T10:08:08Z"
+        );
+        assert_eq!(
+            format_sample_cell(&ts_us_utc, 1, 64),
+            "2026-11-13T10:08:08.1234Z"
+        );
+
+        // Millisecond + nanosecond fractional trimming, plus named TZ and naive
+        let ts_ms =
+            TimestampMillisecondArray::from(vec![Some(1_709_164_800_500)]).with_timezone("+00:00");
+        assert_eq!(format_sample_cell(&ts_ms, 0, 64), "2024-02-29T00:00:00.5Z");
+
+        let ts_ns = TimestampNanosecondArray::from(vec![
+            Some(1_709_164_800_000_000_007),
+            Some(-500_000_000),
+            Some(i64::MIN),
+            Some(i64::MAX),
+        ])
+        .with_timezone("Europe/London");
+        assert_eq!(
+            format_sample_cell(&ts_ns, 0, 64),
+            "2024-02-29T00:00:00.000000007Z[Europe/London]"
+        );
+        assert_eq!(
+            format_sample_cell(&ts_ns, 1, 64),
+            "1969-12-31T23:59:59.5Z[Europe/London]"
+        );
+        // Extreme i64::MIN / i64::MAX must be infallible and formatted without panic
+        let min_str = format_sample_cell(&ts_ns, 2, 64);
+        let max_str = format_sample_cell(&ts_ns, 3, 64);
+        assert!(min_str.ends_with("Z[Europe/London]"));
+        assert!(max_str.ends_with("Z[Europe/London]"));
+
+        // Date32 (including leap day 2024-02-29 and negative pre-1970)
+        let d32 = Date32Array::from(vec![Some(0), Some(19_782), Some(-1), Some(-719_529)]);
+        assert_eq!(format_sample_cell(&d32, 0, 64), "1970-01-01");
+        assert_eq!(format_sample_cell(&d32, 1, 64), "2024-02-29");
+        assert_eq!(format_sample_cell(&d32, 2, 64), "1969-12-31");
+        assert!(format_sample_cell(&d32, 3, 64).starts_with('-'));
+
+        // Date64 (exact midnight vs non-midnight)
+        let d64 = Date64Array::from(vec![
+            Some(19_782 * 86_400_000),
+            Some(86_400_000 + 3_661_500),
+        ]);
+        assert_eq!(format_sample_cell(&d64, 0, 64), "2024-02-29");
+        assert_eq!(format_sample_cell(&d64, 1, 64), "1970-01-02T01:01:01.5Z");
+
+        // Time32 / Time64 (including out-of-range fallback)
+        let t32s = Time32SecondArray::from(vec![Some(3661), Some(-1)]);
+        assert_eq!(format_sample_cell(&t32s, 0, 64), "01:01:01");
+        assert_eq!(format_sample_cell(&t32s, 1, 64), "-1");
+
+        let t32ms = Time32MillisecondArray::from(vec![Some(3_661_250)]);
+        assert_eq!(format_sample_cell(&t32ms, 0, 64), "01:01:01.25");
+
+        let t64us = Time64MicrosecondArray::from(vec![Some(3_661_000_400)]);
+        assert_eq!(format_sample_cell(&t64us, 0, 64), "01:01:01.0004");
+
+        let t64ns =
+            Time64NanosecondArray::from(vec![Some(3_661_000_000_009), Some(86_400_000_000_000)]);
+        assert_eq!(format_sample_cell(&t64ns, 0, 64), "01:01:01.000000009");
+        assert_eq!(format_sample_cell(&t64ns, 1, 64), "86400000000000");
     }
 }

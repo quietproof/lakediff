@@ -101,6 +101,9 @@ pub(crate) fn diff_kv_metadata(
 
     let mut entries = Vec::new();
     for key in keys {
+        if key == "ARROW:schema" {
+            continue;
+        }
         let left_values = left.get(key).cloned().unwrap_or_default();
         let right_values = right.get(key).cloned().unwrap_or_default();
         if left_values != right_values {
@@ -1704,6 +1707,7 @@ mod tests {
         left.insert("same".to_owned(), vec!["1".to_owned()]);
         left.insert("changed".to_owned(), vec!["a".to_owned()]);
         left.insert("removed".to_owned(), vec!["x".to_owned()]);
+        left.insert("ARROW:schema".to_owned(), vec!["base64-left".to_owned()]);
 
         let mut right = BTreeMap::new();
         right.insert("same".to_owned(), vec!["1".to_owned()]);
