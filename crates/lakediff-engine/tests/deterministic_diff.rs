@@ -9,7 +9,7 @@ use std::sync::Arc;
 use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use lakediff_core::MemoryBudget;
-use lakediff_engine::report::DiffReport;
+use lakediff_engine::report::{DiffReport, OnDupPolicy};
 use lakediff_engine::{DiffOptions, tier2_diff};
 use lakediff_source::open_source;
 use parquet::arrow::ArrowWriter;
@@ -64,9 +64,14 @@ fn write_side(path: &Path, ids: &[i64], right: bool) {
 
 /// Left holds keys `[0, ROWS)` minus every 13th, right holds `[0, ROWS)` minus every 17th plus
 /// `ROWS..ROWS+5000`: thousands of added, removed and modified rows, far beyond the sample limits.
-fn write_fixture(dir: &Path) -> (String, String) {
-    let left_ids: Vec<i64> = (0..ROWS).filter(|i| i % 13 != 0).collect();
-    let right_ids: Vec<i64> = (0..ROWS + 5_000).filter(|i| i % 17 != 0).collect();
+/// With `dups`, key 1 has 4 copies on the left and key 2 has 300 on the right.
+fn write_fixture(dir: &Path, dups: bool) -> (String, String) {
+    let mut left_ids: Vec<i64> = (0..ROWS).filter(|i| i % 13 != 0).collect();
+    let mut right_ids: Vec<i64> = (0..ROWS + 5_000).filter(|i| i % 17 != 0).collect();
+    if dups {
+        left_ids.extend([1, 1, 1]);
+        right_ids.extend([2; 299]);
+    }
     let left = dir.join("left.parquet");
     let right = dir.join("right.parquet");
     write_side(&left, &left_ids, false);
@@ -121,7 +126,7 @@ fn findings(rep: &DiffReport) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn spilled_diff_report_is_identical_across_runs_and_matches_in_memory() {
     let dir = tempfile::tempdir().unwrap();
-    let (left, right) = write_fixture(dir.path());
+    let (left, right) = write_fixture(dir.path(), false);
 
     let mut reports = Vec::new();
     for (memory_mib, force_spill) in configs() {
@@ -145,10 +150,10 @@ async fn spilled_diff_report_is_identical_across_runs_and_matches_in_memory() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn spilled_exports_are_byte_identical_across_runs_and_memory_limits() {
+/// Export files and report findings must be byte-identical across `configs()`.
+async fn assert_exports_identical(dups: bool, tweak: fn(&mut DiffOptions)) {
     let dir = tempfile::tempdir().unwrap();
-    let (left, right) = write_fixture(dir.path());
+    let (left, right) = write_fixture(dir.path(), dups);
     let out = dir.path().join("out");
     fs::create_dir_all(&out).unwrap();
     let outputs = ["dirty.ndjson", "diff.parquet", "triage.ndjson"];
@@ -159,9 +164,12 @@ async fn spilled_exports_are_byte_identical_across_runs_and_memory_limits() {
         o.write_dirty_keys = Some(out.join(outputs[0]));
         o.write_diff = Some(out.join(outputs[1]));
         o.write_triage_pack = Some(out.join(outputs[2]));
+        tweak(&mut o);
         let rep = run(&left, &right, &o).await;
         assert!(rep.dirty_key_count.unwrap_or(0) > 10_000);
         assert!(rep.triage_pack_rows > 0);
+        assert_eq!(rep.duplicate_pk_count > 0, dups);
+        assert_eq!(rep.within_tolerance_rows > 0, o.float_abs_tol.is_some());
         let mut this: Vec<Vec<u8>> = outputs
             .iter()
             .map(|name| fs::read(out.join(name)).unwrap())
@@ -176,4 +184,19 @@ async fn spilled_exports_are_byte_identical_across_runs_and_memory_limits() {
             assert!(a == b, "{name} of run {i} differs from the in-memory run");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spilled_exports_are_byte_identical_across_runs_and_memory_limits() {
+    assert_exports_identical(false, |_| {}).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spilled_tolerance_exports_with_duplicate_keys_are_byte_identical() {
+    assert_exports_identical(true, |o| {
+        o.on_dup = OnDupPolicy::Warn;
+        // Every 11th modified key moves `amount` by under 1.0: within tolerance.
+        o.float_abs_tol = Some(1.0);
+    })
+    .await;
 }

@@ -82,8 +82,7 @@ impl HeapEntry {
 
 impl PartialEq for HeapEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.0.score.total_cmp(&other.0.score) == Ordering::Equal
-            && self.0.pk_hash == other.0.pk_hash
+        self.cmp(other) == Ordering::Equal
     }
 }
 
@@ -97,10 +96,16 @@ impl PartialOrd for HeapEntry {
 
 impl Ord for HeapEntry {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.0
-            .score
-            .total_cmp(&other.0.score)
-            .then_with(|| other.0.pk_hash.cmp(&self.0.pk_hash))
+        // Higher score wins; ties go to the record `finish` lists first, so which records survive
+        // the cap never depends on the order they were pushed in.
+        let (a, b) = (&self.0, &other.0);
+        a.score
+            .total_cmp(&b.score)
+            .then_with(|| b.pk_hash.cmp(&a.pk_hash))
+            .then_with(|| b.column.cmp(&a.column))
+            .then_with(|| b.key_json.cmp(&a.key_json))
+            .then_with(|| b.before.cmp(&a.before))
+            .then_with(|| b.after.cmp(&a.after))
     }
 }
 
@@ -168,6 +173,8 @@ impl TriageCollector {
                 .then_with(|| a.pk_hash.cmp(&b.pk_hash))
                 .then_with(|| a.column.cmp(&b.column))
                 .then_with(|| a.key_json.cmp(&b.key_json))
+                .then_with(|| a.before.cmp(&b.before))
+                .then_with(|| a.after.cmp(&b.after))
         });
         out
     }
@@ -294,6 +301,22 @@ mod tests {
             before: Some("1".to_owned()),
             after: Some("2".to_owned()),
         }
+    }
+
+    #[test]
+    fn collector_keeps_the_same_tied_record_in_any_push_order() {
+        // Same reason, score and key hash (two columns of one row, or two copies of a key).
+        let mut b = make_record(TriageReason::ValToNull, 1.0, "pk");
+        b.column = Some("col_b".to_owned());
+        let a = make_record(TriageReason::ValToNull, 1.0, "pk");
+        let kept = |first: &TriageRecord, second: &TriageRecord| {
+            let mut collector = TriageCollector::new(1);
+            collector.push(first.clone());
+            collector.push(second.clone());
+            collector.finish()
+        };
+        assert_eq!(kept(&a, &b), vec![a.clone()]);
+        assert_eq!(kept(&b, &a), vec![a]);
     }
 
     #[test]

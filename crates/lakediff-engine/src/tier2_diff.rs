@@ -471,10 +471,10 @@ impl<const N: usize> SpillRecord<N> for SeqBytes<N> {
 /// Spillable fixed-width sequence of rows that reads back in ascending `cmp` order (row
 /// location), so the rows come out in the same order however they were found: worker
 /// scheduling, worker count and the in-memory or spilled path do not change it. Holds up to
-/// `MAX_IN_MEM_ATTR_PAIRS` items in RAM, then writes them as a sorted run; runs are k-way
-/// merged on read.
+/// `MAX_IN_MEM_ATTR_PAIRS` encoded items in RAM, then sorts them in place into an on-disk run;
+/// runs are k-way merged on read.
 struct SpillableSeq<T: Copy, const N: usize> {
-    in_mem: Vec<T>,
+    in_mem: Vec<SeqBytes<N>>,
     runs: Option<ExternalSortedRunWriter<N>>,
     encode: fn(T) -> [u8; N],
     decode: fn(&[u8; N]) -> T,
@@ -496,21 +496,22 @@ impl<T: Copy, const N: usize> SpillableSeq<T, N> {
         }
     }
 
+    fn sort_in_mem(&mut self) {
+        let (decode, cmp) = (self.decode, self.cmp);
+        self.in_mem
+            .sort_unstable_by(|a, b| cmp(&decode(&a.0), &decode(&b.0)));
+    }
+
     fn write_run(&mut self) -> Result<()> {
         if self.in_mem.is_empty() {
             return Ok(());
         }
-        self.in_mem.sort_unstable_by(self.cmp);
-        let run: Vec<SeqBytes<N>> = self
-            .in_mem
-            .iter()
-            .map(|&item| SeqBytes((self.encode)(item)))
-            .collect();
+        self.sort_in_mem();
         let writer = match self.runs.as_mut() {
             Some(writer) => writer,
             None => self.runs.insert(ExternalSortedRunWriter::new_temp(None)?),
         };
-        writer.write_run(&run)?;
+        writer.write_run(&self.in_mem)?;
         self.in_mem.clear();
         Ok(())
     }
@@ -519,20 +520,21 @@ impl<T: Copy, const N: usize> SpillableSeq<T, N> {
         if self.in_mem.len() >= MAX_IN_MEM_ATTR_PAIRS {
             self.write_run()?;
         }
-        self.in_mem.push(item);
+        self.in_mem.push(SeqBytes((self.encode)(item)));
         Ok(())
     }
 
     fn into_stream(mut self) -> Result<SeqStream<T, N>> {
+        let (decode, cmp) = (self.decode, self.cmp);
         if self.runs.is_none() {
-            self.in_mem.sort_unstable_by(self.cmp);
+            self.sort_in_mem();
             return Ok(SeqStream::InMemory {
                 items: std::mem::take(&mut self.in_mem),
                 cursor: 0,
+                decode,
             });
         }
         self.write_run()?;
-        let (decode, cmp) = (self.decode, self.cmp);
         let Some(runs) = self.runs.take() else {
             return Err(LakeDiffError::SpillCorrupt(
                 "sorted row sequence lost its runs".to_owned(),
@@ -551,8 +553,9 @@ impl<T: Copy, const N: usize> SpillableSeq<T, N> {
 
 enum SeqStream<T: Copy, const N: usize> {
     InMemory {
-        items: Vec<T>,
+        items: Vec<SeqBytes<N>>,
         cursor: usize,
+        decode: fn(&[u8; N]) -> T,
     },
     Sorted {
         merger: KWayLoserTreeMerger<N>,
@@ -568,12 +571,16 @@ impl<T: Copy, const N: usize> SeqStream<T, N> {
             return Ok(false);
         }
         match self {
-            Self::InMemory { items, cursor } => {
+            Self::InMemory {
+                items,
+                cursor,
+                decode,
+            } => {
                 if *cursor >= items.len() {
                     return Ok(false);
                 }
                 let end = cursor.saturating_add(max_items).min(items.len());
-                out.extend_from_slice(&items[*cursor..end]);
+                out.extend(items[*cursor..end].iter().map(|b| decode(&b.0)));
                 *cursor = end;
                 Ok(!out.is_empty())
             }
@@ -864,10 +871,12 @@ impl DiffAccumulator {
         if let Some(seq) = self.attribution_seq.take() {
             seq.into_stream()
         } else {
-            let mut items = self.attribution_pairs.sorted();
-            items.sort_unstable_by(cmp_keyed_pair);
+            let mut seq = SpillableSeq::new(encode_keyed_pair, decode_keyed_pair, cmp_keyed_pair);
+            for pair in self.attribution_pairs.sorted() {
+                seq.push(pair)?;
+            }
             self.attribution_pairs = BottomK::new(0);
-            Ok(SeqStream::InMemory { items, cursor: 0 })
+            seq.into_stream()
         }
     }
 
@@ -14564,6 +14573,55 @@ mod sample_priority_tests {
         let hot = pairs.iter().filter(|(pk, _, _)| *pk == 0).count();
         assert_eq!(pairs.len(), 64);
         assert!((1..64).contains(&hot), "{hot} of 64 attribution pairs");
+    }
+
+    #[test]
+    fn bottom_k_keeps_the_k_smallest_whatever_the_offer_order() {
+        let items: Vec<(u128, u32)> = (0..5000u32).map(|i| (mix128(u128::from(i)), i)).collect();
+        let mut expected = items.clone();
+        expected.sort_unstable();
+        let expected: Vec<u32> = expected[..37].iter().map(|&(_, i)| i).collect();
+
+        let mut forward = BottomK::new(37);
+        for &(priority, i) in &items {
+            forward.offer(priority, i);
+        }
+        let (mut back, mut front) = (BottomK::new(37), BottomK::new(37));
+        for &(priority, i) in items.iter().rev() {
+            if i < 2500 {
+                front.offer(priority, i);
+            } else {
+                back.offer(priority, i);
+            }
+        }
+        back.merge(front);
+        assert_eq!(forward.sorted(), expected);
+        assert_eq!(back.sorted(), expected);
+    }
+
+    #[test]
+    fn sorted_seq_spill_reads_back_in_location_order_across_merge_passes() {
+        // More than 32 runs (the default merge fan-in), pushed in reverse location order.
+        let total = 33 * MAX_IN_MEM_ATTR_PAIRS + 7;
+        let mut seq = SpillableSeq::new(encode_row_loc, decode_row_loc, cmp_row_loc);
+        for i in (0..total).rev() {
+            let i = u32::try_from(i).unwrap();
+            seq.push(RowLoc {
+                file_idx: i / 1000,
+                row_offset: i % 1000,
+            })
+            .unwrap();
+        }
+        let mut stream = seq.into_stream().unwrap();
+        let (mut buf, mut prev, mut seen) = (Vec::new(), None, 0usize);
+        while stream.next_chunk(4096, &mut buf).unwrap() {
+            for &loc in &buf {
+                assert!(prev < Some(loc), "{prev:?} then {loc:?}");
+                prev = Some(loc);
+            }
+            seen += buf.len();
+        }
+        assert_eq!(seen, total);
     }
 
     #[test]
