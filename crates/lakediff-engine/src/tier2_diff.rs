@@ -286,14 +286,15 @@ impl DupSideAcc {
     }
 }
 
-/// The `k` smallest items offered: a bottom-k sample. Items lead with the key's `pk_hash`, a
-/// uniform hash, so the kept set is a uniform sample; the row location after it breaks ties
-/// between duplicate keys. The kept set does not depend on offer order, so per-worker samples
-/// merge into exactly the sample a single pass would keep.
+/// The `k` items with the smallest priority: a bottom-k sample. A row's priority hashes its
+/// key hash and location ([`row_priority`]), so the kept set is a uniform sample of rows (copies
+/// of a duplicated key rank independently) and the item breaks priority ties. The kept set does
+/// not depend on offer order, so per-worker samples merge into exactly the sample a single pass
+/// keeps, and the in-memory and spilled paths keep the same rows.
 #[derive(Debug)]
 struct BottomK<T: Ord + Copy> {
     k: usize,
-    heap: BinaryHeap<T>,
+    heap: BinaryHeap<(u128, T)>,
 }
 
 impl<T: Ord + Copy> BottomK<T> {
@@ -304,28 +305,45 @@ impl<T: Ord + Copy> BottomK<T> {
         }
     }
 
-    fn offer(&mut self, item: T) {
+    fn offer(&mut self, priority: u128, item: T) {
+        let ranked = (priority, item);
         if self.heap.len() < self.k {
-            self.heap.push(item);
+            self.heap.push(ranked);
         } else if let Some(mut largest) = self.heap.peek_mut()
-            && item < *largest
+            && ranked < *largest
         {
-            *largest = item;
+            *largest = ranked;
         }
     }
 
     fn merge(&mut self, other: Self) {
-        for item in other.heap {
-            self.offer(item);
+        for (priority, item) in other.heap {
+            self.offer(priority, item);
         }
     }
 
-    /// The kept items in ascending order.
+    /// The kept items in ascending priority order.
     fn sorted(&self) -> Vec<T> {
-        let mut items = self.heap.clone().into_vec();
-        items.sort_unstable();
-        items
+        let mut ranked = self.heap.clone().into_vec();
+        ranked.sort_unstable();
+        ranked.into_iter().map(|(_, item)| item).collect()
     }
+}
+
+/// Separate priority streams so diff samples, attribution pairs and triage rows are
+/// independent samples.
+const SAMPLE_PRIORITY: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c834;
+const ATTRIBUTION_PRIORITY: u128 = 0x6a09_e667_f3bc_c908_b2fb_1366_ea95_7d3e;
+const TRIAGE_PRIORITY: u128 = 0x3c6e_f372_fe94_f82b_a54f_f53a_5f1d_36f1;
+
+/// Sample priority of a row, from its key hash and its left and right locations.
+fn row_priority(domain: u128, pk_hash: u128, left: Option<RowLoc>, right: Option<RowLoc>) -> u128 {
+    let bits = |loc: Option<RowLoc>| {
+        loc.map_or(0, |l| {
+            (u128::from(l.file_idx) << 32) | u128::from(l.row_offset)
+        })
+    };
+    mix128(mix128(pk_hash ^ domain) ^ ((bits(left) << 64) | bits(right)))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -704,8 +722,14 @@ impl DiffAccumulator {
 
     fn offer_added(&mut self, pk_hash: u128, loc: RowLoc) -> Result<()> {
         self.added = self.added.saturating_add(1);
-        self.added_cands.offer((pk_hash, loc));
-        self.triage_added_cands.offer((pk_hash, loc));
+        self.added_cands.offer(
+            row_priority(SAMPLE_PRIORITY, pk_hash, None, Some(loc)),
+            (pk_hash, loc),
+        );
+        self.triage_added_cands.offer(
+            row_priority(TRIAGE_PRIORITY, pk_hash, None, Some(loc)),
+            (pk_hash, loc),
+        );
         if let Some(seq) = self.export_added.as_mut() {
             seq.push(loc)?;
         }
@@ -714,8 +738,14 @@ impl DiffAccumulator {
 
     fn offer_removed_loc(&mut self, pk_hash: u128, loc: RowLoc) -> Result<()> {
         self.removed = self.removed.saturating_add(1);
-        self.removed_cands.offer((pk_hash, Some(loc)));
-        self.triage_removed_cands.offer((pk_hash, loc));
+        self.removed_cands.offer(
+            row_priority(SAMPLE_PRIORITY, pk_hash, Some(loc), None),
+            (pk_hash, Some(loc)),
+        );
+        self.triage_removed_cands.offer(
+            row_priority(TRIAGE_PRIORITY, pk_hash, Some(loc), None),
+            (pk_hash, loc),
+        );
         if let Some(seq) = self.export_removed.as_mut() {
             seq.push(ExportRemovedRow {
                 loc: Some(loc),
@@ -727,7 +757,10 @@ impl DiffAccumulator {
 
     fn offer_removed_hash(&mut self, pk_hash: u128) -> Result<()> {
         self.removed = self.removed.saturating_add(1);
-        self.removed_cands.offer((pk_hash, None));
+        self.removed_cands.offer(
+            row_priority(SAMPLE_PRIORITY, pk_hash, None, None),
+            (pk_hash, None),
+        );
         if let Some(seq) = self.export_removed.as_mut() {
             seq.push(ExportRemovedRow { loc: None, pk_hash })?;
         }
@@ -741,7 +774,10 @@ impl DiffAccumulator {
         right_loc: RowLoc,
     ) -> Result<()> {
         self.modified = self.modified.saturating_add(1);
-        self.mod_cands.offer((pk_hash, left_loc, right_loc));
+        self.mod_cands.offer(
+            row_priority(SAMPLE_PRIORITY, pk_hash, left_loc, Some(right_loc)),
+            (pk_hash, left_loc, right_loc),
+        );
         if left_loc.is_none()
             && let Some(seq) = self.export_mod_snap.as_mut()
         {
@@ -756,7 +792,10 @@ impl DiffAccumulator {
             if let Some(seq) = self.attribution_seq.as_mut() {
                 seq.push((pk_hash, l_loc, right_loc))?;
             } else {
-                self.attribution_pairs.offer((pk_hash, l_loc, right_loc));
+                self.attribution_pairs.offer(
+                    row_priority(ATTRIBUTION_PRIORITY, pk_hash, Some(l_loc), Some(right_loc)),
+                    (pk_hash, l_loc, right_loc),
+                );
             }
         }
         Ok(())
@@ -5083,11 +5122,11 @@ async fn evaluate_phase2_attribution_and_tolerance(
                                 *seg_mod_counts[seg_idx].entry(val.clone()).or_insert(0) += 1;
                             }
                         }
-                        truly_modified_cands.offer((
-                            keyed_chunk_buf[pair_idx].0,
-                            Some(l_loc),
-                            r_loc,
-                        ));
+                        let pk_hash = keyed_chunk_buf[pair_idx].0;
+                        truly_modified_cands.offer(
+                            row_priority(SAMPLE_PRIORITY, pk_hash, Some(l_loc), Some(r_loc)),
+                            (pk_hash, Some(l_loc), r_loc),
+                        );
                         if let Some(exp) = truly_modified_export_acc.as_mut() {
                             exp.push((l_loc, r_loc))?;
                         }
@@ -5269,11 +5308,11 @@ async fn evaluate_phase2_attribution_and_tolerance(
                     let (l_loc, r_loc) = chunk[pair_idx];
                     if pair_truly_modified[pair_idx] {
                         evaluated_pairs = evaluated_pairs.saturating_add(1);
-                        truly_modified_cands.offer((
-                            keyed_chunk_buf[pair_idx].0,
-                            Some(l_loc),
-                            r_loc,
-                        ));
+                        let pk_hash = keyed_chunk_buf[pair_idx].0;
+                        truly_modified_cands.offer(
+                            row_priority(SAMPLE_PRIORITY, pk_hash, Some(l_loc), Some(r_loc)),
+                            (pk_hash, Some(l_loc), r_loc),
+                        );
                         if let Some(exp) = truly_modified_export_acc.as_mut() {
                             exp.push((l_loc, r_loc))?;
                         }
@@ -14417,6 +14456,77 @@ net = 2.0
                 .find(|r| r.rule_id == "expect.max_abs_sum_delta")
                 .unwrap()
                 .passed
+        );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod sample_priority_tests {
+    use super::*;
+
+    fn loc(row_offset: u32) -> RowLoc {
+        RowLoc {
+            file_idx: 0,
+            row_offset,
+        }
+    }
+
+    #[test]
+    fn one_duplicated_key_does_not_fill_the_samples() {
+        let opts = DiffOptions {
+            on_dup: OnDupPolicy::Warn,
+            attribution_samples: 64,
+            ..DiffOptions::default()
+        };
+        let mut acc = DiffAccumulator::new(&opts);
+        // Key hash 0 sorts before every other key and owns half of the rows.
+        for i in 0..1000u32 {
+            let other = mix128(u128::from(i) + 1);
+            acc.offer_added(0, loc(i)).unwrap();
+            acc.offer_added(other, loc(1000 + i)).unwrap();
+            acc.offer_modified(0, Some(loc(i)), loc(i)).unwrap();
+            acc.offer_modified(other, Some(loc(1000 + i)), loc(1000 + i))
+                .unwrap();
+        }
+
+        let (added, _, modified) = select_samples_round_robin(opts.sample_limit, &acc);
+        let hot_added = added.iter().filter(|(pk, _)| *pk == 0).count();
+        let hot_modified = modified.iter().filter(|(pk, _, _)| *pk == 0).count();
+        assert_eq!((added.len(), modified.len()), (10, 10));
+        assert!(
+            (1..10).contains(&hot_added),
+            "{hot_added} of 10 added samples"
+        );
+        assert!(
+            (1..10).contains(&hot_modified),
+            "{hot_modified} of 10 modified samples"
+        );
+
+        let mut pairs = Vec::new();
+        let mut stream = acc.take_attribution_stream().unwrap();
+        assert!(stream.next_chunk(usize::MAX, &mut pairs).unwrap());
+        let hot = pairs.iter().filter(|(pk, _, _)| *pk == 0).count();
+        assert_eq!(pairs.len(), 64);
+        assert!((1..64).contains(&hot), "{hot} of 64 attribution pairs");
+    }
+
+    #[test]
+    fn snapshot_removed_samples_keep_every_copy_of_a_key() {
+        let opts = DiffOptions {
+            against_snap: Some(PathBuf::from("baseline.snap")),
+            ..DiffOptions::default()
+        };
+        let mut acc = DiffAccumulator::new(&opts);
+        for _ in 0..3 {
+            acc.offer_removed_hash(7).unwrap();
+        }
+        let (_, removed, _) = select_samples_round_robin(opts.sample_limit, &acc);
+        assert_eq!(removed.len(), 3);
+        assert!(
+            removed
+                .iter()
+                .all(|c| matches!(c, RemovedCandidate::HashOnly(7)))
         );
     }
 }
