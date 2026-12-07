@@ -8459,12 +8459,16 @@ async fn resolve_iblt_locs(
     need_locs: bool,
     acc: &mut DiffAccumulator,
 ) -> Result<()> {
-    let mut target_keys: HashSet<u128> = keys.into_iter().collect();
-    if target_keys.is_empty() {
+    // Excess copies per row hash on this side.
+    let mut wanted: HashMap<u128, usize> = HashMap::new();
+    for key in keys {
+        *wanted.entry(key).or_default() += 1;
+    }
+    if wanted.is_empty() {
         return Ok(());
     }
     if !need_locs {
-        let count = target_keys.len() as u64;
+        let count = wanted.values().sum::<usize>() as u64;
         if is_left {
             acc.removed = count;
         } else {
@@ -8472,22 +8476,34 @@ async fn resolve_iblt_locs(
         }
         return Ok(());
     }
+    // The spilled merge pairs copies of a row from the lowest location up, leaving the
+    // highest-located copies unpaired; keep those. Scanning every row makes the choice
+    // independent of the order files arrive in.
+    let mut kept: HashMap<u128, Vec<RowLoc>> = HashMap::with_capacity(wanted.len());
     let mut rx = source.open_hashed_scan(scan_opts.clone(), hash_plan)?;
-    let mut matched = Vec::with_capacity(target_keys.len());
     while let Some(chunk_res) = rx.recv().await {
         let chunk = chunk_res?;
         for rec in chunk.records {
-            if target_keys.remove(&rec.pk_hash) {
-                matched.push((rec.pk_hash, rec.loc));
-                if target_keys.is_empty() {
-                    break;
-                }
+            let Some(&need) = wanted.get(&rec.pk_hash) else {
+                continue;
+            };
+            let locs = kept.entry(rec.pk_hash).or_default();
+            locs.push(rec.loc);
+            if locs.len() > need
+                && let Some(lowest) = locs
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, l)| **l)
+                    .map(|(i, _)| i)
+            {
+                locs.swap_remove(lowest);
             }
         }
-        if target_keys.is_empty() {
-            break;
-        }
     }
+    let mut matched: Vec<(u128, RowLoc)> = kept
+        .into_iter()
+        .flat_map(|(pk, locs)| locs.into_iter().map(move |loc| (pk, loc)))
+        .collect();
     matched.sort_unstable_by_key(|&(pk, loc)| (pk, loc.file_idx, loc.row_offset));
     for (pk_hash, loc) in matched {
         if is_left {

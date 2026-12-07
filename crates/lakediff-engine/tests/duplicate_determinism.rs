@@ -10,6 +10,7 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use lakediff_core::MemoryBudget;
+use lakediff_core::expect::DiffExpectation;
 use lakediff_engine::report::{DiffReport, OnDupPolicy};
 use lakediff_engine::{DiffOptions, tier2_diff};
 use lakediff_source::open_source;
@@ -255,6 +256,88 @@ async fn racing_probe_files_with_duplicates_give_one_report() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cross_file_probe_duplicates_under_tolerance_pair_like_the_spilled_merge() {
     assert_probe_dups_deterministic(false, false, |o| o.float_abs_tol = Some(0.001)).await;
+}
+
+/// 40 rows sit once in each of two equal-sized left files and once on the right; every other
+/// row is shared. Keyless, so each duplicated row is one removed row.
+fn write_keyless_fixture(dir: &Path) -> (String, String) {
+    let left = dir.join("left");
+    let right = dir.join("right");
+    fs::create_dir_all(&left).unwrap();
+    fs::create_dir_all(&right).unwrap();
+    let write = |path: &Path, ids: Vec<i64>, tags: Vec<&str>| {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("tag", DataType::Utf8, false),
+        ]));
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(tags)),
+        ];
+        write_batch(path, RecordBatch::try_new(schema, columns).unwrap());
+    };
+    let part = |shared: std::ops::Range<i64>, tag: &'static str| {
+        let ids: Vec<i64> = (0..40).chain(shared.clone()).collect();
+        let tags: Vec<&str> = (0..40).map(|_| "dup").chain(shared.map(|_| tag)).collect();
+        (ids, tags)
+    };
+    let (ids, tags) = part(1_000..51_000, "a");
+    write(&left.join("part-0.parquet"), ids, tags);
+    let (ids, tags) = part(60_000..110_000, "b");
+    write(&left.join("part-1.parquet"), ids, tags);
+    let (mut ids, mut tags) = part(1_000..51_000, "a");
+    ids.extend(60_000..110_000);
+    tags.extend((60_000..110_000).map(|_| "b"));
+    write(&right.join("part-0.parquet"), ids, tags);
+    (
+        left.to_str().unwrap().to_owned(),
+        right.to_str().unwrap().to_owned(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keyless_iblt_with_cross_file_duplicates_matches_the_spilled_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    let (left, right) = write_keyless_fixture(dir.path());
+    let out = dir.path().join("diff.parquet");
+
+    let keyless = |spill: bool| {
+        let mut o = budget_opts(256);
+        o.keyless = true;
+        o.write_diff = Some(out.clone());
+        if spill {
+            // Needing key multiplicities rules out the IBLT fast path.
+            o.expect = Some(DiffExpectation {
+                key_multiplicity_max: Some(1_000_000),
+                ..DiffExpectation::default()
+            });
+        }
+        o
+    };
+
+    let spilled = run(Some(&left), &right, &keyless(true)).await;
+    assert!(!spilled.iblt_fast_path);
+    assert_eq!((spilled.added, spilled.removed), (0, 40));
+    let spilled_export = fs::read(&out).unwrap();
+    let spilled_samples = serde_json::to_string(&spilled.samples).unwrap();
+
+    let mut reports = Vec::new();
+    for i in 0..IN_MEMORY_RUNS {
+        let rep = run(Some(&left), &right, &keyless(false)).await;
+        assert!(rep.iblt_fast_path, "run {i}");
+        assert_eq!((rep.added, rep.removed), (0, 40), "run {i}");
+        assert_eq!(
+            serde_json::to_string(&rep.samples).unwrap(),
+            spilled_samples,
+            "samples of IBLT run {i} differ from the spilled diff"
+        );
+        assert!(
+            fs::read(&out).unwrap() == spilled_export,
+            "diff export of IBLT run {i} differs from the spilled diff"
+        );
+        reports.push(findings(&rep));
+    }
+    assert!(reports.iter().all(|r| *r == reports[0]));
 }
 
 #[tokio::test(flavor = "multi_thread")]
