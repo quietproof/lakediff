@@ -495,11 +495,20 @@ impl<T: Copy, const N: usize> SpillableSeq<T, N> {
         cmp: fn(&T, &T) -> Ordering,
     ) -> Self {
         let workers = budget.max_local_readers().max(1);
+        // Reserve the minimum buffer now: sequences are created with the accumulator, before
+        // phases that size themselves from the pool's free space (the in-memory probe) could
+        // leave nothing for them.
+        let mut reservation = StateBudgetGuard::new(Arc::clone(budget));
+        let reserved_items = if reservation.try_reserve(MIN_IN_MEM_SEQ_ITEMS.saturating_mul(N)) {
+            MIN_IN_MEM_SEQ_ITEMS
+        } else {
+            0
+        };
         Self {
             in_mem: Vec::new(),
-            reserved_items: 0,
+            reserved_items,
             max_in_mem: (budget.state_limit() / 16 / workers / N).max(MIN_IN_MEM_SEQ_ITEMS),
-            reservation: StateBudgetGuard::new(Arc::clone(budget)),
+            reservation,
             budget: Arc::clone(budget),
             runs: None,
             encode,
@@ -583,6 +592,9 @@ impl<T: Copy, const N: usize> SpillableSeq<T, N> {
             });
         }
         self.write_run()?;
+        // The buffer is now on disk; hand its reservation back before the merge reserves its own.
+        self.in_mem = Vec::new();
+        self.reservation.release_all();
         let Some(runs) = self.runs.take() else {
             return Err(LakeDiffError::SpillCorrupt(
                 "sorted row sequence lost its runs".to_owned(),
@@ -14818,6 +14830,30 @@ mod sample_priority_tests {
             seq.push(loc(0)),
             Err(LakeDiffError::BudgetExceeded(_))
         ));
+    }
+
+    #[test]
+    fn sorted_seq_keeps_its_minimum_buffer_when_the_pool_fills_later() {
+        // Sequences are created with the accumulator, before the in-memory probe sizes itself
+        // from the pool's free space; that later fill must not starve them (exit 2 at 16 MiB).
+        let budget = Arc::new(MemoryBudget::new(16 * 1024 * 1024));
+        let mut seq = SpillableSeq::new(&budget, encode_row_loc, decode_row_loc, cmp_row_loc);
+        let mut hog = StateBudgetGuard::new(Arc::clone(&budget));
+        let free = budget.state_limit() - budget.state_used();
+        assert!(hog.try_reserve(free));
+        let n = u32::try_from(3 * MIN_IN_MEM_SEQ_ITEMS).unwrap();
+        for i in (0..n).rev() {
+            seq.push(loc(i)).unwrap();
+        }
+        // Reading back happens after the diff has released its state.
+        drop(hog);
+        let mut stream = seq.into_stream().unwrap();
+        let mut buf = Vec::new();
+        let mut got = Vec::new();
+        while stream.next_chunk(1000, &mut buf).unwrap() {
+            got.extend(buf.iter().map(|l| l.row_offset));
+        }
+        assert_eq!(got, (0..n).collect::<Vec<_>>());
     }
 
     #[test]
