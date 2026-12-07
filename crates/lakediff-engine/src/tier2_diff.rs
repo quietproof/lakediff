@@ -1725,6 +1725,7 @@ pub async fn tier2_diff(
                 &plan,
                 left_eff_rows <= right_eff_rows,
                 n_min as usize,
+                usize::try_from(left_eff_rows.max(right_eff_rows)).unwrap_or(usize::MAX),
                 max_rows,
                 l2_threshold,
                 est_row_bytes,
@@ -2725,6 +2726,7 @@ async fn run_in_memory_probe_skip(
     plan: &Arc<SchemaAlignmentPlan>,
     left_is_build: bool,
     est_build_rows: usize,
+    est_probe_rows: usize,
     max_rows: usize,
     l2_threshold: usize,
     est_row_bytes: usize,
@@ -2735,10 +2737,8 @@ async fn run_in_memory_probe_skip(
     spill_triggered: &mut bool,
     l2_spill_triggered: &mut bool,
 ) -> Result<bool> {
-    let records_bytes = est_build_rows.saturating_mul(std::mem::size_of::<InFlightRecord>());
     let bitset_words = est_build_rows.div_ceil(64);
-    let bitset_bytes = bitset_words.saturating_mul(std::mem::size_of::<AtomicU64>());
-    let total_reserve = records_bytes.saturating_add(bitset_bytes);
+    let total_reserve = in_memory_build_bytes(est_build_rows);
     let min_headroom = SPILL_MIN_RESERVE.saturating_add(if any_path_b {
         opts.budget.path_b_reserve_bytes()
     } else {
@@ -2750,7 +2750,8 @@ async fn run_in_memory_probe_skip(
         .budget
         .state_limit()
         .saturating_sub(opts.budget.state_used());
-    if avail < total_reserve.saturating_add(min_headroom) || !build_guard.try_reserve(total_reserve)
+    if !in_memory_fits(avail, est_build_rows, est_probe_rows, min_headroom)
+        || !build_guard.try_reserve(total_reserve)
     {
         return Ok(false);
     }
@@ -2917,31 +2918,15 @@ async fn run_in_memory_probe_skip(
                 *canonicalized_float_count =
                     canonicalized_float_count.saturating_add(chunk.canonicalized_float_count);
             }
-            let records = chunk.records;
+            let mut records = chunk.records;
             if records.is_empty() || contested.load(AtomicOrdering::Relaxed) {
                 continue;
             }
-            if let Some(writer) = probe_writer.as_ref() {
-                let mut batcher = writer.local_batcher();
-                for rec in records {
-                    if !claim || unmatched(rec) {
-                        batcher.push(rec)?;
-                    }
-                }
-                batcher.flush()?;
-                continue;
-            }
-
-            if !claim {
-                push_unmatched_probe_records(
-                    records.into_iter(),
-                    &mut probe_pending,
-                    &mut probe_guard,
-                    &mut probe_writer,
-                    spill_triggered,
-                    min_headroom,
-                    &opts.budget,
-                )?;
+            // Rows left unclaimed, in arrival order. Claiming is parallel even once the
+            // unclaimed rows spill: when the build side fills the budget, every remaining
+            // probe chunk goes that way.
+            let unclaimed: Vec<Vec<InFlightRecord>> = if !claim {
+                vec![records]
             } else if records.len() >= 1024 && workers > 1 {
                 let chunk_len = records.len().div_ceil(workers).max(1);
                 let num_chunks = records.len().div_ceil(chunk_len);
@@ -2954,18 +2939,21 @@ async fn run_in_memory_probe_skip(
                         });
                     }
                 });
-                push_unmatched_probe_records(
-                    per_worker.into_iter().flatten(),
-                    &mut probe_pending,
-                    &mut probe_guard,
-                    &mut probe_writer,
-                    spill_triggered,
-                    min_headroom,
-                    &opts.budget,
-                )?;
+                per_worker
+            } else {
+                records.retain(|&rec| unmatched(rec));
+                vec![records]
+            };
+            let unclaimed = unclaimed.into_iter().flatten();
+            if let Some(writer) = probe_writer.as_ref() {
+                let mut batcher = writer.local_batcher();
+                for rec in unclaimed {
+                    batcher.push(rec)?;
+                }
+                batcher.flush()?;
             } else {
                 push_unmatched_probe_records(
-                    records.into_iter().filter(|&rec| unmatched(rec)),
+                    unclaimed,
                     &mut probe_pending,
                     &mut probe_guard,
                     &mut probe_writer,
@@ -3055,7 +3043,8 @@ async fn run_in_memory_probe_skip(
             b_cursor = b_end;
         }
     } else {
-        sort_records_in_place(&mut probe_pending);
+        // l1 buckets are the top pk_hash bits, so this is the same total order, sorted in parallel.
+        partition_and_parallel_sort(&mut probe_pending, workers);
         merge_build_with_probe_pending(
             &build_vec,
             &visited,
@@ -3072,6 +3061,30 @@ async fn run_in_memory_probe_skip(
     drop(build_vec);
     build_guard.release_all();
     Ok(true)
+}
+
+/// State bytes the in-memory diff reserves up front: `build_rows` records and their visited bitset.
+fn in_memory_build_bytes(build_rows: usize) -> usize {
+    let bitset_bytes = build_rows
+        .div_ceil(64)
+        .saturating_mul(std::mem::size_of::<AtomicU64>());
+    build_rows
+        .saturating_mul(std::mem::size_of::<InFlightRecord>())
+        .saturating_add(bitset_bytes)
+}
+
+/// Whether the in-memory diff fits in `avail` state bytes. Besides the build side it must hold
+/// the probe rows that can never pair (each build row pairs at most one probe row). When those
+/// do not fit, the spilled diff is faster than probing and then spilling them: a real 5.1M vs
+/// 11.4M-row pair at 256 MiB took 3.5 s that way and 0.7 s spilled.
+fn in_memory_fits(avail: usize, build_rows: usize, probe_rows: usize, min_headroom: usize) -> bool {
+    let unpairable = probe_rows
+        .saturating_sub(build_rows)
+        .saturating_mul(std::mem::size_of::<InFlightRecord>());
+    avail
+        >= in_memory_build_bytes(build_rows)
+            .saturating_add(unpairable)
+            .saturating_add(min_headroom)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9389,6 +9402,25 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn in_memory_diff_needs_room_for_probe_rows_that_cannot_pair() {
+        let state = |mib: usize| MemoryBudget::new(mib * 1024 * 1024).state_limit();
+        // Real elexon_b1610_hh 2026-Q2 pair: 5.07M build rows, 11.42M probe rows.
+        let (build, probe) = (5_069_232, 11_416_848);
+        // The build side alone fits at 256 MiB; the 6.35M rows that cannot pair do not.
+        assert!(in_memory_fits(state(256), build, build, SPILL_MIN_RESERVE));
+        assert!(!in_memory_fits(state(256), build, probe, SPILL_MIN_RESERVE));
+        assert!(!in_memory_fits(state(512), build, probe, SPILL_MIN_RESERVE));
+        assert!(in_memory_fits(state(1024), build, probe, SPILL_MIN_RESERVE));
+        // Equal sides need no extra room: the 2.45M benchmark stays in memory at 128 MiB.
+        assert!(in_memory_fits(
+            state(128),
+            2_450_000,
+            2_450_000,
+            SPILL_MIN_RESERVE
+        ));
     }
 
     #[tokio::test]
