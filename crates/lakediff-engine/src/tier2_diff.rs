@@ -5694,7 +5694,7 @@ fn dup_stats(
     let observed_pct = if total_rows == 0 {
         0.0
     } else {
-        (duplicate_pk_rows as f64 / total_rows as f64) * 100.0
+        duplicate_pk_rows as f64 * 100.0 / total_rows as f64
     };
     DuplicateKeyStats {
         key_columns: key_columns.to_vec(),

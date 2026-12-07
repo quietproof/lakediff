@@ -1162,3 +1162,55 @@ async fn suite_refuses_an_output_dir_inside_an_input_without_creating_anything()
         "nothing created inside the input"
     );
 }
+
+#[tokio::test]
+async fn check_and_diff_report_bit_identical_duplicate_pct() {
+    // 1 excess row of 3: (1/3)*100 and 1*100/3 differ in the last bit; both sides must agree.
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("l.parquet");
+    let right = dir.path().join("r.parquet");
+    write_batch(&left, &id_val(&[1, 2, 3], &[1, 2, 3]), None);
+    write_batch(&right, &id_val(&[1, 1, 3], &[1, 2, 3]), None);
+    let mut o = opts(64);
+    o.on_dup = OnDupPolicy::Warn;
+    let l = open_source(left.to_str().unwrap()).await.unwrap();
+    let r = open_source(right.to_str().unwrap()).await.unwrap();
+    let diff_pct = tier2_diff(Some(l.as_ref()), r.as_ref(), &o)
+        .await
+        .unwrap()
+        .right_duplicate_stats
+        .unwrap()
+        .observed_pct;
+    let contract = dir.path().join("c.toml");
+    fs::write(
+        &contract,
+        "[table]\nprimary_key = [\"id\"]\nmax_duplicate_key_pct = 50.0\n",
+    )
+    .unwrap();
+    let rep = lakediff_engine::check(
+        r.as_ref(),
+        &lakediff_engine::CheckOptions {
+            contract_path: Some(contract),
+            contract_object: None,
+            baseline: None,
+            save_profile: None,
+            budget: Arc::new(MemoryBudget::default()),
+            vector_columns: Vec::new(),
+            as_of: None,
+            precomputed_duplicates: None,
+        },
+    )
+    .await
+    .unwrap();
+    let check_pct = rep
+        .rules
+        .iter()
+        .find_map(|x| x.duplicate_stats.as_ref())
+        .unwrap()
+        .observed_pct;
+    assert_eq!(
+        check_pct.to_bits(),
+        diff_pct.to_bits(),
+        "{check_pct} vs {diff_pct}"
+    );
+}
