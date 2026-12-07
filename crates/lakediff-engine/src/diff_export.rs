@@ -41,8 +41,11 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
 
-const FLUSH_MAX_ROWS: usize = 8192;
-const FLUSH_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Row-group size limits. Row groups hold a fixed number of rows derived from these and the
+/// estimated row width, never from the hydration chunk size, so the file's bytes do not depend
+/// on the memory limit.
+const ROW_GROUP_MAX_ROWS: usize = 8192;
+const ROW_GROUP_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// A removed row queued for Parquet diff export.
 ///
@@ -80,12 +83,9 @@ pub struct DiffParquetWriter {
     values: Vec<ExportColPlan>,
     left_proj: Vec<String>,
     right_proj: Vec<String>,
-    est_row_bytes: usize,
     chunk_size: usize,
     use_one_col: bool,
     exported_rows: u64,
-    buffered_rows: usize,
-    buffered_est_bytes: usize,
 }
 
 impl DiffParquetWriter {
@@ -130,8 +130,11 @@ impl DiffParquetWriter {
 
         let output_schema = Arc::new(Schema::new(fields));
         let (staged, file) = StagedFile::create(output_path)?;
+        let row_group_rows =
+            (ROW_GROUP_MAX_BYTES / est_row_bytes.max(64)).clamp(1, ROW_GROUP_MAX_ROWS);
         let props = WriterProperties::builder()
             .set_compression(Compression::ZSTD(Default::default()))
+            .set_max_row_group_row_count(Some(row_group_rows))
             .build();
         let writer = ArrowWriter::try_new(
             BufWriter::new(file),
@@ -156,12 +159,9 @@ impl DiffParquetWriter {
             values,
             left_proj,
             right_proj,
-            est_row_bytes,
             chunk_size,
             use_one_col,
             exported_rows: 0,
-            buffered_rows: 0,
-            buffered_est_bytes: 0,
         })
     }
 
@@ -241,17 +241,6 @@ impl DiffParquetWriter {
             .write(batch)
             .map_err(|e| LakeDiffError::Parquet(e.to_string()))?;
         self.exported_rows = self.exported_rows.saturating_add(rows as u64);
-        self.buffered_rows = self.buffered_rows.saturating_add(rows);
-        self.buffered_est_bytes = self
-            .buffered_est_bytes
-            .saturating_add(rows.saturating_mul(self.est_row_bytes.max(64)));
-        if self.buffered_rows >= FLUSH_MAX_ROWS || self.buffered_est_bytes >= FLUSH_MAX_BYTES {
-            self.writer
-                .flush()
-                .map_err(|e| LakeDiffError::Parquet(e.to_string()))?;
-            self.buffered_rows = 0;
-            self.buffered_est_bytes = 0;
-        }
         Ok(())
     }
 

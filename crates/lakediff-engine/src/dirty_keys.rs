@@ -55,7 +55,8 @@ use crate::tier2_diff::{
     float_values_within_tolerance, is_float_data_type, unwrap_arrow_float_value,
 };
 
-const FLUSH_MAX_ROWS: usize = 8192;
+/// Rows per Parquet row group; fixed, so the file's bytes do not depend on the memory limit.
+const ROW_GROUP_ROWS: usize = 8192;
 const RESERVED_COLUMNS: [&str; 3] = ["change_kind", "changed_columns", "pk_hash"];
 
 /// Output encoding selected from the target path's extension.
@@ -88,7 +89,6 @@ enum Sink {
     Parquet {
         writer: Box<ArrowWriter<BufWriter<File>>>,
         schema: SchemaRef,
-        buffered_rows: usize,
     },
     Ndjson(BufWriter<File>),
 }
@@ -158,6 +158,7 @@ impl DirtyKeysWriter {
                 let schema = Arc::new(Schema::new(fields));
                 let props = WriterProperties::builder()
                     .set_compression(Compression::ZSTD(Default::default()))
+                    .set_max_row_group_row_count(Some(ROW_GROUP_ROWS))
                     .build();
                 let writer =
                     ArrowWriter::try_new(BufWriter::new(file), Arc::clone(&schema), Some(props))
@@ -165,7 +166,6 @@ impl DirtyKeysWriter {
                 Sink::Parquet {
                     writer: Box::new(writer),
                     schema,
-                    buffered_rows: 0,
                 }
             }
             DirtyKeysFormat::Ndjson => Sink::Ndjson(BufWriter::new(file)),
@@ -393,11 +393,7 @@ impl DirtyKeysWriter {
             return Ok(());
         }
         match &mut self.sink {
-            Sink::Parquet {
-                writer,
-                schema,
-                buffered_rows,
-            } => {
+            Sink::Parquet { writer, schema } => {
                 let mut kind_b = StringBuilder::with_capacity(n, n * kind.len());
                 let mut changed_b = ListBuilder::new(StringBuilder::new());
                 let mut hash_b = StringBuilder::with_capacity(n, n * 34);
@@ -430,13 +426,6 @@ impl DirtyKeysWriter {
                 writer
                     .write(&batch)
                     .map_err(|e| LakeDiffError::Parquet(e.to_string()))?;
-                *buffered_rows += n;
-                if *buffered_rows >= FLUSH_MAX_ROWS {
-                    writer
-                        .flush()
-                        .map_err(|e| LakeDiffError::Parquet(e.to_string()))?;
-                    *buffered_rows = 0;
-                }
             }
             Sink::Ndjson(w) => {
                 let mut line = String::with_capacity(128);
