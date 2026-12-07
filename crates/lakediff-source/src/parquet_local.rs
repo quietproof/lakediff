@@ -3684,6 +3684,7 @@ fn hydrate_single_col_chunk_streaming(
     rg_rows: usize,
     chunk_file_offsets: &[u32],
     chunk_local_offsets: &[usize],
+    batch_size: usize,
     out: &mut Vec<HydratedBatch>,
 ) -> Result<()> {
     let schema_descr = arrow_meta.metadata().file_metadata().schema_descr();
@@ -3696,7 +3697,7 @@ fn hydrate_single_col_chunk_streaming(
     .with_projection(mask)
     .with_row_groups(vec![rg_idx])
     .with_row_selection(sel)
-    .with_batch_size(chunk_file_offsets.len().max(1))
+    .with_batch_size(batch_size.max(1))
     .build()
     .map_err(|e| LakeDiffError::Parquet(format!("{}: {e}", path.display())))?;
 
@@ -3850,26 +3851,31 @@ fn hydrate_single_local_file_one_col_cached(
 
     let mut out = Vec::new();
     for (rg_idx, rg_rows, rg_file_offsets, rg_local_offsets) in rg_slices {
+        if present_root_indices.len() == 1 {
+            // One reader per row group, yielding chunk_cap-row batches: a reader per chunk
+            // re-decompressed the column chunk from row 0 every chunk_cap selected rows.
+            hydrate_single_col_chunk_streaming(
+                file_idx,
+                &file,
+                path,
+                &arrow_meta,
+                present_root_indices[0],
+                &hive_to_inject,
+                rg_idx,
+                rg_rows,
+                &rg_file_offsets,
+                &rg_local_offsets,
+                chunk_cap,
+                &mut out,
+            )?;
+            continue;
+        }
         for start in (0..rg_file_offsets.len()).step_by(chunk_cap) {
             let end = (start + chunk_cap).min(rg_file_offsets.len());
             let chunk_file_offs = &rg_file_offsets[start..end];
             let chunk_local_offs = &rg_local_offsets[start..end];
 
-            if present_root_indices.len() == 1 {
-                hydrate_single_col_chunk_streaming(
-                    file_idx,
-                    &file,
-                    path,
-                    &arrow_meta,
-                    present_root_indices[0],
-                    &hive_to_inject,
-                    rg_idx,
-                    rg_rows,
-                    chunk_file_offs,
-                    chunk_local_offs,
-                    &mut out,
-                )?;
-            } else if let Some(hb) = hydrate_chunk_one_col_sequential(
+            if let Some(hb) = hydrate_chunk_one_col_sequential(
                 file_idx,
                 &file,
                 path,
