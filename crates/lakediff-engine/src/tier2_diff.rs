@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 
 use arrow_array::types::{
     ArrowDictionaryKeyType, Int8Type, Int16Type, Int32Type, Int64Type, RunEndIndexType, UInt8Type,
@@ -2794,74 +2794,113 @@ async fn run_in_memory_probe_skip(
     }
 
     let probe_hash_plan = Arc::new(CompiledHashPlan::from_alignment(plan, !left_is_build));
-    let mut probe_rx = probe_src.open_hashed_scan(probe_opts, probe_hash_plan)?;
     let mut probe_pending: Vec<InFlightRecord> = Vec::new();
     let mut probe_guard = StateBudgetGuard::new(Arc::clone(&opts.budget));
     let mut probe_writer: Option<RecordSpillWriter<32>> = None;
-
-    while let Some(chunk_res) = probe_rx.recv().await {
-        let chunk = chunk_res?;
-        *canonicalized_float_count =
-            canonicalized_float_count.saturating_add(chunk.canonicalized_float_count);
-        let records = chunk.records;
-        if records.is_empty() {
-            continue;
+    let contested = AtomicBool::new(false);
+    // Probes `rec`; true when it found no build row to claim.
+    let unmatched = |rec: InFlightRecord| match try_match_probe_record(
+        &build_vec,
+        &bucket_offsets,
+        &visited,
+        rec,
+    ) {
+        ProbeMatch::Matched => false,
+        ProbeMatch::Unmatched => true,
+        ProbeMatch::Contested => {
+            contested.store(true, AtomicOrdering::Relaxed);
+            true
         }
-        if let Some(writer) = probe_writer.as_ref() {
-            let mut batcher = writer.local_batcher();
-            for rec in records {
-                if try_match_probe_record(&build_vec, &bucket_offsets, &visited, rec) {
-                    continue;
-                }
-                batcher.push(rec)?;
+    };
+
+    // First pass: claim identical build rows while probing. If the probe side holds more
+    // copies of some row than the build side, arrival order would pick which copies pair, so
+    // a second pass collects every probe row unclaimed and the merge below pairs all copies by
+    // location, as the spilled merge does. The first pass is always read to the end: it alone
+    // counts canonicalized floats and feeds the scan observer, so the second pass does neither.
+    let mut claim = true;
+    loop {
+        let mut pass_opts = probe_opts.clone();
+        if !claim {
+            pass_opts.batch_observer = None;
+        }
+        let mut probe_rx = probe_src.open_hashed_scan(pass_opts, Arc::clone(&probe_hash_plan))?;
+        while let Some(chunk_res) = probe_rx.recv().await {
+            let chunk = chunk_res?;
+            if claim {
+                *canonicalized_float_count =
+                    canonicalized_float_count.saturating_add(chunk.canonicalized_float_count);
             }
-            batcher.flush()?;
-            continue;
-        }
-
-        if records.len() >= 1024 && workers > 1 {
-            let chunk_len = records.len().div_ceil(workers).max(1);
-            let num_chunks = records.len().div_ceil(chunk_len);
-            let mut per_worker: Vec<Vec<InFlightRecord>> = vec![Vec::new(); num_chunks];
-            let build_ref = &build_vec;
-            let offsets_ref = &bucket_offsets;
-            let visited_ref = &visited;
-            std::thread::scope(|scope| {
-                for (slice, out) in records.chunks(chunk_len).zip(per_worker.iter_mut()) {
-                    scope.spawn(move || {
-                        for &rec in slice {
-                            if !try_match_probe_record(build_ref, offsets_ref, visited_ref, rec) {
-                                out.push(rec);
-                            }
-                        }
-                    });
+            let records = chunk.records;
+            if records.is_empty() || contested.load(AtomicOrdering::Relaxed) {
+                continue;
+            }
+            if let Some(writer) = probe_writer.as_ref() {
+                let mut batcher = writer.local_batcher();
+                for rec in records {
+                    if !claim || unmatched(rec) {
+                        batcher.push(rec)?;
+                    }
                 }
-            });
-            push_unmatched_probe_records(
-                per_worker.into_iter().flatten(),
-                &mut probe_pending,
-                &mut probe_guard,
-                &mut probe_writer,
-                spill_triggered,
-                min_headroom,
-                &opts.budget,
-            )?;
-        } else {
-            let unmatched = records
-                .into_iter()
-                .filter(|&rec| !try_match_probe_record(&build_vec, &bucket_offsets, &visited, rec));
-            push_unmatched_probe_records(
-                unmatched,
-                &mut probe_pending,
-                &mut probe_guard,
-                &mut probe_writer,
-                spill_triggered,
-                min_headroom,
-                &opts.budget,
-            )?;
+                batcher.flush()?;
+                continue;
+            }
+
+            if !claim {
+                push_unmatched_probe_records(
+                    records.into_iter(),
+                    &mut probe_pending,
+                    &mut probe_guard,
+                    &mut probe_writer,
+                    spill_triggered,
+                    min_headroom,
+                    &opts.budget,
+                )?;
+            } else if records.len() >= 1024 && workers > 1 {
+                let chunk_len = records.len().div_ceil(workers).max(1);
+                let num_chunks = records.len().div_ceil(chunk_len);
+                let mut per_worker: Vec<Vec<InFlightRecord>> = vec![Vec::new(); num_chunks];
+                let unmatched = &unmatched;
+                std::thread::scope(|scope| {
+                    for (slice, out) in records.chunks(chunk_len).zip(per_worker.iter_mut()) {
+                        scope.spawn(move || {
+                            out.extend(slice.iter().copied().filter(|&rec| unmatched(rec)));
+                        });
+                    }
+                });
+                push_unmatched_probe_records(
+                    per_worker.into_iter().flatten(),
+                    &mut probe_pending,
+                    &mut probe_guard,
+                    &mut probe_writer,
+                    spill_triggered,
+                    min_headroom,
+                    &opts.budget,
+                )?;
+            } else {
+                push_unmatched_probe_records(
+                    records.into_iter().filter(|&rec| unmatched(rec)),
+                    &mut probe_pending,
+                    &mut probe_guard,
+                    &mut probe_writer,
+                    spill_triggered,
+                    min_headroom,
+                    &opts.budget,
+                )?;
+            }
         }
+        drop(probe_rx);
+        if !(claim && contested.swap(false, AtomicOrdering::Relaxed)) {
+            break;
+        }
+        claim = false;
+        for word in &visited {
+            word.store(0, AtomicOrdering::Relaxed);
+        }
+        probe_pending = Vec::new();
+        probe_guard.release_all();
+        probe_writer = None;
     }
-    drop(probe_rx);
 
     if let Some(writer) = probe_writer {
         let probe_reader = writer.finish()?;
@@ -6368,18 +6407,34 @@ fn partition_and_parallel_sort(
     offsets
 }
 
+/// Outcome of probing one record against the in-memory build side.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeMatch {
+    /// Claimed an identical build row.
+    Matched,
+    /// No build row has this key and value.
+    Unmatched,
+    /// Every identical build row was already claimed by another probe copy. Which copies
+    /// claimed them depends on arrival order, so the pairing is not reproducible.
+    Contested,
+}
+
+/// Claims the first unclaimed build row identical to `rec`. Build copies are sorted by
+/// location, so build-side duplicates always pair from the lowest location, as in the spilled
+/// merge; probe-side copies pair in arrival order, which `Contested` reports.
 #[inline]
 fn try_match_probe_record(
     build_vec: &[InFlightRecord],
     offsets: &[usize; NUM_BUCKETS + 1],
     visited: &[AtomicU64],
     rec: InFlightRecord,
-) -> bool {
+) -> ProbeMatch {
     let b = rec.l1_bucket() as usize;
     let base = offsets[b];
     let slice = &build_vec[base..offsets[b + 1]];
     let start = slice.partition_point(|r| r.pk_hash < rec.pk_hash);
     let mut idx = start;
+    let mut outcome = ProbeMatch::Unmatched;
     while idx < slice.len() && slice[idx].pk_hash == rec.pk_hash {
         let global_idx = base + idx;
         if slice[idx].val_hash == rec.val_hash {
@@ -6388,12 +6443,13 @@ fn try_match_probe_record(
             if (visited[word].load(AtomicOrdering::Relaxed) & bit) == 0
                 && (visited[word].fetch_or(bit, AtomicOrdering::Relaxed) & bit) == 0
             {
-                return true;
+                return ProbeMatch::Matched;
             }
+            outcome = ProbeMatch::Contested;
         }
         idx += 1;
     }
-    false
+    outcome
 }
 
 #[inline]
