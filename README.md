@@ -36,16 +36,16 @@ flowchart LR
     Hydrate --> Out
 ```
 
-## Benchmarks summary (`2026-12-06`, Apple M5 Pro, `10M x 15` Parquet diff, 5 runs)
+## Benchmarks summary (`2026-12-07`, Apple M5 Pro, `10M x 15` Parquet diff, 5 runs)
 
 | Engine | Median wall time (`min..max`) | Peak RSS | Status |
 | :--- | :---: | :---: | :---: |
-| `lakediff` (`--memory-limit 128MiB`) | `1.488 s` (`1.475..1.511 s`) | `90.72 MiB` (`87.34..90.72`) | `PASS` |
-| `duckdb` (`128MB`, `4T`) | `OOM / FAIL (exit 1)` | `236.41 MiB` | `FAIL` |
-| `duckdb` (default) | `0.381 s` (`0.373..0.386 s`) | `2,777.42 MiB` | `PASS` |
-| `pyarrow` | `1.315 s` (`1.302..1.318 s`) | `9,294.30 MiB` | `PASS` |
+| `lakediff` (`--memory-limit 128MiB`) | `1.808 s` (`1.794..1.821 s`) | `70.34 MiB` (`66.61..70.34`) | `PASS` |
+| `duckdb` (`128MB`, `4T`) | `OOM / FAIL (exit 1)` | `229.12 MiB` | `FAIL` |
+| `duckdb` (default) | `0.346 s` (`0.342..0.346 s`) | `2,753.52 MiB` | `PASS` |
+| `pyarrow` | `1.163 s` (`1.146..1.170 s`) | `9,652.80 MiB` | `PASS` |
 
-Default DuckDB is faster when given gigabytes of RAM. `lakediff` keeps Peak RSS under `128 MiB` in constrained CI runners (scaling to `100M x 15` rows at `107.97..109.34 MiB` Peak RSS in `20.88..21.02 s`) while bundling contract checks, drift sketches, and SARIF reporting in one binary. Full 5-scale gate results (`1m`, `2.2m`, `2.45m`, `2.6m`, `10m`, plus `100m`) and methodology live in [BENCHMARKS.md](BENCHMARKS.md).
+Default DuckDB is faster when given gigabytes of RAM. `lakediff` keeps Peak RSS under `128 MiB` in constrained CI runners (scaling to `100M x 15` rows at `107.97..109.34 MiB` Peak RSS in `20.88..21.02 s`, measured `2026-12-06`). At `128 MiB` it uses at most 2 concurrent Parquet readers, trading some speed for staying under the limit when the machine is busy while bundling contract checks, drift sketches, and SARIF reporting in one binary. Full 5-scale gate results (`1m`, `2.2m`, `2.45m`, `2.6m`, `10m`, plus `100m`) and methodology live in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Build and verify
 

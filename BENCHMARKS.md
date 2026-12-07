@@ -1,6 +1,6 @@
 # Benchmarks
 
-All benchmarks were measured on `2026-12-06` against `lakediff` (`23,639,424` bytes release binary).
+All benchmarks were measured on `2026-12-07` against `lakediff` (`34,849,488` bytes release binary) unless marked otherwise.
 
 ## Hardware and methodology
 
@@ -23,8 +23,8 @@ BENCH_RUNS=5 ./benches/run_benchmarks.sh
 
 | Invocation | Median wall time | Range (`min..max`) | Peak RSS |
 | :--- | :---: | :---: | :---: |
-| `lakediff --version` | `3.98 ms` | `3.46..5.13 ms` | `7.3..7.4 MiB` |
-| `lakediff --help` | `3.06 ms` | `2.88..3.30 ms` | `7.4 MiB` |
+| `lakediff --version` | `2.96 ms` | `2.78..3.22 ms` | `7.3..7.4 MiB` (`2026-12-06`) |
+| `lakediff --help` | `2.96 ms` | `2.77..3.12 ms` | `7.4 MiB` (`2026-12-06`) |
 
 ## Threshold-boundary Peak RSS gate (`--memory-limit 128MiB`)
 
@@ -32,28 +32,44 @@ Every run verifies Peak RSS stays strictly below `134,217,728` bytes (`128 MiB`)
 
 | Scale | Peak RSS (B) | Peak RSS | Spill | L2 Spill | Status |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| `1m` (`1M x 15`) | `92,209,152` | `87.94 MiB` | `false` | `false` | `PASS` |
-| `2.2m` (`2.2M x 15`) | `102,187,008` | `97.45 MiB` | `false` | `false` | `PASS` |
-| `2.45m` (`2.45M x 15`) | `114,409,472` | `109.11 MiB` | `false` | `false` | `PASS` |
-| `2.6m` (`2.6M x 15`) | `84,852,736` | `80.92 MiB` | `true` | `false` | `PASS` |
-| `10m` (`10M x 15`) | `93,700,096` | `89.36 MiB` | `true` | `true` | `PASS` |
-| `100m` (`100M x 15`, 2 runs) | `114,655,232` | `109.34 MiB` (`107.97..109.34`) | `true` | `true` | `PASS` (`20.88..21.02 s`) |
+| `1m` (`1M x 15`) | `74,498,048` | `71.05 MiB` | `false` | `false` | `PASS` |
+| `2.2m` (`2.2M x 15`) | `108,904,448` | `103.86 MiB` | `false` | `false` | `PASS` |
+| `2.45m` (`2.45M x 15`) | `117,112,832` | `111.69 MiB` | `false` | `false` | `PASS` |
+| `2.6m` (`2.6M x 15`) | `63,111,168` | `60.19 MiB` | `true` | `false` | `PASS` |
+| `10m` (`10M x 15`) | `70,500,352` | `67.23 MiB` | `true` | `true` | `PASS` |
+| `100m` (`100M x 15`, 2 runs, `2026-12-06`) | `114,655,232` | `109.34 MiB` (`107.97..109.34`) | `true` | `true` | `PASS` (`20.88..21.02 s`) |
+
+## Export gate (`--memory-limit 128MiB`)
+
+The same Peak RSS limit applies to the row exports, which must contain exactly one row per changed key; dirty-key export fails the gate above 6x the plain diff's wall time.
+
+| Scale | Mode | Peak RSS | Wall time | x plain diff |
+| :--- | :--- | :---: | :---: | :---: |
+| `2.45m` (in-memory) | `diff` | `111.50 MiB` | `0.70 s` | `1.0` |
+| `2.45m` (in-memory) | `--write-dirty-keys` | `120.64 MiB` | `0.95 s` | `1.4` |
+| `2.45m` (in-memory) | `--write-diff` | `120.27 MiB` | `1.14 s` | `1.6` |
+| `2.6m` (spill) | `diff` | `62.89 MiB` | `0.56 s` | `1.0` |
+| `2.6m` (spill) | `--write-dirty-keys` | `70.02 MiB` | `0.81 s` | `1.4` |
+| `2.6m` (spill) | `--write-diff` | `67.94 MiB` | `1.02 s` | `1.8` |
+| `10m` (L2 spill) | `diff` | `70.00 MiB` | `1.80 s` | `1.0` |
+| `10m` (L2 spill) | `--write-dirty-keys` | `79.38 MiB` | `2.79 s` | `1.6` |
+| `10m` (L2 spill) | `--write-diff` | `80.30 MiB` | `3.64 s` | `2.0` |
 
 ## Competitor comparison (`1M x 15` and `10M x 15`, 5 runs)
 
 | Scale | Engine | Median wall time (`min..max`) | Peak RSS (5-run range) | Status |
 | :--- | :--- | :---: | :---: | :---: |
-| `1m` | `lakediff` (`--memory-limit 128MiB`) | `0.226 s` (`0.225..0.227 s`) | `92.97 MiB` (`89.59..92.97`) | `PASS` |
-| `1m` | `duckdb` (`128MB`, `4T`) | `0.235 s` (`0.225..0.248 s`) | `208.70 MiB` | `PASS` |
-| `1m` | `duckdb` (default) | `0.086 s` (`0.083..0.088 s`) | `345.11 MiB` | `PASS` |
-| `1m` | `pyarrow` | `0.218 s` (`0.214..0.254 s`) | `908.06 MiB` | `PASS` |
-| `10m` | `lakediff` (`--memory-limit 128MiB`) | `1.488 s` (`1.475..1.511 s`) | `90.72 MiB` (`87.34..90.72`) | `PASS` |
-| `10m` | `duckdb` (`128MB`, `4T`) | `OOM / FAIL (exit 1)` | `236.41 MiB` | `FAIL` |
-| `10m` | `duckdb` (default) | `0.381 s` (`0.373..0.386 s`) | `2,777.42 MiB` | `PASS` |
-| `10m` | `pyarrow` | `1.315 s` (`1.302..1.318 s`) | `9,294.30 MiB` | `PASS` |
+| `1m` | `lakediff` (`--memory-limit 128MiB`) | `0.234 s` (`0.234..0.234 s`) | `71.81 MiB` (`70.56..71.81`) | `PASS` |
+| `1m` | `duckdb` (`128MB`, `4T`) | `0.223 s` (`0.218..0.228 s`) | `209.19 MiB` | `PASS` |
+| `1m` | `duckdb` (default) | `0.078 s` (`0.077..0.079 s`) | `343.33 MiB` | `PASS` |
+| `1m` | `pyarrow` | `0.196 s` (`0.194..0.198 s`) | `904.36 MiB` | `PASS` |
+| `10m` | `lakediff` (`--memory-limit 128MiB`) | `1.808 s` (`1.794..1.821 s`) | `70.34 MiB` (`66.61..70.34`) | `PASS` |
+| `10m` | `duckdb` (`128MB`, `4T`) | `OOM / FAIL (exit 1)` | `229.12 MiB` | `FAIL` |
+| `10m` | `duckdb` (default) | `0.346 s` (`0.342..0.346 s`) | `2,753.52 MiB` | `PASS` |
+| `10m` | `pyarrow` | `1.163 s` (`1.146..1.170 s`) | `9,652.80 MiB` | `PASS` |
 
 ## Honest tradeoffs
 
-- When multi-gigabyte RAM is available, default DuckDB completes `10M x 15` faster (`0.381 s` median at `2.71 GiB` vs `1.488 s` median at `87.34..90.72 MiB` for `lakediff` under `128MiB`).
-- When memory is capped at `128 MiB` (typical small CI runners), DuckDB fails with an out-of-memory error at `10M` rows (`236.41 MiB` Peak RSS, exit `1`), while `lakediff` finishes all `10M` rows at `90.72 MiB` Peak RSS and scales to `100M x 15` rows (`+500,000 / -500,000 / ~1,000,000`) in `20.88..21.02 s` at `107.97..109.34 MiB` Peak RSS (`attribution_mode: "sampled"` default vs exact full SQL aggregation in DuckDB).
+- When multi-gigabyte RAM is available, default DuckDB completes `10M x 15` faster (`0.346 s` median at `2.69 GiB` vs `1.808 s` median at `66.61..70.34 MiB` for `lakediff` under `128MiB`). At `128 MiB` lakediff caps itself at 2 concurrent Parquet readers: 4 readers were ~20% faster on a quiet machine but fragmented the allocator under CPU load and pushed Peak RSS past the limit.
+- When memory is capped at `128 MiB` (typical small CI runners), DuckDB fails with an out-of-memory error at `10M` rows (`229.12 MiB` Peak RSS, exit `1`), while `lakediff` finishes all `10M` rows at `70.34 MiB` Peak RSS and scales to `100M x 15` rows (`+500,000 / -500,000 / ~1,000,000`) in `20.88..21.02 s` at `107.97..109.34 MiB` Peak RSS (`attribution_mode: "sampled"` default vs exact full SQL aggregation in DuckDB).
 - These runs use synthetic 15-column uniform-key tables on one macOS Apple M5 Pro host rather than skewed multi-TB production lakehouse tables. For single Parquet pages containing huge text blobs (`> 80 MiB` page in `parquet-rs`), `parquet-rs` materializes the full page during decode before `lakediff` can filter it, so Peak RSS floors near that page size.
