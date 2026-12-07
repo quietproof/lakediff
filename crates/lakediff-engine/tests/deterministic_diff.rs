@@ -2,7 +2,7 @@
 //! merge happens to schedule its buckets across workers.
 #![allow(clippy::unwrap_used)]
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -77,27 +77,45 @@ fn write_fixture(dir: &Path) -> (String, String) {
     )
 }
 
-fn opts(force_spill: bool) -> DiffOptions {
-    // 512 MiB with `force_spill` takes the parallel bucket pool with several workers.
-    let mut o = DiffOptions::with_budget(Arc::new(MemoryBudget::new(512 * 1024 * 1024)));
+/// `force_spill` at 512 MiB takes the parallel bucket pool with several workers; at 128 MiB
+/// with at most two.
+fn opts(memory_mib: usize, force_spill: bool) -> DiffOptions {
+    let mut o = DiffOptions::with_budget(Arc::new(MemoryBudget::new(memory_mib * 1024 * 1024)));
     o.key_columns = vec!["id".to_owned()];
     o.force_spill = force_spill;
     o
 }
 
+/// The in-memory run, then `RUNS` spilled multi-worker runs, then a spilled run at a smaller
+/// memory limit.
+fn configs() -> Vec<(usize, bool)> {
+    let mut configs = vec![(512, false)];
+    configs.extend(std::iter::repeat_n((512, true), RUNS));
+    configs.push((128, true));
+    configs
+}
+
 async fn run(left: &str, right: &str, o: &DiffOptions) -> DiffReport {
     let l = open_source(left).await.unwrap();
     let r = open_source(right).await.unwrap();
-    tier2_diff(Some(l.as_ref()), r.as_ref(), o).await.unwrap()
+    let rep = tier2_diff(Some(l.as_ref()), r.as_ref(), o).await.unwrap();
+    assert_eq!(rep.spill_triggered, o.force_spill);
+    rep
 }
 
-fn sampled_view(rep: &DiffReport) -> String {
-    serde_json::to_string(&(
-        &rep.samples,
-        &rep.column_attribution_details,
-        &rep.transition_matrix,
-    ))
-    .unwrap()
+/// The report minus the fields that describe how the diff ran (memory limit, spill path).
+fn findings(rep: &DiffReport) -> String {
+    let mut v = serde_json::to_value(rep).unwrap();
+    let obj = v.as_object_mut().unwrap();
+    for field in [
+        "memory_limit_resolved_bytes",
+        "memory_limit_source",
+        "spill_triggered",
+        "l2_spill_triggered",
+    ] {
+        assert!(obj.remove(field).is_some(), "{field}");
+    }
+    v.to_string()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -105,28 +123,57 @@ async fn spilled_diff_report_is_identical_across_runs_and_matches_in_memory() {
     let dir = tempfile::tempdir().unwrap();
     let (left, right) = write_fixture(dir.path());
 
-    let in_memory = run(&left, &right, &opts(false)).await;
-    assert!(!in_memory.spill_triggered);
+    let mut reports = Vec::new();
+    for (memory_mib, force_spill) in configs() {
+        reports.push(run(&left, &right, &opts(memory_mib, force_spill)).await);
+    }
+    let in_memory = &reports[0];
     assert!(in_memory.modified > 4096, "attribution must be sampled");
     assert!(in_memory.added > 20 && in_memory.removed > 20);
+    assert!(!in_memory.samples.is_empty() && !in_memory.transition_matrix.is_empty());
 
-    let mut reports = Vec::new();
-    for _ in 0..RUNS {
-        let rep = run(&left, &right, &opts(true)).await;
-        assert!(rep.spill_triggered);
-        reports.push(rep);
-    }
-    let first = serde_json::to_string(&reports[0]).unwrap();
-    for (i, rep) in reports.iter().enumerate() {
+    let spilled = serde_json::to_string(&reports[1]).unwrap();
+    for (i, rep) in reports.iter().enumerate().skip(1).take(RUNS) {
         assert_eq!(
             serde_json::to_string(rep).unwrap(),
-            first,
+            spilled,
             "spilled run {i}"
         );
     }
-    assert_eq!(
-        (in_memory.added, in_memory.removed, in_memory.modified),
-        (reports[0].added, reports[0].removed, reports[0].modified)
-    );
-    assert_eq!(sampled_view(&reports[0]), sampled_view(&in_memory));
+    for (i, rep) in reports.iter().enumerate() {
+        assert_eq!(findings(rep), findings(in_memory), "run {i} vs in-memory");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spilled_exports_are_byte_identical_across_runs_and_memory_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (left, right) = write_fixture(dir.path());
+    let out = dir.path().join("out");
+    fs::create_dir_all(&out).unwrap();
+    let outputs = ["dirty.ndjson", "diff.parquet", "triage.ndjson"];
+
+    let mut first: Option<Vec<Vec<u8>>> = None;
+    for (i, (memory_mib, force_spill)) in configs().into_iter().enumerate() {
+        let mut o = opts(memory_mib, force_spill);
+        o.write_dirty_keys = Some(out.join(outputs[0]));
+        o.write_diff = Some(out.join(outputs[1]));
+        o.write_triage_pack = Some(out.join(outputs[2]));
+        let rep = run(&left, &right, &o).await;
+        assert!(rep.dirty_key_count.unwrap_or(0) > 10_000);
+        assert!(rep.triage_pack_rows > 0);
+        let mut this: Vec<Vec<u8>> = outputs
+            .iter()
+            .map(|name| fs::read(out.join(name)).unwrap())
+            .collect();
+        this.push(findings(&rep).into_bytes());
+        let first = first.get_or_insert_with(|| this.clone());
+        for (name, (a, b)) in outputs
+            .iter()
+            .chain(&["report"])
+            .zip(first.iter().zip(&this))
+        {
+            assert!(a == b, "{name} of run {i} differs from the in-memory run");
+        }
+    }
 }

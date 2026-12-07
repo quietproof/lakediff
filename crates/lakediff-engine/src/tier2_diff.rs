@@ -35,8 +35,7 @@ use lakediff_core::shapley::{
 use lakediff_core::snap::{SnapBucketIter, SnapReader, SnapRecord};
 use lakediff_core::spill::{
     ExternalSortedRunWriter, InFlightRecord, KWayLoserTreeMerger, NUM_BUCKETS, RecordSpillReader,
-    RecordSpillWriter, RowLoc, SequentialFrameLog, SequentialFrameReader, SpillRecord,
-    SpillableLocQueue, max_in_mem_rows,
+    RecordSpillWriter, RowLoc, SpillRecord, SpillableLocQueue, max_in_mem_rows,
 };
 use lakediff_core::vector_drift::{
     VectorEncoding, VectorPairMetrics, VectorRowError, VectorSpec, decode_vector_row,
@@ -446,73 +445,107 @@ fn decode_removed_row(b: &[u8; 32]) -> ExportRemovedRow {
     ExportRemovedRow { loc, pk_hash }
 }
 
-/// Spillable fixed-width sequence storing up to `MAX_IN_MEM_ATTR_PAIRS` items in RAM before
-/// spilling framed blocks to a temporary [`SequentialFrameLog`].
+/// Raw bytes of one [`SpillableSeq`] item in an on-disk sorted run; the sequence's comparator
+/// orders them.
+#[derive(Clone, Copy)]
+struct SeqBytes<const N: usize>([u8; N]);
+
+impl<const N: usize> SpillRecord<N> for SeqBytes<N> {
+    fn bucket(&self) -> usize {
+        0
+    }
+
+    fn sort_key(&self) -> u128 {
+        0
+    }
+
+    fn to_le_bytes(&self) -> [u8; N] {
+        self.0
+    }
+
+    fn from_le_bytes(bytes: &[u8; N]) -> Self {
+        Self(*bytes)
+    }
+}
+
+/// Spillable fixed-width sequence of rows that reads back in ascending `cmp` order (row
+/// location), so the rows come out in the same order however they were found: worker
+/// scheduling, worker count and the in-memory or spilled path do not change it. Holds up to
+/// `MAX_IN_MEM_ATTR_PAIRS` items in RAM, then writes them as a sorted run; runs are k-way
+/// merged on read.
 struct SpillableSeq<T: Copy, const N: usize> {
     in_mem: Vec<T>,
-    spill: Option<SequentialFrameLog>,
+    runs: Option<ExternalSortedRunWriter<N>>,
     encode: fn(T) -> [u8; N],
     decode: fn(&[u8; N]) -> T,
+    cmp: fn(&T, &T) -> Ordering,
 }
 
 impl<T: Copy, const N: usize> SpillableSeq<T, N> {
-    fn new(encode: fn(T) -> [u8; N], decode: fn(&[u8; N]) -> T) -> Self {
+    fn new(
+        encode: fn(T) -> [u8; N],
+        decode: fn(&[u8; N]) -> T,
+        cmp: fn(&T, &T) -> Ordering,
+    ) -> Self {
         Self {
             in_mem: Vec::new(),
-            spill: None,
+            runs: None,
             encode,
             decode,
+            cmp,
         }
     }
 
-    fn flush_to_log(
-        log: &mut SequentialFrameLog,
-        items: &mut Vec<T>,
-        encode: fn(T) -> [u8; N],
-    ) -> Result<()> {
-        if items.is_empty() {
+    fn write_run(&mut self) -> Result<()> {
+        if self.in_mem.is_empty() {
             return Ok(());
         }
-        let mut raw: Vec<[u8; N]> = Vec::with_capacity(ATTR_SPILL_FRAME_PAIRS);
-        for chunk in items.chunks(ATTR_SPILL_FRAME_PAIRS) {
-            raw.clear();
-            raw.extend(chunk.iter().copied().map(encode));
-            log.append_frame(raw.as_flattened())?;
-        }
-        items.clear();
+        self.in_mem.sort_unstable_by(self.cmp);
+        let run: Vec<SeqBytes<N>> = self
+            .in_mem
+            .iter()
+            .map(|&item| SeqBytes((self.encode)(item)))
+            .collect();
+        let writer = match self.runs.as_mut() {
+            Some(writer) => writer,
+            None => self.runs.insert(ExternalSortedRunWriter::new_temp(None)?),
+        };
+        writer.write_run(&run)?;
+        self.in_mem.clear();
         Ok(())
     }
 
     fn push(&mut self, item: T) -> Result<()> {
-        if let Some(log) = self.spill.as_mut() {
-            if self.in_mem.len() >= ATTR_SPILL_FRAME_PAIRS {
-                Self::flush_to_log(log, &mut self.in_mem, self.encode)?;
-            }
-        } else if self.in_mem.len() >= MAX_IN_MEM_ATTR_PAIRS {
-            let mut log = SequentialFrameLog::new_temp()?;
-            Self::flush_to_log(&mut log, &mut self.in_mem, self.encode)?;
-            self.in_mem = Vec::with_capacity(ATTR_SPILL_FRAME_PAIRS);
-            self.spill = Some(log);
+        if self.in_mem.len() >= MAX_IN_MEM_ATTR_PAIRS {
+            self.write_run()?;
         }
         self.in_mem.push(item);
         Ok(())
     }
 
     fn into_stream(mut self) -> Result<SeqStream<T, N>> {
-        if let Some(mut log) = self.spill.take() {
-            Self::flush_to_log(&mut log, &mut self.in_mem, self.encode)?;
-            self.in_mem = Vec::new();
-            Ok(SeqStream::Spilled {
-                reader: log.into_reader()?,
-                raw_buf: Vec::new(),
-                decode: self.decode,
-            })
-        } else {
-            Ok(SeqStream::InMemory {
+        if self.runs.is_none() {
+            self.in_mem.sort_unstable_by(self.cmp);
+            return Ok(SeqStream::InMemory {
                 items: std::mem::take(&mut self.in_mem),
                 cursor: 0,
-            })
+            });
         }
+        self.write_run()?;
+        let (decode, cmp) = (self.decode, self.cmp);
+        let Some(runs) = self.runs.take() else {
+            return Err(LakeDiffError::SpillCorrupt(
+                "sorted row sequence lost its runs".to_owned(),
+            ));
+        };
+        let merger = runs.finish_with_cmp(|a: &SeqBytes<N>, b: &SeqBytes<N>| {
+            cmp(&decode(&a.0), &decode(&b.0))
+        })?;
+        Ok(SeqStream::Sorted {
+            merger,
+            decode,
+            cmp,
+        })
     }
 }
 
@@ -521,10 +554,10 @@ enum SeqStream<T: Copy, const N: usize> {
         items: Vec<T>,
         cursor: usize,
     },
-    Spilled {
-        reader: SequentialFrameReader,
-        raw_buf: Vec<[u8; N]>,
+    Sorted {
+        merger: KWayLoserTreeMerger<N>,
         decode: fn(&[u8; N]) -> T,
+        cmp: fn(&T, &T) -> Ordering,
     },
 }
 
@@ -539,24 +572,48 @@ impl<T: Copy, const N: usize> SeqStream<T, N> {
                 if *cursor >= items.len() {
                     return Ok(false);
                 }
-                let end = (*cursor + max_items).min(items.len());
+                let end = cursor.saturating_add(max_items).min(items.len());
                 out.extend_from_slice(&items[*cursor..end]);
                 *cursor = end;
                 Ok(!out.is_empty())
             }
-            Self::Spilled {
-                reader,
-                raw_buf,
+            Self::Sorted {
+                merger,
                 decode,
+                cmp,
             } => {
-                if !reader.next_chunk::<N>(max_items, raw_buf)? {
-                    return Ok(false);
+                let (decode, cmp) = (*decode, *cmp);
+                while out.len() < max_items {
+                    let next = merger.pop_next_by(|a: &SeqBytes<N>, b: &SeqBytes<N>| {
+                        cmp(&decode(&a.0), &decode(&b.0))
+                    })?;
+                    let Some(SeqBytes(bytes)) = next else {
+                        break;
+                    };
+                    out.push(decode(&bytes));
                 }
-                out.extend(raw_buf.iter().map(decode));
                 Ok(!out.is_empty())
             }
         }
     }
+}
+
+/// Row orders for [`SpillableSeq`]: by location, then by every remaining field so equal
+/// locations cannot reorder.
+fn cmp_row_loc(a: &RowLoc, b: &RowLoc) -> Ordering {
+    a.cmp(b)
+}
+
+fn cmp_loc_pair(a: &(RowLoc, RowLoc), b: &(RowLoc, RowLoc)) -> Ordering {
+    a.cmp(b)
+}
+
+fn cmp_keyed_pair(a: &KeyedPair, b: &KeyedPair) -> Ordering {
+    (a.1, a.2, a.0).cmp(&(b.1, b.2, b.0))
+}
+
+fn cmp_removed_row(a: &ExportRemovedRow, b: &ExportRemovedRow) -> Ordering {
+    (a.loc, a.pk_hash).cmp(&(b.loc, b.pk_hash))
 }
 
 struct DiffAccumulator {
@@ -578,7 +635,7 @@ struct DiffAccumulator {
     against_snap: bool,
     /// Sampled attribution (`--attribution-samples`), used when `attribution_seq` is `None`.
     attribution_pairs: BottomK<KeyedPair>,
-    /// Every modified pair, in processing order (exact attribution, tolerance, exports).
+    /// Every modified pair (exact attribution, tolerance, exports).
     attribution_seq: Option<SpillableSeq<KeyedPair, 32>>,
     export_added: Option<SpillableSeq<RowLoc, 8>>,
     export_removed: Option<SpillableSeq<ExportRemovedRow, 32>>,
@@ -632,15 +689,16 @@ impl DiffAccumulator {
             against_snap: !live,
             attribution_pairs: BottomK::new(opts.attribution_samples),
             attribution_seq: capture_all_attr
-                .then(|| SpillableSeq::new(encode_keyed_pair, decode_keyed_pair)),
+                .then(|| SpillableSeq::new(encode_keyed_pair, decode_keyed_pair, cmp_keyed_pair)),
             export_added: write_diff_active
-                .then(|| SpillableSeq::new(encode_row_loc, decode_row_loc)),
-            export_removed: write_diff_active
-                .then(|| SpillableSeq::new(encode_removed_row, decode_removed_row)),
+                .then(|| SpillableSeq::new(encode_row_loc, decode_row_loc, cmp_row_loc)),
+            export_removed: write_diff_active.then(|| {
+                SpillableSeq::new(encode_removed_row, decode_removed_row, cmp_removed_row)
+            }),
             export_mod: (write_diff_active && live && !tolerance_active)
-                .then(|| SpillableSeq::new(encode_attr_pair, decode_attr_pair)),
+                .then(|| SpillableSeq::new(encode_attr_pair, decode_attr_pair, cmp_loc_pair)),
             export_mod_snap: (opts.write_dirty_keys.is_some() && !live)
-                .then(|| SpillableSeq::new(encode_row_loc, decode_row_loc)),
+                .then(|| SpillableSeq::new(encode_row_loc, decode_row_loc, cmp_row_loc)),
             triage_added_cands: BottomK::new(triage_limit),
             triage_removed_cands: BottomK::new(triage_limit),
         }
@@ -801,13 +859,13 @@ impl DiffAccumulator {
         Ok(())
     }
 
-    /// Modified pairs for attribution: every pair in processing order, or the sampled pairs in
-    /// ascending key order.
+    /// Modified pairs for attribution, every pair or the sampled ones, in location order.
     fn take_attribution_stream(&mut self) -> Result<SeqStream<KeyedPair, 32>> {
         if let Some(seq) = self.attribution_seq.take() {
             seq.into_stream()
         } else {
-            let items = self.attribution_pairs.sorted();
+            let mut items = self.attribution_pairs.sorted();
+            items.sort_unstable_by(cmp_keyed_pair);
             self.attribution_pairs = BottomK::new(0);
             Ok(SeqStream::InMemory { items, cursor: 0 })
         }
@@ -4777,7 +4835,7 @@ async fn evaluate_phase2_attribution_and_tolerance(
     let mut truly_modified_cands = BottomK::new(opts.sample_limit);
     let mut truly_modified_export_acc: Option<SpillableSeq<(RowLoc, RowLoc), 16>> =
         (tolerance_active && (opts.write_diff.is_some() || opts.write_dirty_keys.is_some()))
-            .then(|| SpillableSeq::new(encode_attr_pair, decode_attr_pair));
+            .then(|| SpillableSeq::new(encode_attr_pair, decode_attr_pair, cmp_loc_pair));
 
     let surviving_seg_cols: Vec<&SegmentColState> = seg_baseline
         .map(|sb| sb.cols.iter().filter(|c| !c.disabled).collect())
@@ -4806,9 +4864,6 @@ async fn evaluate_phase2_attribution_and_tolerance(
     };
 
     let mut attr_stream = acc.take_attribution_stream()?;
-    if use_one_col_attr && let SeqStream::InMemory { ref mut items, .. } = attr_stream {
-        items.sort_unstable_by_key(|&(_, l, _)| l);
-    }
     let mut keyed_chunk_buf: Vec<KeyedPair> = Vec::new();
     let mut pair_chunk_buf: Vec<(RowLoc, RowLoc)> = Vec::new();
 
