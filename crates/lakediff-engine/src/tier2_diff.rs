@@ -820,10 +820,18 @@ impl DiffAccumulator {
         Ok(())
     }
 
-    fn offer_removed_hash(&mut self, pk_hash: u128) -> Result<()> {
+    /// A removed `--against` snapshot row, known only by its key hash. `copy` numbers the
+    /// removed copies of one key (0, 1, ...) so each gets its own sample priority: identical
+    /// priorities would let one heavily duplicated key take every sample slot or none. Copy 0
+    /// mixes in zero location bits, the priority a unique key had before copies were numbered.
+    fn offer_removed_hash(&mut self, pk_hash: u128, copy: u32) -> Result<()> {
         self.removed = self.removed.saturating_add(1);
+        let copy_loc = RowLoc {
+            file_idx: 0,
+            row_offset: copy,
+        };
         self.removed_cands.offer(
-            row_priority(SAMPLE_PRIORITY, pk_hash, None, None),
+            row_priority(SAMPLE_PRIORITY, pk_hash, Some(copy_loc), None),
             (pk_hash, None),
         );
         if let Some(seq) = self.export_removed.as_mut() {
@@ -4225,6 +4233,12 @@ fn collect_snap_group(
     Ok(None)
 }
 
+fn snap_copy_ordinal(copy: usize) -> Result<u32> {
+    u32::try_from(copy).map_err(|_| {
+        LakeDiffError::InvalidContract("snapshot key has more than u32::MAX copies".to_owned())
+    })
+}
+
 fn process_snap_group(
     acc: &mut DiffAccumulator,
     pk_hash: u128,
@@ -4255,8 +4269,8 @@ fn process_snap_group(
     }
 
     if right_grp.is_empty() {
-        for _ in snap_grp {
-            acc.offer_removed_hash(pk_hash)?;
+        for copy in 0..snap_grp.len() {
+            acc.offer_removed_hash(pk_hash, snap_copy_ordinal(copy)?)?;
         }
         return Ok(());
     }
@@ -4289,8 +4303,8 @@ fn process_snap_group(
     for r in &unmatched_r[..paired] {
         acc.offer_modified(pk_hash, None, r.loc)?;
     }
-    for _ in 0..(unmatched_s - paired) {
-        acc.offer_removed_hash(pk_hash)?;
+    for copy in 0..(unmatched_s - paired) {
+        acc.offer_removed_hash(pk_hash, snap_copy_ordinal(copy)?)?;
     }
     for r in &unmatched_r[paired..] {
         acc.offer_added(pk_hash, r.loc)?;
@@ -14703,8 +14717,8 @@ mod sample_priority_tests {
             ..DiffOptions::default()
         };
         let mut acc = DiffAccumulator::new(&opts);
-        for _ in 0..3 {
-            acc.offer_removed_hash(7).unwrap();
+        for copy in 0..3 {
+            acc.offer_removed_hash(7, copy).unwrap();
         }
         let (_, removed, _) = select_samples_round_robin(opts.sample_limit, &acc);
         assert_eq!(removed.len(), 3);

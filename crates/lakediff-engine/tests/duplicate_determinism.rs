@@ -3,6 +3,7 @@
 //! byte when the same row is duplicated across files.
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::Path;
 use std::sync::Arc;
@@ -11,8 +12,8 @@ use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use lakediff_core::MemoryBudget;
 use lakediff_core::expect::DiffExpectation;
-use lakediff_engine::report::{DiffReport, OnDupPolicy};
-use lakediff_engine::{DiffOptions, tier2_diff};
+use lakediff_engine::report::{DiffReport, OnDupPolicy, SampleKind};
+use lakediff_engine::{DiffOptions, SnapshotOptions, tier2_diff, write_snapshot};
 use lakediff_source::open_source;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
@@ -338,6 +339,49 @@ async fn keyless_iblt_with_cross_file_duplicates_matches_the_spilled_diff() {
         reports.push(findings(&rep));
     }
     assert!(reports.iter().all(|r| *r == reports[0]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_removed_samples_are_not_flooded_by_one_duplicated_key() {
+    let dir = tempfile::tempdir().unwrap();
+    // 500 unique keys plus 20 keys with 25 copies each, all removed on the right.
+    let mut left_rows: Vec<Row> = (1..501).map(|i| row(i, "v", 0.0)).collect();
+    for k in 1000..1020 {
+        left_rows.extend((0..25).map(|_| row(k, "v", 0.0)));
+    }
+    let left = dir.path().join("left.parquet");
+    let right = dir.path().join("right.parquet");
+    let snap = dir.path().join("left.snap");
+    write_rows(&left, &left_rows);
+    write_rows(&right, &[row(999_999, "v", 0.0)]);
+
+    let left_src = open_source(left.to_str().unwrap()).await.unwrap();
+    let mut snap_opts = SnapshotOptions::new(&snap, Arc::new(MemoryBudget::default()));
+    snap_opts.key_columns = vec!["id".to_owned()];
+    write_snapshot(left_src.as_ref(), &snap_opts).await.unwrap();
+
+    let o = DiffOptions {
+        key_columns: vec!["id".to_owned()],
+        on_dup: OnDupPolicy::Warn,
+        against_snap: Some(snap),
+        ..DiffOptions::default()
+    };
+    let rep = run(None, right.to_str().unwrap(), &o).await;
+    assert_eq!(rep.removed, 1000);
+
+    let mut per_key: BTreeMap<&str, usize> = BTreeMap::new();
+    for s in rep.samples.iter().filter(|s| s.kind == SampleKind::Removed) {
+        *per_key.entry(s.key.as_str()).or_default() += 1;
+    }
+    let removed_samples: usize = per_key.values().sum();
+    assert!(removed_samples >= 10, "{removed_samples} removed samples");
+    // Half the removed rows are copies of the 20 duplicated keys, 25 each: a fair sample of
+    // ~10-20 rows takes at most a few copies of any one key.
+    let hottest = per_key.values().copied().max().unwrap();
+    assert!(
+        hottest <= 3,
+        "one key took {hottest} of {removed_samples} removed samples"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
