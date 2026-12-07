@@ -3562,20 +3562,48 @@ fn visit_dict_str<K: ArrowDictionaryKeyType>(
     let Some(dict) = array.as_any().downcast_ref::<DictionaryArray<K>>() else {
         return;
     };
-    let mut dict_vals: Vec<Option<String>> = Vec::with_capacity(dict.values().len());
-    visit_str_values_inner(dict.values().as_ref(), mode, &mut |v| {
+    let values = dict.values().as_ref();
+    // String dictionaries (the common case) are read in place; owning a copy of every value
+    // per batch made dictionary columns allocation-bound.
+    if let Some(v) = values.as_any().downcast_ref::<StringArray>() {
+        return emit_dict_keys(
+            dict,
+            |k| (k < v.len() && v.is_valid(k)).then(|| v.value(k)),
+            f,
+        );
+    }
+    if let Some(v) = values.as_any().downcast_ref::<LargeStringArray>() {
+        return emit_dict_keys(
+            dict,
+            |k| (k < v.len() && v.is_valid(k)).then(|| v.value(k)),
+            f,
+        );
+    }
+    if let Some(v) = values.as_any().downcast_ref::<StringViewArray>() {
+        return emit_dict_keys(
+            dict,
+            |k| (k < v.len() && v.is_valid(k)).then(|| v.value(k)),
+            f,
+        );
+    }
+    let mut dict_vals: Vec<Option<String>> = Vec::with_capacity(values.len());
+    visit_str_values_inner(values, mode, &mut |v| {
         dict_vals.push(v.map(Cow::into_owned));
     });
+    emit_dict_keys(dict, |k| dict_vals.get(k).and_then(|o| o.as_deref()), f);
+}
+
+fn emit_dict_keys<'v, K: ArrowDictionaryKeyType>(
+    dict: &DictionaryArray<K>,
+    lookup: impl Fn(usize) -> Option<&'v str>,
+    f: &mut dyn FnMut(Option<Cow<'_, str>>),
+) {
     let keys = dict.keys();
     for i in 0..dict.len() {
         if dict.is_null(i) {
             f(None);
         } else {
-            let k = keys.value(i).as_usize();
-            match dict_vals.get(k).and_then(|o| o.as_deref()) {
-                Some(s) => f(Some(Cow::Borrowed(s))),
-                None => f(None),
-            }
+            f(lookup(keys.value(i).as_usize()).map(Cow::Borrowed));
         }
     }
 }
@@ -3588,29 +3616,30 @@ fn visit_ree_str<R: RunEndIndexType>(
     let Some(run) = array.as_any().downcast_ref::<RunArray<R>>() else {
         return;
     };
-    let mut run_vals: Vec<Option<String>> = Vec::with_capacity(run.values().len());
-    visit_str_values_inner(run.values().as_ref(), mode, &mut |v| {
-        run_vals.push(v.map(Cow::into_owned));
-    });
+    // Logical row span of each run inside this array's window.
     let run_ends = run.run_ends();
     let logical_offset = run_ends.offset();
     let logical_end = logical_offset + run_ends.len();
+    let mut spans: Vec<usize> = Vec::with_capacity(run.values().len());
     let mut prev_end = 0usize;
-    for (r, &re) in run_ends.values().iter().enumerate() {
+    for &re in run_ends.values() {
         let re_usize = re.as_usize();
-        if re_usize > logical_offset && prev_end < logical_end {
-            let start = prev_end.max(logical_offset);
-            let end = re_usize.min(logical_end);
-            let val = run_vals.get(r).and_then(|o| o.as_deref());
-            for _ in start..end {
-                f(val.map(Cow::Borrowed));
-            }
-        }
+        let start = prev_end.max(logical_offset);
+        let end = re_usize.min(logical_end);
+        spans.push(end.saturating_sub(start));
         prev_end = re_usize;
         if prev_end >= logical_end {
             break;
         }
     }
+    // Each run's value is visited once (borrowed where possible) and repeated over its rows.
+    let mut r = 0usize;
+    visit_str_values_inner(run.values().as_ref(), mode, &mut |v| {
+        for _ in 0..spans.get(r).copied().unwrap_or(0) {
+            f(v.clone());
+        }
+        r += 1;
+    });
 }
 
 #[cfg(test)]
@@ -3625,6 +3654,70 @@ mod tests {
     use parquet::arrow::ArrowWriter;
 
     use super::*;
+
+    fn visited(array: &dyn Array, mode: CellText) -> Vec<Option<String>> {
+        let mut out = Vec::new();
+        visit_str_values(array, mode, |v| out.push(v.map(Cow::into_owned)));
+        out
+    }
+
+    #[test]
+    fn dictionary_and_run_end_strings_visit_like_plain_strings() {
+        let logical = [
+            Some("a"),
+            Some(" "),
+            None,
+            Some("a"),
+            Some("b"),
+            Some("b"),
+            None,
+        ];
+        let plain = StringArray::from(logical.to_vec());
+        let dict: DictionaryArray<Int32Type> = logical.iter().copied().collect();
+        // Run ends 2,3,4,6,7 over values [a, " ", null, a, b, null] -> a," ",null,a,b,b,null.
+        let ree = RunArray::<Int16Type>::try_new(
+            &arrow_array::Int16Array::from(vec![1, 2, 3, 4, 6, 7]),
+            &StringArray::from(vec![Some("a"), Some(" "), None, Some("a"), Some("b"), None]),
+        )
+        .unwrap();
+        // A valid key may point at a null dictionary value: still a null cell.
+        let null_valued_dict = DictionaryArray::<Int32Type>::try_new(
+            arrow_array::Int32Array::from(vec![
+                Some(0),
+                Some(1),
+                None,
+                Some(0),
+                Some(2),
+                Some(2),
+                Some(1),
+            ]),
+            Arc::new(StringArray::from(vec![Some("a"), None, Some("b")])),
+        )
+        .unwrap();
+        let null_valued_want: Vec<Option<String>> =
+            [Some("a"), None, None, Some("a"), Some("b"), Some("b"), None]
+                .iter()
+                .map(|v| v.map(str::to_owned))
+                .collect();
+        // Non-string dictionary values take the owned path.
+        let int_dict = DictionaryArray::<Int32Type>::try_new(
+            arrow_array::Int32Array::from(vec![Some(1), None, Some(0)]),
+            Arc::new(Int64Array::from(vec![7, 8])),
+        )
+        .unwrap();
+        for mode in [CellText::Exact, CellText::Compact] {
+            let want = visited(&plain, mode);
+            assert_eq!(visited(&dict, mode), want);
+            assert_eq!(visited(&ree, mode), want);
+            // A sliced run-end array visits only its window.
+            assert_eq!(visited(&ree.slice(2, 4), mode), want[2..6].to_vec());
+            assert_eq!(visited(&null_valued_dict, mode), null_valued_want);
+            assert_eq!(
+                visited(&int_dict, mode),
+                vec![Some("8".to_owned()), None, Some("7".to_owned())]
+            );
+        }
+    }
 
     fn write_parquet(path: &Path, batch: &RecordBatch) {
         let file = File::create(path).unwrap();
