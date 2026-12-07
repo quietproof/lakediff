@@ -996,8 +996,12 @@ impl LocalParquetSource {
                 effective_readers = 1;
             }
 
+            // At <= 128 MiB, at most 2 concurrent readers. Four readers churning Arrow/Parquet
+            // buffers across cores fragment the system allocator under CPU load (vmmap: 52 MiB live
+            // vs 113 MiB dirty), pushing peak RSS past the limit; 2 readers cut 10M x 15 peak RSS by
+            // ~28 MiB at ~+25% wall time. Budgets above 128 MiB keep full reader parallelism.
             let total_active_rgs: usize = file_plans.iter().map(|p| p.active_rgs.len()).sum();
-            if total_active_rgs >= 128 && opts.budget.total_bytes() <= 128 * 1024 * 1024 {
+            if opts.budget.total_bytes() <= 128 * 1024 * 1024 {
                 effective_readers = effective_readers.min(2);
             }
             let eff_scan_limit =
