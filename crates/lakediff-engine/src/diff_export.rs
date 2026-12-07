@@ -165,6 +165,12 @@ impl DiffParquetWriter {
         })
     }
 
+    /// Rows hydrated per request.
+    #[must_use]
+    pub fn chunk_size(&self) -> usize {
+        self.chunk_size
+    }
+
     /// Return the resolved output Parquet Arrow schema.
     #[must_use]
     pub fn schema(&self) -> &SchemaRef {

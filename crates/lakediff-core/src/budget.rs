@@ -89,6 +89,11 @@ impl Drop for StateBudgetGuard {
     }
 }
 
+/// Upper bound on rows per hydration request. Measured knee (10M x 15 fixture and a real 43M-row
+/// pair): 16k-row requests make dirty-key export ~10x faster than 1k-row ones for a few MiB of
+/// RSS; 64k-row requests add only ~1.2x more speed for 2-3x the extra memory.
+const MAX_HYDRATION_CHUNK_ROWS: usize = 16_384;
+
 /// 3-pool memory budget (`ScanPool` 25%, `StatePool` 62.5%, `Headroom` 12.5%).
 #[derive(Debug)]
 pub struct MemoryBudget {
@@ -209,15 +214,21 @@ impl MemoryBudget {
         target.clamp(1, max_batch)
     }
 
-    /// Compute budget-driven row chunk size for Phase-2 sample hydration and attribution.
+    /// Rows per hydration request (exports, Phase-2 attribution, samples): 1/16 of the scan budget,
+    /// at most [`MAX_HYDRATION_CHUNK_ROWS`].
+    ///
+    /// Each request decodes every row group its rows touch, so for scattered rows the total decode
+    /// work is roughly `requests x row groups`. The former 1,024-row cap and 64 B/column floor made
+    /// `--write-dirty-keys` 37x and `--write-diff` 54x slower than the diff itself.
     #[must_use]
     pub fn adaptive_hydration_chunk_size(
         &self,
         est_row_bytes: usize,
         projected_cols: usize,
     ) -> usize {
-        let eff_row_bytes = est_row_bytes.max(projected_cols.saturating_mul(64)).max(1);
-        let budgeted = (self.scan_limit / 16 / eff_row_bytes).clamp(8, 1024);
+        // 16 B/column covers Arrow offsets + validity when the Parquet estimate is tiny.
+        let eff_row_bytes = est_row_bytes.max(projected_cols.saturating_mul(16)).max(1);
+        let budgeted = (self.scan_limit / 16 / eff_row_bytes).clamp(8, MAX_HYDRATION_CHUNK_ROWS);
         if est_row_bytes >= 4096 {
             budgeted.min(64)
         } else {
@@ -924,7 +935,8 @@ mod tests {
         assert_eq!(b1.path_b_reserve_bytes(), (640 * 1024) / 16);
         assert_eq!(b1.path_b_floor_rows(), ((640 * 1024) / 16) / 32);
 
-        assert_eq!(b128.adaptive_hydration_chunk_size(128, 1), 1024);
+        // 32 MiB scan / 16 / 128 B per row.
+        assert_eq!(b128.adaptive_hydration_chunk_size(128, 1), 16_384);
         assert_eq!(b128.adaptive_hydration_chunk_size(4096, 1), 64);
         assert!(b128.adaptive_hydration_chunk_size(2800, 64) < 1024);
 

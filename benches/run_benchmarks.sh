@@ -91,21 +91,24 @@ print(f"{med:.3f} s ({lo:.3f}..{hi:.3f} s)")
 ' "$hf_json"
 }
 
+# Usage: measure_lakediff_rss SCALE LEFT RIGHT MANIFEST EXPECTED_SPILL [LABEL [EXTRA_ARGS...]]
 measure_lakediff_rss() {
 	local scale="$1"
 	local left_dir="$2"
 	local right_dir="$3"
 	local manifest="$4"
 	local expected_spill="$5"
+	local label="${6:-diff}"
+	shift 6 2>/dev/null || shift $#
 
-	local time_log="${SCRATCH_DIR}/time_${scale}.log"
-	local json_out="${SCRATCH_DIR}/report_${scale}.json"
+	local time_log="${SCRATCH_DIR}/time_${scale}_${label}.log"
+	local json_out="${SCRATCH_DIR}/report_${scale}_${label}.json"
 	local rc=0
 	local rss_bytes=0
 
 	measure_cmd_rss rss_bytes "$time_log" \
 		"$BIN" diff "$left_dir" "$right_dir" \
-		--key id --memory-limit 128MiB --format json \
+		--key id --memory-limit 128MiB --format json "$@" \
 		>"$json_out" || rc=$?
 
 	if [[ "$rc" -ne 0 && "$rc" -ne 1 ]]; then
@@ -152,11 +155,20 @@ for r_key, m_key in [
         raise SystemExit(
             f"ERROR: scale {scale} {r_key}={report.get(r_key)} != manifest {m_key}={manifest.get(m_key)}"
         )
+
+# Exports must contain exactly one row per changed key (no silent drop or duplication).
+changed = sum(manifest[k] for k in ("expected_added", "expected_removed", "expected_modified"))
+for r_key in ("dirty_key_count", "exported_diff_rows"):
+    got = report.get(r_key)
+    if got not in (None, 0) and got != changed:
+        raise SystemExit(f"ERROR: scale {scale} {r_key}={got} != changed rows {changed}")
 ' "$json_out" "$manifest" "$expected_spill" "$scale"
 
 	local l2_flag
 	l2_flag="$(python3 -c 'import json, sys; print(str(bool(json.load(open(sys.argv[1], encoding="utf-8"))["l2_spill_triggered"])).lower())' "$json_out")"
-	printf '%s|%s|%s\n' "$rss_bytes" "$rss_mib" "$l2_flag"
+	local wall_s
+	wall_s="$(awk '/ real / { print $1; exit } /Elapsed \(wall clock\)/ { n = split($NF, t, ":"); s = 0; for (i = 1; i <= n; i++) s = s * 60 + t[i]; print s; exit }' "$time_log")"
+	printf '%s|%s|%s|%s\n' "$rss_bytes" "$rss_mib" "$l2_flag" "${wall_s:-?}"
 }
 
 write_duckdb_sql() {
@@ -326,9 +338,38 @@ for scale in "${ALL_SCALES[@]}"; do
 	fi
 
 	result="$(measure_lakediff_rss "$scale" "$left_dir" "$right_dir" "$manifest" "$expected_spill")"
-	IFS='|' read -r rss_bytes rss_mib l2_flag <<<"$result"
+	IFS='|' read -r rss_bytes rss_mib l2_flag _ <<<"$result"
 	printf '%-8s %-14s %-12s %-10s %-10s %-8s\n' \
 		"$scale" "$rss_bytes" "${rss_mib} MiB" "$expected_spill" "$l2_flag" "PASS"
+done
+
+echo ""
+echo "==> [3b/4] Export gate: same Peak RSS limit, exact row counts, time vs the plain diff"
+printf '%-8s %-12s %-12s %-10s %-10s %-8s\n' "Scale" "Mode" "Peak RSS" "Wall (s)" "x diff" "Status"
+# 2.45m is the largest in-memory (no spill) diff: exports there run on top of the full diff state.
+for scale in 2.45m 2.6m 10m; do
+	scale_dir="${FIXTURES_DIR}/${scale}"
+	spill="true"
+	[[ "$scale" == "2.45m" ]] && spill="false"
+	base="$(measure_lakediff_rss "$scale" "${scale_dir}/left" "${scale_dir}/right" "${scale_dir}/manifest.json" "$spill" diff)"
+	IFS='|' read -r _ base_mib _ base_wall <<<"$base"
+	printf '%-8s %-12s %-12s %-10s %-10s %-8s\n' "$scale" "diff" "${base_mib} MiB" "$base_wall" "1.0" "PASS"
+	for mode in dirty-keys write-diff; do
+		out="${SCRATCH_DIR}/export_${scale}_${mode}.parquet"
+		rm -f "$out"
+		flag="--write-dirty-keys"
+		[[ "$mode" == "write-diff" ]] && flag="--write-diff"
+		res="$(measure_lakediff_rss "$scale" "${scale_dir}/left" "${scale_dir}/right" "${scale_dir}/manifest.json" "$spill" "$mode" "$flag" "$out")"
+		IFS='|' read -r _ mib _ wall <<<"$res"
+		ratio="$(awk -v a="$wall" -v b="$base_wall" 'BEGIN { printf "%.1f", a / b }')"
+		# Dirty keys hydrate narrow rows: a ratio far above ~3x means hydration regressed to
+		# per-chunk full re-decodes (v0.7.1 was 37x at 10m).
+		if [[ "$mode" == "dirty-keys" ]] && awk -v r="$ratio" 'BEGIN { exit !(r > 6) }'; then
+			echo "FAIL: scale ${scale} dirty-key export took ${ratio}x the plain diff (limit 6x)" >&2
+			exit 1
+		fi
+		printf '%-8s %-12s %-12s %-10s %-10s %-8s\n' "$scale" "$mode" "${mib} MiB" "$wall" "$ratio" "PASS"
+	done
 done
 
 echo ""

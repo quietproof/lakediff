@@ -187,6 +187,12 @@ impl DirtyKeysWriter {
         })
     }
 
+    /// Rows hydrated per request.
+    #[must_use]
+    pub fn chunk_size(&self) -> usize {
+        self.chunk_size
+    }
+
     /// Stream `added` keys hydrated from `right`.
     pub async fn write_added_chunk(
         &mut self,

@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- **Perf:** row hydration for exports is sized by the memory budget (up to 16,384 rows per request) instead of a fixed 1,024-row cap and a 64 B/column floor. Each request decodes every row group its rows touch, so the old cap re-read most of a file per 1,024 scattered rows. Measured (median of 3, interleaved with v0.7.1, same output): `--write-dirty-keys` 68.0 s -> 6.7 s on the 10M x 15 benchmark and 36.1 s -> 8.5 s on a real 43M-row pair (3.1M dirty keys, 175 MiB at `--memory-limit 256MiB`); `--write-diff` 100 s -> 14.4 s. The benchmark gate now also runs both exports at 2.45M (largest in-memory diff), 2.6M and 10M rows under the same 128 MiB Peak-RSS limit, checks one exported row per changed key, and fails if dirty-key export takes more than 6x the plain diff.
+
 ## 0.7.1
 
 Safety and fail-closed release after an adversarial review of 0.7.0. Fixes data-loss paths where an output flag could delete or truncate an input, rules and readers that could report clean on data they could not see, and gates releases on the full CI suite. Behaviour changes are marked below; no CLI flags, TOML keys or JSON fields were removed.

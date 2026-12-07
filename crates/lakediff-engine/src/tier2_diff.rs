@@ -909,10 +909,15 @@ async fn stream_exports(
         )?),
         None => None,
     };
-    let projected_cols = plan.key_columns.len() + plan.value_columns.len();
-    let stream_chunk = budget
-        .adaptive_hydration_chunk_size(est_row_bytes, projected_cols)
-        .max(1);
+    // Locations cost 8-16 B each; read as many as the largest writer hydrates per request (each
+    // writer re-chunks to its own size), so the narrow dirty-key writer is not throttled to the
+    // full-row diff writer's request size.
+    let stream_chunk = diff_writer
+        .iter()
+        .map(DiffParquetWriter::chunk_size)
+        .chain(dirty_writer.iter().map(DirtyKeysWriter::chunk_size))
+        .max()
+        .unwrap_or(1);
 
     if let Some(mut stream) = streams.added {
         let mut buf = Vec::new();
