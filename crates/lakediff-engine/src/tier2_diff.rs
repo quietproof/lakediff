@@ -17,7 +17,7 @@ use arrow_array::{
 use arrow_buffer::{ArrowNativeType, i256};
 use arrow_schema::{DataType, Field, Schema};
 use lakediff_core::canonical::is_variant_field;
-use lakediff_core::drift::WelfordState;
+use lakediff_core::drift::{ExactFloatSum, WelfordState};
 use lakediff_core::expect::DiffExpectation;
 use lakediff_core::hasher::{
     ColumnHashSpec, ColumnInput, ColumnarHasher, CompiledHashPlan, DefaultScalar, mix128,
@@ -78,7 +78,8 @@ pub const IN_MEM_FIXED_OVERHEAD_BYTES: usize = 4 * 1024 * 1024;
 /// Default L1 bucket byte threshold above which L2 `[112..120]` sub-partitioning engages.
 pub const DEFAULT_L2_THRESHOLD_BYTES: usize = 2 * 1024 * 1024;
 
-const MAX_IN_MEM_ATTR_PAIRS: usize = 65_536;
+/// Floor on the items a [`SpillableSeq`] buffers before writing a sorted run.
+const MIN_IN_MEM_SEQ_ITEMS: usize = 1024;
 const ATTR_SPILL_FRAME_PAIRS: usize = 4096;
 const SPILL_MIN_RESERVE: usize = NUM_BUCKETS * InFlightRecord::BYTE_LEN;
 const MAX_TRANSITIONS_PER_COL: usize = 256;
@@ -470,11 +471,16 @@ impl<const N: usize> SpillRecord<N> for SeqBytes<N> {
 
 /// Spillable fixed-width sequence of rows that reads back in ascending `cmp` order (row
 /// location), so the rows come out in the same order however they were found: worker
-/// scheduling, worker count and the in-memory or spilled path do not change it. Holds up to
-/// `MAX_IN_MEM_ATTR_PAIRS` encoded items in RAM, then sorts them in place into an on-disk run;
-/// runs are k-way merged on read.
+/// scheduling, worker count and the in-memory or spilled path do not change it. Buffers encoded
+/// items in RAM reserved from the state pool, up to `state_limit / 16` shared across the
+/// possible workers, then sorts them into an on-disk run; runs are k-way merged on read.
 struct SpillableSeq<T: Copy, const N: usize> {
     in_mem: Vec<SeqBytes<N>>,
+    /// `in_mem` items whose bytes `reservation` holds.
+    reserved_items: usize,
+    max_in_mem: usize,
+    reservation: StateBudgetGuard,
+    budget: Arc<MemoryBudget>,
     runs: Option<ExternalSortedRunWriter<N>>,
     encode: fn(T) -> [u8; N],
     decode: fn(&[u8; N]) -> T,
@@ -483,17 +489,50 @@ struct SpillableSeq<T: Copy, const N: usize> {
 
 impl<T: Copy, const N: usize> SpillableSeq<T, N> {
     fn new(
+        budget: &Arc<MemoryBudget>,
         encode: fn(T) -> [u8; N],
         decode: fn(&[u8; N]) -> T,
         cmp: fn(&T, &T) -> Ordering,
     ) -> Self {
+        let workers = budget.max_local_readers().max(1);
         Self {
             in_mem: Vec::new(),
+            reserved_items: 0,
+            max_in_mem: (budget.state_limit() / 16 / workers / N).max(MIN_IN_MEM_SEQ_ITEMS),
+            reservation: StateBudgetGuard::new(Arc::clone(budget)),
+            budget: Arc::clone(budget),
             runs: None,
             encode,
             decode,
             cmp,
         }
+    }
+
+    /// Makes room for one more item: grows the reserved buffer, or else writes it out as a run.
+    fn make_room(&mut self) -> Result<()> {
+        if self.reserved_items < self.max_in_mem {
+            let target = self
+                .reserved_items
+                .saturating_mul(2)
+                .clamp(MIN_IN_MEM_SEQ_ITEMS, self.max_in_mem);
+            let extra = target - self.reserved_items;
+            if self.reservation.try_reserve(extra.saturating_mul(N)) {
+                self.in_mem
+                    .try_reserve_exact(target - self.in_mem.len())
+                    .map_err(|e| {
+                        LakeDiffError::BudgetExceeded(format!("sorted row sequence buffer: {e}"))
+                    })?;
+                self.reserved_items = target;
+                return Ok(());
+            }
+        }
+        if self.in_mem.is_empty() {
+            return Err(LakeDiffError::BudgetExceeded(format!(
+                "insufficient StatePool budget to buffer {MIN_IN_MEM_SEQ_ITEMS} sorted rows ({} bytes)",
+                MIN_IN_MEM_SEQ_ITEMS.saturating_mul(N)
+            )));
+        }
+        self.write_run()
     }
 
     fn sort_in_mem(&mut self) {
@@ -509,7 +548,11 @@ impl<T: Copy, const N: usize> SpillableSeq<T, N> {
         self.sort_in_mem();
         let writer = match self.runs.as_mut() {
             Some(writer) => writer,
-            None => self.runs.insert(ExternalSortedRunWriter::new_temp(None)?),
+            None => self
+                .runs
+                .insert(ExternalSortedRunWriter::new_temp(Some(Arc::clone(
+                    &self.budget,
+                )))?),
         };
         writer.write_run(&self.in_mem)?;
         self.in_mem.clear();
@@ -517,8 +560,8 @@ impl<T: Copy, const N: usize> SpillableSeq<T, N> {
     }
 
     fn push(&mut self, item: T) -> Result<()> {
-        if self.in_mem.len() >= MAX_IN_MEM_ATTR_PAIRS {
-            self.write_run()?;
+        if self.in_mem.len() >= self.reserved_items {
+            self.make_room()?;
         }
         self.in_mem.push(SeqBytes((self.encode)(item)));
         Ok(())
@@ -528,10 +571,15 @@ impl<T: Copy, const N: usize> SpillableSeq<T, N> {
         let (decode, cmp) = (self.decode, self.cmp);
         if self.runs.is_none() {
             self.sort_in_mem();
+            let reservation = std::mem::replace(
+                &mut self.reservation,
+                StateBudgetGuard::new(Arc::clone(&self.budget)),
+            );
             return Ok(SeqStream::InMemory {
                 items: std::mem::take(&mut self.in_mem),
                 cursor: 0,
                 decode,
+                _reservation: reservation,
             });
         }
         self.write_run()?;
@@ -556,6 +604,8 @@ enum SeqStream<T: Copy, const N: usize> {
         items: Vec<SeqBytes<N>>,
         cursor: usize,
         decode: fn(&[u8; N]) -> T,
+        /// State-pool bytes of `items`, released with them.
+        _reservation: StateBudgetGuard,
     },
     Sorted {
         merger: KWayLoserTreeMerger<N>,
@@ -575,6 +625,7 @@ impl<T: Copy, const N: usize> SeqStream<T, N> {
                 items,
                 cursor,
                 decode,
+                ..
             } => {
                 if *cursor >= items.len() {
                     return Ok(false);
@@ -651,6 +702,7 @@ struct DiffAccumulator {
     export_mod_snap: Option<SpillableSeq<RowLoc, 8>>,
     triage_added_cands: BottomK<(u128, RowLoc)>,
     triage_removed_cands: BottomK<(u128, RowLoc)>,
+    budget: Arc<MemoryBudget>,
 }
 
 fn effective_triage_limit(triage_limit: usize) -> usize {
@@ -673,6 +725,7 @@ impl DiffAccumulator {
         } else {
             0
         };
+        let budget = &opts.budget;
         let capture_all_attr = live
             && (opts.attribution_exact
                 || tolerance_active
@@ -695,17 +748,25 @@ impl DiffAccumulator {
             mod_cands: BottomK::new(opts.sample_limit),
             against_snap: !live,
             attribution_pairs: BottomK::new(opts.attribution_samples),
-            attribution_seq: capture_all_attr
-                .then(|| SpillableSeq::new(encode_keyed_pair, decode_keyed_pair, cmp_keyed_pair)),
-            export_added: write_diff_active
-                .then(|| SpillableSeq::new(encode_row_loc, decode_row_loc, cmp_row_loc)),
-            export_removed: write_diff_active.then(|| {
-                SpillableSeq::new(encode_removed_row, decode_removed_row, cmp_removed_row)
+            attribution_seq: capture_all_attr.then(|| {
+                SpillableSeq::new(budget, encode_keyed_pair, decode_keyed_pair, cmp_keyed_pair)
             }),
-            export_mod: (write_diff_active && live && !tolerance_active)
-                .then(|| SpillableSeq::new(encode_attr_pair, decode_attr_pair, cmp_loc_pair)),
+            export_added: write_diff_active
+                .then(|| SpillableSeq::new(budget, encode_row_loc, decode_row_loc, cmp_row_loc)),
+            export_removed: write_diff_active.then(|| {
+                SpillableSeq::new(
+                    budget,
+                    encode_removed_row,
+                    decode_removed_row,
+                    cmp_removed_row,
+                )
+            }),
+            export_mod: (write_diff_active && live && !tolerance_active).then(|| {
+                SpillableSeq::new(budget, encode_attr_pair, decode_attr_pair, cmp_loc_pair)
+            }),
             export_mod_snap: (opts.write_dirty_keys.is_some() && !live)
-                .then(|| SpillableSeq::new(encode_row_loc, decode_row_loc, cmp_row_loc)),
+                .then(|| SpillableSeq::new(budget, encode_row_loc, decode_row_loc, cmp_row_loc)),
+            budget: Arc::clone(budget),
             triage_added_cands: BottomK::new(triage_limit),
             triage_removed_cands: BottomK::new(triage_limit),
         }
@@ -879,7 +940,12 @@ impl DiffAccumulator {
         if let Some(seq) = self.attribution_seq.take() {
             seq.into_stream()
         } else {
-            let mut seq = SpillableSeq::new(encode_keyed_pair, decode_keyed_pair, cmp_keyed_pair);
+            let mut seq = SpillableSeq::new(
+                &self.budget,
+                encode_keyed_pair,
+                decode_keyed_pair,
+                cmp_keyed_pair,
+            );
             for pair in self.attribution_pairs.sorted() {
                 seq.push(pair)?;
             }
@@ -4896,8 +4962,16 @@ async fn evaluate_phase2_attribution_and_tolerance(
     let mut within_tolerance_rows: u64 = 0;
     let mut truly_modified_cands = BottomK::new(opts.sample_limit);
     let mut truly_modified_export_acc: Option<SpillableSeq<(RowLoc, RowLoc), 16>> =
-        (tolerance_active && (opts.write_diff.is_some() || opts.write_dirty_keys.is_some()))
-            .then(|| SpillableSeq::new(encode_attr_pair, decode_attr_pair, cmp_loc_pair));
+        (tolerance_active && (opts.write_diff.is_some() || opts.write_dirty_keys.is_some())).then(
+            || {
+                SpillableSeq::new(
+                    &opts.budget,
+                    encode_attr_pair,
+                    decode_attr_pair,
+                    cmp_loc_pair,
+                )
+            },
+        );
 
     let surviving_seg_cols: Vec<&SegmentColState> = seg_baseline
         .map(|sb| sb.cols.iter().filter(|c| !c.disabled).collect())
@@ -5508,7 +5582,7 @@ async fn evaluate_phase2_attribution_and_tolerance(
             match_pct = 99.9999;
         }
         let mean_delta = if detail.numeric_pairs > 0 {
-            Some(detail.sum_delta / detail.numeric_pairs as f64)
+            Some(detail.sum_delta.total() / detail.numeric_pairs as f64)
         } else {
             None
         };
@@ -6637,7 +6711,9 @@ fn accumulate_col_detail_diff(
         && rv.is_finite()
     {
         let delta = rv - lv;
-        detail.sum_delta += delta;
+        // Exact sum of `rv - lv`, without rounding `delta` or overflowing it to infinity.
+        detail.sum_delta.add(rv);
+        detail.sum_delta.add(-lv);
         detail.numeric_pairs += 1;
         let abs_d = delta.abs();
         detail.max_abs_delta = Some(detail.max_abs_delta.map_or(abs_d, |cur| cur.max(abs_d)));
@@ -9665,7 +9741,8 @@ mod tests {
         )
         .unwrap();
 
-        // Modify 68,000 rows (> MAX_IN_MEM_ATTR_PAIRS = 65_536):
+        // Modify 68,000 rows, far more than a 16 MiB budget lets the attribution sequence
+        // buffer, so it spills sorted runs:
         // - c1 changed on [0..50_000) -> 50,000
         // - c2 changed on [38_000..68_000) -> 30,000
         // Union = [0..68_000) -> 68,000 modified rows total.
@@ -9695,7 +9772,7 @@ mod tests {
         let left_src = open_source(left_path.to_str().unwrap()).await.unwrap();
         let right_src = open_source(right_path.to_str().unwrap()).await.unwrap();
 
-        let mut opts = DiffOptions::with_budget(Arc::new(MemoryBudget::default()));
+        let mut opts = DiffOptions::with_budget(Arc::new(MemoryBudget::new(16 * 1024 * 1024)));
         opts.key_columns = vec!["id".to_owned()];
         opts.sample_limit = 0;
         opts.attribution_exact = true;
@@ -11419,7 +11496,8 @@ mod tests {
         let r_path = dir.path().join("big_r.parquet");
         let out_path = dir.path().join("big_diff.parquet");
 
-        // Exceed MAX_IN_MEM_ATTR_PAIRS = 65_536 so SequentialFrameLog spill engages.
+        // Far more modified rows than a 16 MiB budget lets the export sequences buffer, so
+        // they spill sorted runs.
         let n = 70_000i64;
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
@@ -11470,7 +11548,7 @@ mod tests {
             key_columns: vec!["id".to_owned()],
             float_abs_tol: Some(1e-6),
             write_diff: Some(out_path.clone()),
-            ..Default::default()
+            ..DiffOptions::with_budget(Arc::new(MemoryBudget::new(16 * 1024 * 1024)))
         };
 
         let rep = tier2_diff(Some(l_src.as_ref()), r_src.as_ref(), &opts)
@@ -12183,7 +12261,8 @@ struct ColDetailAcc {
     modified_count: u64,
     null_to_val: u64,
     val_to_null: u64,
-    sum_delta: f64,
+    /// Exact, so `mean_delta` does not depend on the order pairs are summed in.
+    sum_delta: ExactFloatSum,
     numeric_pairs: u64,
     max_abs_delta: Option<f64>,
 }
@@ -14687,9 +14766,10 @@ mod sample_priority_tests {
 
     #[test]
     fn sorted_seq_spill_reads_back_in_location_order_across_merge_passes() {
-        // More than 32 runs (the default merge fan-in), pushed in reverse location order.
-        let total = 33 * MAX_IN_MEM_ATTR_PAIRS + 7;
-        let mut seq = SpillableSeq::new(encode_row_loc, decode_row_loc, cmp_row_loc);
+        // More than 32 runs (the merge fan-in at this budget), pushed in reverse location order.
+        let budget = Arc::new(MemoryBudget::new(8 * 1024 * 1024));
+        let mut seq = SpillableSeq::new(&budget, encode_row_loc, decode_row_loc, cmp_row_loc);
+        let total = 33 * seq.max_in_mem + 7;
         for i in (0..total).rev() {
             let i = u32::try_from(i).unwrap();
             seq.push(RowLoc {
@@ -14708,6 +14788,36 @@ mod sample_priority_tests {
             seen += buf.len();
         }
         assert_eq!(seen, total);
+    }
+
+    #[test]
+    fn sorted_seq_buffers_only_what_the_state_pool_grants() {
+        let budget = Arc::new(MemoryBudget::new(8 * 1024 * 1024));
+        let mut seq = SpillableSeq::new(&budget, encode_row_loc, decode_row_loc, cmp_row_loc);
+        let cap_bytes = seq.max_in_mem * 8;
+        assert!(cap_bytes <= budget.state_limit() / 16);
+        let mut peak = 0usize;
+        for i in 0..u32::try_from(3 * seq.max_in_mem).unwrap() {
+            seq.push(loc(i)).unwrap();
+            peak = peak.max(budget.state_used());
+        }
+        // The buffer's bytes are reserved, and it never outgrows its share of the pool.
+        assert!(
+            peak > 0 && peak <= cap_bytes,
+            "peak {peak}, cap {cap_bytes}"
+        );
+        let stream = seq.into_stream().unwrap();
+        drop(stream);
+        assert_eq!(budget.state_used(), 0);
+
+        // An exhausted state pool fails the push rather than buffering unreserved.
+        let mut hog = StateBudgetGuard::new(Arc::clone(&budget));
+        assert!(hog.try_reserve(budget.state_limit()));
+        let mut seq = SpillableSeq::new(&budget, encode_row_loc, decode_row_loc, cmp_row_loc);
+        assert!(matches!(
+            seq.push(loc(0)),
+            Err(LakeDiffError::BudgetExceeded(_))
+        ));
     }
 
     #[test]

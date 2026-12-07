@@ -385,6 +385,39 @@ async fn snapshot_removed_samples_are_not_flooded_by_one_duplicated_key() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn mean_delta_is_the_exact_mean_whatever_the_magnitudes() {
+    let dir = tempfile::tempdir().unwrap();
+    let left = dir.path().join("left.parquet");
+    let right = dir.path().join("right.parquet");
+    write_rows(
+        &left,
+        &[row(1, "v", 0.0), row(2, "v", 0.0), row(3, "v", 0.0)],
+    );
+    // Deltas 1e16, 1 and -1e16 in key order: summed left to right in f64, the 1 is lost.
+    write_rows(
+        &right,
+        &[row(1, "v", 1e16), row(2, "v", 1.0), row(3, "v", -1e16)],
+    );
+    for force_spill in [false, true] {
+        let mut o = budget_opts(256);
+        o.key_columns = vec!["id".to_owned()];
+        o.attribution_exact = true;
+        o.force_spill = force_spill;
+        let rep = run(Some(left.to_str().unwrap()), right.to_str().unwrap(), &o).await;
+        let amount = rep
+            .column_attribution_details
+            .iter()
+            .find(|d| d.column == "amount")
+            .unwrap();
+        assert_eq!(
+            amount.mean_delta,
+            Some(1.0 / 3.0),
+            "force_spill={force_spill}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn equal_duplicate_copies_on_both_sides_stay_in_memory() {
     let dir = tempfile::tempdir().unwrap();
     let left = dir.path().join("left");
