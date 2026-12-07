@@ -29,7 +29,11 @@ lakediff suite left/ right/ --config suite.toml --write-dirty-keys-dir out/dirty
 * `--against <snap>` / `left_snapshot`: snapshots store key hashes only, so `removed` rows carry
   null key columns plus `pk_hash`, and `modified` rows carry `changed_columns = null` (unknown).
 * Rows are hydrated in bounded chunks from the diff's spillable location queues; the full key set is
-  never buffered in RAM. Row order inside the file is unspecified (`added`, `removed`, `modified`).
+  never buffered in RAM.
+* Row order is fixed by the inputs: `added`, then `removed`, then `modified` rows, each group in
+  source row order (file order, then row position; `added` by right row, `removed` and `modified` by
+  left row, `--against` rows by right row or, for hash-only `removed` rows, by key hash). The same inputs and flags give the
+  same bytes whatever `--memory-limit`, worker count, or spill path; `--write-diff` uses the same order.
 * `--write-dirty-keys` fails fast (exit `2`) with `--keyless`, `--meta-only`, or an extension other
   than `.parquet` / `.ndjson` / `.jsonl`. A key column named `change_kind`, `changed_columns`, or
   `pk_hash` is rejected.

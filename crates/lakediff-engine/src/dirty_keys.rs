@@ -22,8 +22,9 @@
 //! integers are exact JSON integers, decimals/temporals exact strings, `pk_hash` omitted when null.
 //!
 //! Rows are hydrated in bounded chunks (`MemoryBudget::adaptive_hydration_chunk_size`) from the
-//! diff's spillable location queues, so the full dirty-key set is never buffered in RAM. Row order
-//! within the file is unspecified (`added`, then `removed`, then `modified`).
+//! diff's spillable location queues, so the full dirty-key set is never buffered in RAM. Rows come
+//! `added`, then `removed`, then `modified`, each group in source row order (see
+//! `docs/release-gates.md` section 1), so the same inputs and flags give the same file.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
