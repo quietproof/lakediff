@@ -226,7 +226,9 @@ impl RowOffsetOrigin {
 }
 
 /// Physical file and row location for Phase-2 bounded hydration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+///
+/// Ordered by `(file_idx, row_offset)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RowLoc {
     pub file_idx: u32,
     pub row_offset: u32,

@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -286,6 +286,48 @@ impl DupSideAcc {
     }
 }
 
+/// The `k` smallest items offered: a bottom-k sample. Items lead with the key's `pk_hash`, a
+/// uniform hash, so the kept set is a uniform sample; the row location after it breaks ties
+/// between duplicate keys. The kept set does not depend on offer order, so per-worker samples
+/// merge into exactly the sample a single pass would keep.
+#[derive(Debug)]
+struct BottomK<T: Ord + Copy> {
+    k: usize,
+    heap: BinaryHeap<T>,
+}
+
+impl<T: Ord + Copy> BottomK<T> {
+    fn new(k: usize) -> Self {
+        Self {
+            k,
+            heap: BinaryHeap::with_capacity(k.min(64)),
+        }
+    }
+
+    fn offer(&mut self, item: T) {
+        if self.heap.len() < self.k {
+            self.heap.push(item);
+        } else if let Some(mut largest) = self.heap.peek_mut()
+            && item < *largest
+        {
+            *largest = item;
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        for item in other.heap {
+            self.offer(item);
+        }
+    }
+
+    /// The kept items in ascending order.
+    fn sorted(&self) -> Vec<T> {
+        let mut items = self.heap.clone().into_vec();
+        items.sort_unstable();
+        items
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum RemovedCandidate {
     Loc(RowLoc),
@@ -331,6 +373,30 @@ fn decode_attr_pair(b: &[u8; 16]) -> (RowLoc, RowLoc) {
             row_offset: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
         },
     )
+}
+
+/// A modified row: its `pk_hash`, left location and right location.
+type KeyedPair = (u128, RowLoc, RowLoc);
+
+#[inline]
+fn encode_keyed_pair((pk_hash, l, r): KeyedPair) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[0..16].copy_from_slice(&pk_hash.to_le_bytes());
+    out[16..32].copy_from_slice(&encode_attr_pair((l, r)));
+    out
+}
+
+#[inline]
+fn decode_keyed_pair(b: &[u8; 32]) -> KeyedPair {
+    let pk_hash = u128::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15],
+    ]);
+    let (l, r) = decode_attr_pair(&[
+        b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23], b[24], b[25], b[26], b[27], b[28],
+        b[29], b[30], b[31],
+    ]);
+    (pk_hash, l, r)
 }
 
 #[inline]
@@ -487,22 +553,22 @@ struct DiffAccumulator {
     dup_sample_limit: usize,
     max_key_multiplicity: u64,
     on_dup: OnDupPolicy,
-    sample_limit: usize,
-    added_cands: Vec<(u128, RowLoc)>,
-    removed_cands: Vec<RemovedCandidate>,
-    mod_cands: Vec<(u128, Option<RowLoc>, RowLoc)>,
-    attribution_samples: usize,
+    added_cands: BottomK<(u128, RowLoc)>,
+    /// `None` location: a `--against` snapshot row known only by its key hash.
+    removed_cands: BottomK<(u128, Option<RowLoc>)>,
+    mod_cands: BottomK<(u128, Option<RowLoc>, RowLoc)>,
     against_snap: bool,
-    attribution_pairs: Vec<(RowLoc, RowLoc)>,
-    attribution_seq: Option<SpillableSeq<(RowLoc, RowLoc), 16>>,
+    /// Sampled attribution (`--attribution-samples`), used when `attribution_seq` is `None`.
+    attribution_pairs: BottomK<KeyedPair>,
+    /// Every modified pair, in processing order (exact attribution, tolerance, exports).
+    attribution_seq: Option<SpillableSeq<KeyedPair, 32>>,
     export_added: Option<SpillableSeq<RowLoc, 8>>,
     export_removed: Option<SpillableSeq<ExportRemovedRow, 32>>,
     export_mod: Option<SpillableSeq<(RowLoc, RowLoc), 16>>,
     /// `--against` snapshot mode: right locations of modified rows (dirty-key export only).
     export_mod_snap: Option<SpillableSeq<RowLoc, 8>>,
-    triage_limit: usize,
-    triage_added_cands: Vec<(u128, RowLoc)>,
-    triage_removed_cands: Vec<(u128, RowLoc)>,
+    triage_added_cands: BottomK<(u128, RowLoc)>,
+    triage_removed_cands: BottomK<(u128, RowLoc)>,
 }
 
 fn effective_triage_limit(triage_limit: usize) -> usize {
@@ -542,15 +608,13 @@ impl DiffAccumulator {
             dup_sample_limit: opts.duplicate_sample_limit,
             max_key_multiplicity: 0,
             on_dup: opts.on_dup,
-            sample_limit: opts.sample_limit,
-            added_cands: Vec::with_capacity(opts.sample_limit.min(64)),
-            removed_cands: Vec::with_capacity(opts.sample_limit.min(64)),
-            mod_cands: Vec::with_capacity(opts.sample_limit.min(64)),
-            attribution_samples: opts.attribution_samples,
+            added_cands: BottomK::new(opts.sample_limit),
+            removed_cands: BottomK::new(opts.sample_limit),
+            mod_cands: BottomK::new(opts.sample_limit),
             against_snap: !live,
-            attribution_pairs: Vec::new(),
+            attribution_pairs: BottomK::new(opts.attribution_samples),
             attribution_seq: capture_all_attr
-                .then(|| SpillableSeq::new(encode_attr_pair, decode_attr_pair)),
+                .then(|| SpillableSeq::new(encode_keyed_pair, decode_keyed_pair)),
             export_added: write_diff_active
                 .then(|| SpillableSeq::new(encode_row_loc, decode_row_loc)),
             export_removed: write_diff_active
@@ -559,9 +623,8 @@ impl DiffAccumulator {
                 .then(|| SpillableSeq::new(encode_attr_pair, decode_attr_pair)),
             export_mod_snap: (opts.write_dirty_keys.is_some() && !live)
                 .then(|| SpillableSeq::new(encode_row_loc, decode_row_loc)),
-            triage_limit,
-            triage_added_cands: Vec::with_capacity(triage_limit.min(64)),
-            triage_removed_cands: Vec::with_capacity(triage_limit.min(64)),
+            triage_added_cands: BottomK::new(triage_limit),
+            triage_removed_cands: BottomK::new(triage_limit),
         }
     }
 
@@ -641,15 +704,8 @@ impl DiffAccumulator {
 
     fn offer_added(&mut self, pk_hash: u128, loc: RowLoc) -> Result<()> {
         self.added = self.added.saturating_add(1);
-        if self.added_cands.len() < self.sample_limit {
-            self.added_cands.push((pk_hash, loc));
-        }
-        insert_bounded_triage_cand(
-            &mut self.triage_added_cands,
-            self.triage_limit,
-            pk_hash,
-            loc,
-        );
+        self.added_cands.offer((pk_hash, loc));
+        self.triage_added_cands.offer((pk_hash, loc));
         if let Some(seq) = self.export_added.as_mut() {
             seq.push(loc)?;
         }
@@ -658,15 +714,8 @@ impl DiffAccumulator {
 
     fn offer_removed_loc(&mut self, pk_hash: u128, loc: RowLoc) -> Result<()> {
         self.removed = self.removed.saturating_add(1);
-        if self.removed_cands.len() < self.sample_limit {
-            self.removed_cands.push(RemovedCandidate::Loc(loc));
-        }
-        insert_bounded_triage_cand(
-            &mut self.triage_removed_cands,
-            self.triage_limit,
-            pk_hash,
-            loc,
-        );
+        self.removed_cands.offer((pk_hash, Some(loc)));
+        self.triage_removed_cands.offer((pk_hash, loc));
         if let Some(seq) = self.export_removed.as_mut() {
             seq.push(ExportRemovedRow {
                 loc: Some(loc),
@@ -678,9 +727,7 @@ impl DiffAccumulator {
 
     fn offer_removed_hash(&mut self, pk_hash: u128) -> Result<()> {
         self.removed = self.removed.saturating_add(1);
-        if self.removed_cands.len() < self.sample_limit {
-            self.removed_cands.push(RemovedCandidate::HashOnly(pk_hash));
-        }
+        self.removed_cands.offer((pk_hash, None));
         if let Some(seq) = self.export_removed.as_mut() {
             seq.push(ExportRemovedRow { loc: None, pk_hash })?;
         }
@@ -693,11 +740,8 @@ impl DiffAccumulator {
         left_loc: Option<RowLoc>,
         right_loc: RowLoc,
     ) -> Result<()> {
-        let mod_idx = self.modified;
         self.modified = self.modified.saturating_add(1);
-        if self.mod_cands.len() < self.sample_limit {
-            self.mod_cands.push((pk_hash, left_loc, right_loc));
-        }
+        self.mod_cands.offer((pk_hash, left_loc, right_loc));
         if left_loc.is_none()
             && let Some(seq) = self.export_mod_snap.as_mut()
         {
@@ -710,30 +754,23 @@ impl DiffAccumulator {
                 seq.push((l_loc, right_loc))?;
             }
             if let Some(seq) = self.attribution_seq.as_mut() {
-                seq.push((l_loc, right_loc))?;
-            } else if self.attribution_samples > 0 {
-                if self.attribution_pairs.len() < self.attribution_samples {
-                    self.attribution_pairs.push((l_loc, right_loc));
-                } else {
-                    let j =
-                        (mix128(pk_hash ^ u128::from(mod_idx)) % u128::from(mod_idx + 1)) as usize;
-                    if j < self.attribution_samples {
-                        self.attribution_pairs[j] = (l_loc, right_loc);
-                    }
-                }
+                seq.push((pk_hash, l_loc, right_loc))?;
+            } else {
+                self.attribution_pairs.offer((pk_hash, l_loc, right_loc));
             }
         }
         Ok(())
     }
 
-    fn take_attribution_stream(&mut self) -> Result<SeqStream<(RowLoc, RowLoc), 16>> {
+    /// Modified pairs for attribution: every pair in processing order, or the sampled pairs in
+    /// ascending key order.
+    fn take_attribution_stream(&mut self) -> Result<SeqStream<KeyedPair, 32>> {
         if let Some(seq) = self.attribution_seq.take() {
             seq.into_stream()
         } else {
-            Ok(SeqStream::InMemory {
-                items: std::mem::take(&mut self.attribution_pairs),
-                cursor: 0,
-            })
+            let items = self.attribution_pairs.sorted();
+            self.attribution_pairs = BottomK::new(0);
+            Ok(SeqStream::InMemory { items, cursor: 0 })
         }
     }
 
@@ -1597,8 +1634,8 @@ pub async fn tier2_diff(
             left,
             right,
             &plan,
-            &acc.triage_added_cands,
-            &acc.triage_removed_cands,
+            &acc.triage_added_cands.sorted(),
+            &acc.triage_removed_cands.sorted(),
             &opts.budget,
             &mut collector,
         )
@@ -3403,77 +3440,6 @@ fn merge_bucket_external_kway(
     Ok(())
 }
 
-fn merge_sampled_attribution_pairs(
-    local_accs: &mut [DiffAccumulator],
-    total_worker_mod: u64,
-    attribution_samples: usize,
-    dst: &mut Vec<(RowLoc, RowLoc)>,
-) {
-    if attribution_samples == 0 || total_worker_mod == 0 {
-        return;
-    }
-    let total_avail: usize = local_accs.iter().map(|a| a.attribution_pairs.len()).sum();
-    let target = attribution_samples.min(total_avail);
-    if target == 0 {
-        return;
-    }
-    dst.reserve(target);
-    if total_worker_mod <= attribution_samples as u64 {
-        for local_acc in local_accs.iter_mut() {
-            let take = (target - dst.len()).min(local_acc.attribution_pairs.len());
-            dst.extend(local_acc.attribution_pairs.drain(..take));
-        }
-        return;
-    }
-
-    let total_u128 = u128::from(total_worker_mod);
-    let samples_u128 = attribution_samples as u128;
-    let mut quotas: Vec<usize> = local_accs
-        .iter()
-        .map(|a| {
-            let base = ((samples_u128 * u128::from(a.modified)) / total_u128) as usize;
-            base.min(a.attribution_pairs.len())
-        })
-        .collect();
-    let mut assigned: usize = quotas.iter().sum();
-    if assigned < target {
-        let mut order: Vec<(usize, u128)> = local_accs
-            .iter()
-            .enumerate()
-            .filter(|(i, a)| quotas[*i] < a.attribution_pairs.len())
-            .map(|(i, a)| (i, (samples_u128 * u128::from(a.modified)) % total_u128))
-            .collect();
-        order.sort_by_key(|a| std::cmp::Reverse(a.1));
-        for (idx, _) in order {
-            if assigned >= target {
-                break;
-            }
-            quotas[idx] += 1;
-            assigned += 1;
-        }
-    }
-
-    for (local_acc, take) in local_accs.iter_mut().zip(quotas) {
-        if take == 0 {
-            continue;
-        }
-        let pairs = &mut local_acc.attribution_pairs;
-        if take < pairs.len() {
-            pairs.select_nth_unstable_by_key(take - 1, |&(l, r)| {
-                mix128(
-                    (u128::from(l.file_idx) << 96)
-                        ^ (u128::from(l.row_offset) << 64)
-                        ^ (u128::from(r.file_idx) << 32)
-                        ^ u128::from(r.row_offset),
-                )
-            });
-            dst.extend_from_slice(&pairs[..take]);
-        } else {
-            dst.append(pairs);
-        }
-    }
-}
-
 fn run_parallel_bucket_pool(
     left_reader: &RecordSpillReader<32>,
     right_reader: &RecordSpillReader<32>,
@@ -3571,9 +3537,9 @@ fn run_parallel_bucket_pool(
         local_accs.push(res?);
     }
 
-    for local_acc in &mut local_accs {
-        let local_added_stream = local_acc.take_export_added_stream()?;
-        let local_removed_stream = local_acc.take_export_removed_stream()?;
+    // Every sample is a bottom-k by key, so merging the workers' samples keeps exactly the
+    // sample a single pass would, whichever worker saw which bucket.
+    for mut local_acc in local_accs {
         acc.added = acc.added.saturating_add(local_acc.added);
         acc.removed = acc.removed.saturating_add(local_acc.removed);
         acc.duplicate_pk_count = acc
@@ -3586,23 +3552,18 @@ fn run_parallel_bucket_pool(
             .right_duplicate_pk_count
             .saturating_add(local_acc.right_duplicate_pk_count);
         acc.max_key_multiplicity = acc.max_key_multiplicity.max(local_acc.max_key_multiplicity);
-        acc.merge_dup_sides_from(local_acc);
-        for (pk, loc) in std::mem::take(&mut local_acc.added_cands) {
-            if acc.added_cands.len() < acc.sample_limit {
-                acc.added_cands.push((pk, loc));
-            }
-        }
-        for cand in std::mem::take(&mut local_acc.removed_cands) {
-            if acc.removed_cands.len() < acc.sample_limit {
-                acc.removed_cands.push(cand);
-            }
-        }
-        for (pk, loc) in std::mem::take(&mut local_acc.triage_added_cands) {
-            insert_bounded_triage_cand(&mut acc.triage_added_cands, acc.triage_limit, pk, loc);
-        }
-        for (pk, loc) in std::mem::take(&mut local_acc.triage_removed_cands) {
-            insert_bounded_triage_cand(&mut acc.triage_removed_cands, acc.triage_limit, pk, loc);
-        }
+        acc.merge_dup_sides_from(&mut local_acc);
+        let local_added_stream = local_acc.take_export_added_stream()?;
+        let local_removed_stream = local_acc.take_export_removed_stream()?;
+        let local_attr_stream = local_acc
+            .attribution_seq
+            .take()
+            .map(SpillableSeq::into_stream);
+        acc.added_cands.merge(local_acc.added_cands);
+        acc.removed_cands.merge(local_acc.removed_cands);
+        acc.triage_added_cands.merge(local_acc.triage_added_cands);
+        acc.triage_removed_cands
+            .merge(local_acc.triage_removed_cands);
         if let (Some(dst), Some(mut src)) = (acc.export_added.as_mut(), local_added_stream) {
             let mut buf = Vec::new();
             while src.next_chunk(ATTR_SPILL_FRAME_PAIRS, &mut buf)? {
@@ -3619,42 +3580,19 @@ fn run_parallel_bucket_pool(
                 }
             }
         }
-    }
-
-    if capture_all_mod {
-        for local_acc in &mut local_accs {
-            let mut stream = local_acc.take_attribution_stream()?;
-            let mut idx = 0usize;
+        if let Some(stream) = local_attr_stream {
+            // `capture_all_mod`: replay every modified pair, which also offers it to the samples.
+            let mut stream = stream?;
             let mut buf = Vec::new();
             while stream.next_chunk(ATTR_SPILL_FRAME_PAIRS, &mut buf)? {
-                for &(l_loc, r_loc) in &buf {
-                    let pk_hash = local_acc
-                        .mod_cands
-                        .get(idx)
-                        .map_or(u128::from(acc.modified), |(pk, _, _)| *pk);
-                    idx += 1;
+                for &(pk_hash, l_loc, r_loc) in &buf {
                     acc.offer_modified(pk_hash, Some(l_loc), r_loc)?;
                 }
             }
-        }
-    } else {
-        let mut total_worker_mod = 0u64;
-        for local_acc in &mut local_accs {
-            total_worker_mod = total_worker_mod.saturating_add(local_acc.modified);
-            for cand in std::mem::take(&mut local_acc.mod_cands) {
-                if acc.mod_cands.len() < acc.sample_limit {
-                    acc.mod_cands.push(cand);
-                }
-            }
-        }
-        acc.modified = acc.modified.saturating_add(total_worker_mod);
-        if opts.against_snap.is_none() && opts.attribution_samples > 0 {
-            merge_sampled_attribution_pairs(
-                &mut local_accs,
-                total_worker_mod,
-                opts.attribution_samples,
-                &mut acc.attribution_pairs,
-            );
+        } else {
+            acc.modified = acc.modified.saturating_add(local_acc.modified);
+            acc.mod_cands.merge(local_acc.mod_cands);
+            acc.attribution_pairs.merge(local_acc.attribution_pairs);
         }
     }
     Ok(())
@@ -4235,7 +4173,7 @@ struct Phase2AttrEval {
     segment_attribution: Vec<SegmentAttribution>,
     transition_matrix: Vec<ColumnTransitionSummary>,
     within_tolerance_rows: u64,
-    truly_modified_cands: Vec<(u128, Option<RowLoc>, RowLoc)>,
+    truly_modified_cands: BottomK<(u128, Option<RowLoc>, RowLoc)>,
     truly_modified_export: Option<SeqStream<(RowLoc, RowLoc), 16>>,
     vector_diff: Vec<VectorDiffSummary>,
     triage_collector: Option<TriageCollector>,
@@ -4454,7 +4392,7 @@ async fn hydrate_phase2_live(
     let tolerance_active = tol.is_some() || opts.min_cosine.is_some();
 
     if tolerance_active {
-        let mut attr_eval = evaluate_phase2_attribution_and_tolerance(
+        let attr_eval = evaluate_phase2_attribution_and_tolerance(
             left,
             right,
             left_scan_opts,
@@ -4481,7 +4419,7 @@ async fn hydrate_phase2_live(
         .await?;
 
         acc.modified = acc.modified.saturating_sub(attr_eval.within_tolerance_rows);
-        acc.mod_cands = std::mem::take(&mut attr_eval.truly_modified_cands);
+        acc.mod_cands = attr_eval.truly_modified_cands;
 
         let samples = hydrate_live_samples(
             left,
@@ -4797,7 +4735,7 @@ async fn evaluate_phase2_attribution_and_tolerance(
         .map(|_| TriageCollector::new(effective_triage_limit(opts.triage_limit)));
     let mut evaluated_pairs: u64 = 0;
     let mut within_tolerance_rows: u64 = 0;
-    let mut truly_modified_cands: Vec<(u128, Option<RowLoc>, RowLoc)> = Vec::new();
+    let mut truly_modified_cands = BottomK::new(opts.sample_limit);
     let mut truly_modified_export_acc: Option<SpillableSeq<(RowLoc, RowLoc), 16>> =
         (tolerance_active && (opts.write_diff.is_some() || opts.write_dirty_keys.is_some()))
             .then(|| SpillableSeq::new(encode_attr_pair, decode_attr_pair));
@@ -4830,11 +4768,14 @@ async fn evaluate_phase2_attribution_and_tolerance(
 
     let mut attr_stream = acc.take_attribution_stream()?;
     if use_one_col_attr && let SeqStream::InMemory { ref mut items, .. } = attr_stream {
-        items.sort_unstable_by_key(|&(l, _)| (l.file_idx, l.row_offset));
+        items.sort_unstable_by_key(|&(_, l, _)| l);
     }
+    let mut keyed_chunk_buf: Vec<KeyedPair> = Vec::new();
     let mut pair_chunk_buf: Vec<(RowLoc, RowLoc)> = Vec::new();
 
-    while attr_stream.next_chunk(attr_chunk_size, &mut pair_chunk_buf)? {
+    while attr_stream.next_chunk(attr_chunk_size, &mut keyed_chunk_buf)? {
+        pair_chunk_buf.clear();
+        pair_chunk_buf.extend(keyed_chunk_buf.iter().map(|&(_, l, r)| (l, r)));
         let chunk: &[(RowLoc, RowLoc)] = &pair_chunk_buf;
         let l_locs: Vec<RowLoc> = chunk.iter().map(|&(l, _)| l).collect();
         let r_locs: Vec<RowLoc> = chunk.iter().map(|&(_, r)| r).collect();
@@ -5142,9 +5083,11 @@ async fn evaluate_phase2_attribution_and_tolerance(
                                 *seg_mod_counts[seg_idx].entry(val.clone()).or_insert(0) += 1;
                             }
                         }
-                        if truly_modified_cands.len() < opts.sample_limit {
-                            truly_modified_cands.push((0, Some(l_loc), r_loc));
-                        }
+                        truly_modified_cands.offer((
+                            keyed_chunk_buf[pair_idx].0,
+                            Some(l_loc),
+                            r_loc,
+                        ));
                         if let Some(exp) = truly_modified_export_acc.as_mut() {
                             exp.push((l_loc, r_loc))?;
                         }
@@ -5326,9 +5269,11 @@ async fn evaluate_phase2_attribution_and_tolerance(
                     let (l_loc, r_loc) = chunk[pair_idx];
                     if pair_truly_modified[pair_idx] {
                         evaluated_pairs = evaluated_pairs.saturating_add(1);
-                        if truly_modified_cands.len() < opts.sample_limit {
-                            truly_modified_cands.push((0, Some(l_loc), r_loc));
-                        }
+                        truly_modified_cands.offer((
+                            keyed_chunk_buf[pair_idx].0,
+                            Some(l_loc),
+                            r_loc,
+                        ));
                         if let Some(exp) = truly_modified_export_acc.as_mut() {
                             exp.push((l_loc, r_loc))?;
                         }
@@ -5364,6 +5309,7 @@ async fn evaluate_phase2_attribution_and_tolerance(
     }
 
     drop(attr_stream);
+    drop(keyed_chunk_buf);
     drop(pair_chunk_buf);
 
     let attribution_mode = if opts.attribution_exact
@@ -5582,6 +5528,16 @@ fn select_samples_round_robin(
     Vec<RemovedCandidate>,
     Vec<(u128, Option<RowLoc>, RowLoc)>,
 ) {
+    let added = acc.added_cands.sorted();
+    let removed: Vec<RemovedCandidate> = acc
+        .removed_cands
+        .sorted()
+        .into_iter()
+        .map(|(pk_hash, loc)| {
+            loc.map_or(RemovedCandidate::HashOnly(pk_hash), RemovedCandidate::Loc)
+        })
+        .collect();
+    let modified = acc.mod_cands.sorted();
     let mut sel_added = Vec::new();
     let mut sel_removed = Vec::new();
     let mut sel_mod = Vec::new();
@@ -5594,26 +5550,26 @@ fn select_samples_round_robin(
         let mut progressed = false;
         // In `--against` snapshot mode, prioritize `Removed` first so even `--sample 1`
         // preserves explicit hash-only removed-row disclosure whenever `removed > 0`.
-        if acc.against_snap && ri < acc.removed_cands.len() && picked < limit {
-            sel_removed.push(acc.removed_cands[ri]);
+        if acc.against_snap && ri < removed.len() && picked < limit {
+            sel_removed.push(removed[ri]);
             ri += 1;
             picked += 1;
             progressed = true;
         }
-        if ai < acc.added_cands.len() && picked < limit {
-            sel_added.push(acc.added_cands[ai]);
+        if ai < added.len() && picked < limit {
+            sel_added.push(added[ai]);
             ai += 1;
             picked += 1;
             progressed = true;
         }
-        if !acc.against_snap && ri < acc.removed_cands.len() && picked < limit {
-            sel_removed.push(acc.removed_cands[ri]);
+        if !acc.against_snap && ri < removed.len() && picked < limit {
+            sel_removed.push(removed[ri]);
             ri += 1;
             picked += 1;
             progressed = true;
         }
-        if mi < acc.mod_cands.len() && picked < limit {
-            sel_mod.push(acc.mod_cands[mi]);
+        if mi < modified.len() && picked < limit {
+            sel_mod.push(modified[mi]);
             mi += 1;
             picked += 1;
             progressed = true;
@@ -8294,33 +8250,6 @@ async fn plan_content_verified_pruning(
     }
 
     Ok(out)
-}
-
-fn insert_bounded_triage_cand(
-    cands: &mut Vec<(u128, RowLoc)>,
-    limit: usize,
-    pk_hash: u128,
-    loc: RowLoc,
-) {
-    if limit == 0 {
-        return;
-    }
-    let key = (pk_hash, loc.file_idx, loc.row_offset);
-    if cands.len() < limit {
-        cands.push((pk_hash, loc));
-        return;
-    }
-    if let Some((worst_idx, _)) = cands
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, (p, l))| (*p, l.file_idx, l.row_offset))
-        && key < {
-            let (p, l) = cands[worst_idx];
-            (p, l.file_idx, l.row_offset)
-        }
-    {
-        cands[worst_idx] = (pk_hash, loc);
-    }
 }
 
 fn build_keyless_alignment_plan(
