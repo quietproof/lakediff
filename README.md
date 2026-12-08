@@ -45,7 +45,7 @@ flowchart LR
 | `duckdb` (default) | `0.346 s` (`0.342..0.346 s`) | `2,753.52 MiB` | `PASS` |
 | `pyarrow` | `1.163 s` (`1.146..1.170 s`) | `9,652.80 MiB` | `PASS` |
 
-Default DuckDB is faster when given gigabytes of RAM. `lakediff` keeps Peak RSS under `128 MiB` in constrained CI runners (scaling to `100M x 15` rows at `107.97..109.34 MiB` Peak RSS in `20.88..21.02 s`, measured `2026-12-06`). At `128 MiB` it uses at most 2 concurrent Parquet readers, trading some speed for staying under the limit when the machine is busy while bundling contract checks, drift sketches, and SARIF reporting in one binary. Full 5-scale gate results (`1m`, `2.2m`, `2.45m`, `2.6m`, `10m`, plus `100m`) and methodology live in [BENCHMARKS.md](BENCHMARKS.md).
+Default DuckDB is faster when given gigabytes of RAM. `lakediff` keeps Peak RSS under `128 MiB` in constrained CI runners (scaling to `100M x 15` rows at `107.97..109.34 MiB` Peak RSS in `20.88..21.02 s`, measured `2026-12-06`). At `128 MiB` it uses at most 2 concurrent Parquet readers, trading some speed for staying under the limit when the machine is busy while bundling contract checks, drift sketches, and SARIF reporting in one binary. On a real lakehouse release, v0.7.2 exports 25.5M dirty keys across 74 keyed tables in `23 s` (v0.7.1: `610 s`); see [BENCHMARKS.md](BENCHMARKS.md#real-lakehouse-data-v071-vs-v072-2026-12-08), including a known suite memory gap. Full 5-scale gate results (`1m`, `2.2m`, `2.45m`, `2.6m`, `10m`, plus `100m`) and methodology live in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Build and verify
 
@@ -123,7 +123,7 @@ lakediff suite data/v1 data/v2 --config suite.toml --write-diff-dir out/diffs --
 lakediff mcp --allow-root data/   # read-only; defaults to the current directory
 ```
 
-### Release gates (v0.7.0)
+### Release gates
 
 ```bash
 # Stream every added/removed/modified primary key (exact native key types) for incremental packers
@@ -153,8 +153,8 @@ lakediff hash @manifests/unit_42.files.txt --format json
 
 ## Scope
 
-- **Supported in `0.7.0`:** Local and remote Apache Parquet (`file`, `s3`, `r2`, `gs`, `az`, `http`, explicit file lists), Delta Lake (`delta://`), SQLite-backed DuckLake `1.0` and `1.1` (inlined tables and deletes, `partial_max`, `initial_default`, `mapping_id`, bare and `PFA1` Puffin deletion vectors), Tier 0/1/2 diffs, dirty-key export, `.snap` baselines, TOML and ODCS v3.2 contracts, `KLL`/`CPC`/`SW2` drift, `triage-pack`, `suite` (`--jobs`), `hash`, `init`, `mcp`, and `term`/`json`/`markdown`/`agent-brief`/`sarif` outputs.
-- **Deferred:** Native `.ducklake` (`DUCK` magic) and `postgres://` DuckLake backends return `Unsupported`. Apache Iceberg is not supported. Out of scope for `0.7.0`: WKB geometry semantic diffs, keyed IBLT, `posix_fadvise`, implicit Hive snapshot discovery, and new Shapley cause heuristics.
+- **Supported in `0.7.2`:** Local and remote Apache Parquet (`file`, `s3`, `r2`, `gs`, `az`, `http`, explicit file lists), Delta Lake (`delta://`), SQLite-backed DuckLake `1.0` and `1.1` (inlined tables and deletes, `partial_max`, `initial_default`, `mapping_id`, bare and `PFA1` Puffin deletion vectors), Tier 0/1/2 diffs, dirty-key export, `.snap` baselines, TOML and ODCS v3.2 contracts, `KLL`/`CPC`/`SW2` drift, `triage-pack`, `suite` (`--jobs`), `hash`, `init`, `mcp`, and `term`/`json`/`markdown`/`agent-brief`/`sarif` outputs.
+- **Deferred:** Native `.ducklake` (`DUCK` magic) and `postgres://` DuckLake backends return `Unsupported`. Apache Iceberg is not supported. Out of scope for `0.7.x`: WKB geometry semantic diffs, keyed IBLT, `posix_fadvise`, implicit Hive snapshot discovery, and new Shapley cause heuristics.
 
 ## Contributing
 

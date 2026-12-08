@@ -4,6 +4,16 @@
 
 Determinism and performance release. The same inputs and flags now give the same diff results and byte-identical export files on every run, whatever the `--memory-limit`, worker count or spill path. Exports, text rules on dictionary-encoded columns, and keyed diffs where one side is much larger are much faster. Report values that used to depend on thread scheduling (samples, sampled statistics, `mean_delta`) change once with this release and then stay fixed. No CLI flags, TOML keys or JSON fields were added, removed or renamed.
 
+Measured with the published binaries on a real lakehouse release (median of 3, identical counts):
+
+| Workload | v0.7.1 | v0.7.2 |
+| :--- | :---: | :---: |
+| Keyed suite with dirty-key export (74 tables, 25.5M keys) | 609.5 s | 23.1 s |
+| Keyed diff, 5.1M vs 11.4M rows at `256MiB` | 4.01 s, 208 MiB | 0.70 s, 85 MiB |
+| Diff + contract suite, 76 tables, `--jobs 4` | 6.18 s | 4.49 s |
+
+Known gap, in both versions: a whole `suite` run can peak above `--memory-limit` (about 540 MiB at `256MiB` on this data). Single diffs stay under it. See [BENCHMARKS.md](BENCHMARKS.md).
+
 - **Dependencies:** `serde_json` 1.0.154 -> 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 (published 6 Dec 2026). lakediff's own code does not use `RawValue`, and the advisory's stack-overflow input did not crash 0.7.1's `lakediff mcp`: its 1 MiB request limit rejects the full payload, and the largest one under the limit was answered with a normal error.
 - **Fix:** `--write-diff` and `--write-dirty-keys` Parquet files now use fixed-size row groups (8,192 rows, fewer for wide diff rows) instead of following the budget-sized hydration chunks, so the same inputs and flags write byte-identical files at any `--memory-limit`. Previously runs at 256 MiB and 4 MiB wrote the same rows in different row groups.
 - **Fix:** keyed `diff --on-dup warn|match` is reproducible when identical copies of a row sit in different files on the probe side of the in-memory diff. Whichever copy the parallel probe read first claimed the match, so repeated runs, and in-memory vs spilled runs, could disagree on samples, `transition_matrix`, `column_attribution_details` and export bytes. When the probe side holds more copies of a row than the build side, the in-memory diff now rereads the probe side and pairs every copy by location, as the spilled merge does. Diffs without such duplicates are unaffected; on the 2.45M benchmark with 1,000 extra probe-side copies, wall time 0.71 s -> 1.14 s and peak RSS 111 -> 117 MiB at `--memory-limit 128MiB`.

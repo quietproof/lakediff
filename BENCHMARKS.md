@@ -1,6 +1,6 @@
 # Benchmarks
 
-All benchmarks were measured on `2026-12-07` against `lakediff` (`34,849,488` bytes release binary) unless marked otherwise.
+All benchmarks were measured on `2026-12-07` against `lakediff` (`34,849,488` bytes release binary) unless marked otherwise; the real-data section compares the published v0.7.1 and v0.7.2 binaries.
 
 ## Hardware and methodology
 
@@ -54,6 +54,21 @@ The same Peak RSS limit applies to the row exports, which must contain exactly o
 | `10m` (L2 spill) | `diff` | `70.00 MiB` | `1.80 s` | `1.0` |
 | `10m` (L2 spill) | `--write-dirty-keys` | `79.38 MiB` | `2.79 s` | `1.6` |
 | `10m` (L2 spill) | `--write-diff` | `80.30 MiB` | `3.64 s` | `2.0` |
+
+## Real lakehouse data: v0.7.1 vs v0.7.2 (`2026-12-08`)
+
+The published v0.7.1 and v0.7.2 release binaries on one real release pair of a GB energy-market lakehouse built from public data (76 tables, 41M-row largest file). Median of 3 interleaved runs (`min..max`), machine load 3.3-10.8. Both versions report identical added/removed/modified counts and dirty-key counts on every run.
+
+| Workload | v0.7.1 | v0.7.2 | Peak RSS v0.7.1 -> v0.7.2 |
+| :--- | :---: | :---: | :---: |
+| Keyed suite + `--write-dirty-keys-dir` (74 tables, 25.5M dirty keys, `--jobs 1`, `256MiB`) | `609.5 s` (`600.5..614.0`) | `23.1 s` (`22.4..30.3`) | `613 -> 531 MiB` |
+| Keyed diff, 5.1M vs 11.4M rows (`elexon_b1610_hh` 2026-Q2, `256MiB`) | `4.01 s` (`3.83..5.00`) | `0.70 s` (`0.70..0.84`) | `208 -> 85 MiB` |
+| Diff + contract suite (76 tables, `--jobs 4`, `1GiB`, `256MiB` per table) | `6.18 s` (`5.65..7.95`) | `4.49 s` (`4.04..5.88`) | `758 -> 829 MiB` |
+| Diff + contract suite (76 tables, `--jobs 1`, `256MiB`) | `15.15 s` (`14.45..27.45`) | `13.25 s` (`11.41..27.54`) | `519 -> 542 MiB` |
+
+**Known gap:** a whole `suite` run on this data peaks above its `--memory-limit` (about 520-540 MiB at `256MiB`, `--jobs 1`), in both versions. Single `diff` runs, including the keyed diffs above, stay under the limit. The cause is being investigated; until it is fixed, size suite hosts for about 2x `--memory-limit`.
+
+To reproduce, see `benches/run_benchmarks.sh` for the synthetic gates; the real-data pair is not redistributed.
 
 ## Competitor comparison (`1M x 15` and `10M x 15`, 5 runs)
 
